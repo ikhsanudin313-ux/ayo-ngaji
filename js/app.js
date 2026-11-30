@@ -305,6 +305,7 @@ const S = {
     khd: { per: '3', status: 'Aktif', jenjang: 'ALL', kelas: 'ALL', q: '', only: 'ALL', sort: 'jenjang', page: 1, mode: 'jenjang' },
     khdg: { jenis: 'ALL', kel: 'ALL', q: '', page: 1, sort: 'pct_asc', only: 'ALL' },
     jmt: { per: 'next', kel: 'ALL' },
+    jur: { bulan: '', jenjang: 'ALL', status: 'ALL', q: '' },
     inf: { bulan: D.ym(new Date()), q: '' },
     lap: { bulan: D.ym(new Date()), jenjang: '', jamaah: '' },
     usr: { q: '' }
@@ -353,6 +354,7 @@ const Store = {
     S.d = data;
     S.d.jumat = S.d.jumat || [];
     S.d.dokumen = S.d.dokumen || [];
+    S.d.jurnal = S.d.jurnal || [];
     ['jamaah', 'kelompok', 'materi', 'target', 'kegiatan', 'infaq', 'log', 'pengguna', 'absensi', 'capaian', 'buku'].forEach(k => { if (!Array.isArray(S.d[k])) S.d[k] = []; });
     if (!S.d.settings) S.d.settings = { usia: { Caberawit: [4, 11], 'Pra Remaja': [12, 14], Remaja: [15, 18], 'Usia Nikah': [19, 30], Dewasa: [31, ''] } };
     S.d.infaq.forEach(i => { i.Jumlah = Number(i.Jumlah) || 0; });
@@ -373,6 +375,7 @@ const Store = {
     idx.keg = new Map(d.kegiatan.map(k => [k.ID_Kegiatan, k]));
     idx.tgtByJenjang = {};
     JENJANG_TARGET.forEach(j => { idx.tgtByJenjang[j] = d.target.filter(t => t.Jenjang === j && t.Status_Aktif !== 'Nonaktif'); });
+    idx.jur = new Map((d.jurnal || []).map(r => [r.ID_Kegiatan, r])); // idKeg → jurnal KBM
     idx.abs = new Map();      // idKeg → Map(idJam → {s, c})
     idx.absJam = new Map();   // idJam → [{keg, s}]
     d.absensi.forEach(a => {
@@ -689,6 +692,7 @@ const NAV = [
   { id: 'kurikulum', icon: 'bi-journal-bookmark', label: 'Kurikulum & Materi' },
   { id: 'kegiatan', icon: 'bi-calendar3', label: 'Kegiatan & Jadwal' },
   { id: 'absensi', icon: 'bi-check2-square', label: 'Absensi Cepat' },
+  { id: 'jurnal', icon: 'bi-journal-text', label: 'Jurnal KBM' },
   { id: 'jumat', icon: 'bi-moon-stars', label: "Jadwal Jum'at", jumat: true },
   { id: 'capaian', icon: 'bi-award', label: 'Capaian Jamaah' },
   { id: 'buku', icon: 'bi-journal-richtext', label: 'Buku Penghubung' },
@@ -2382,7 +2386,8 @@ Pages.absensi = {
     if (k && !Store.absGate(k.Tanggal, () => { if (S.page === 'absensi') Pages.absensi.render(); }, el)) return;
     const head = pageHead('Kegiatan <i class="bi bi-chevron-right"></i> <b>Absensi Cepat</b>', 'Kegiatan Pengajian & Lembar Absensi Cepat',
       'Pencatatan kehadiran jamaah per jenjang & kelompok. Ketuk H/I/S/A — tersimpan sebagai draf di perangkat, lalu kirim sekaligus ke Google Sheets.',
-      k ? `<button class="btn btn-light" onclick="Pages.absensi.pickSession()"><i class="bi bi-arrow-left-right"></i> Pilih Sesi Lain</button>
+      k ? `${Jurnal.can(k) ? `<button class="btn btn-light" onclick="Jurnal.form('${k.ID_Kegiatan}')"><i class="bi bi-journal-text"></i> ${S.idx.jur.get(k.ID_Kegiatan) ? 'Ubah' : 'Isi'} Jurnal</button>` : ''}
+           <button class="btn btn-light" onclick="Pages.absensi.pickSession()"><i class="bi bi-arrow-left-right"></i> Pilih Sesi Lain</button>
            <button class="btn btn-light" onclick="Pages.laporan.pdf('absensi',{bulan:'${String(k.Tanggal).slice(0, 7)}',Jenjang:'${k.Jenjang}',ID_Kelompok:'${k.ID_Kelompok}'},this)"><i class="bi bi-file-earmark-pdf"></i> Rekap PDF</button>
            <button class="btn btn-primary" onclick="Pages.kegiatan.form()"><i class="bi bi-plus-circle"></i> Sesi Baru</button>` : '',
       '<span class="badge b-ok"><span class="dot"></span>Mode Batch Attendance</span>');
@@ -3437,6 +3442,217 @@ Pages.kehadiran = {
     const b = Pages.kehadiran.rows(per).map(r => ({ 'ID Jamaah': r.j.ID_Jamaah, 'Nama': r.j.Nama_Lengkap, 'Jenjang': r.j.Jenjang, 'Kelas': r.j.Kelas || '', 'Kelompok': Store.kelName(r.j.ID_Kelompok),
       'Hadir': r.H, 'Izin': r.I, 'Sakit': r.S, 'Alpa': r.A, 'Total Catatan': r.n, '% Hadir': r1(r.pct), 'Kategori': r.n ? katHadir(r.pct)[1] : '' }));
     Excel.export('Persentase_Kehadiran_' + label.replace(/\W+/g, '_') + '_' + D.today(), [{ name: 'Per Jenjang', rows: a }, { name: 'Per Jamaah', rows: b }]);
+  }
+};
+
+/* ───────────────────────── JURNAL KBM (catatan pembelajaran per sesi) ───────────────────────── */
+const DRIVE_THUMB = 'https:' + '/' + '/drive.google.com/thumbnail?sz=w400&id=';
+const Jurnal = {
+  FOTO_MAKS: 4,
+  /** Boleh mengisi: Guru (jenjang ajar), Admin Kelompok, Admin PPG (tanpa Dewasa), Master Admin (termasuk gabungan). */
+  can(k) {
+    if (!k || !S.user || Store.isPenerobos() || Store.isPnrKel() || k.Tanggal > D.today()) return false;
+    if (isGab(k)) return Store.isMaster();
+    return Store.inScope(k) && Store.jj().includes(k.Jenjang);
+  },
+  /** Sesi yang tampil di halaman jurnal untuk akun ini. */
+  visible(k) { return isGab(k) ? !Store.isSuper() : Store.jj().includes(k.Jenjang); },
+  foto(r) { return Lampiran.list(r && r.Foto); },
+  terisi(r) { return !!(r && (r.Materi_Tersampaikan || r.Ringkasan)); },
+  stat(k) {
+    const m = S.idx.abs.get(k.ID_Kegiatan), c = { H: 0, I: 0, S: 0, A: 0, n: 0 };
+    if (m) m.forEach(v => { if (c[v.s] !== undefined) { c[v.s]++; c.n++; } });
+    c.pct = c.n ? c.H / c.n * 100 : null;
+    return c;
+  },
+  rencana(k) { return kegMateri(k).map(x => x.mat ? x.mat.Nama_Materi : '').filter(Boolean).join('; '); },
+  pengajar(k) { return kegMateri(k).map(x => x.guru).filter(Boolean).join(', ') || k.Pengajar || ''; },
+  apply(r) { if (!r) return; S.d.jurnal = (S.d.jurnal || []).filter(x => x.ID_Kegiatan !== r.ID_Kegiatan).concat([r]); Store.index(); Store.persist(); },
+
+  form(idKeg) {
+    const k = S.idx.keg.get(idKeg); if (!k) return;
+    if (!Jurnal.can(k)) { UI.toast(k.Tanggal > D.today() ? 'Jurnal diisi pada hari sesi berlangsung atau sesudahnya.' : 'Anda tidak bisa mengisi jurnal sesi ini.', 'warn'); return; }
+    const r = S.idx.jur.get(idKeg) || {}, st = Jurnal.stat(k), ren = Jurnal.rencana(k);
+    const m = UI.modal({ title: (Jurnal.terisi(r) ? 'Ubah' : 'Isi') + ' Jurnal KBM', size: 'lg',
+      body: `<div class="jr-info mb-3">
+          <div><small>Sesi</small><b>${esc(k.Nama_Kegiatan)}</b></div>
+          <div><small>Tanggal</small><b>${esc(D.day(k.Tanggal))}, ${esc(D.long(k.Tanggal))}</b><div class="tiny muted">${esc(k.Waktu_Mulai)}–${esc(k.Waktu_Selesai)} WIB</div></div>
+          <div><small>${isGab(k) ? 'Jenis' : 'Jenjang · Kelompok'}</small><b>${esc(isGab(k) ? gabJenis(k)[1] : k.Jenjang + (k.Kelas ? ' ' + k.Kelas : ''))}</b><div class="tiny muted">${esc(isGab(k) ? 'Gabungan' : Store.kelName(k.ID_Kelompok))}</div></div>
+          <div><small>Pengajar</small><b>${esc(Jurnal.pengajar(k) || '–')}</b></div>
+          <div><small>Kehadiran</small><b>${st.n ? `${st.H}/${st.n} hadir (${Math.round(st.pct)}%)` : 'Belum diabsen'}</b>${st.n ? `<div class="tiny muted">Izin ${st.I} · Sakit ${st.S} · Alpa ${st.A}</div>` : ''}</div></div>
+        <form id="jrForm" class="form-grid" novalidate>
+          <label class="field"><span class="field-label">Materi yang tersampaikan <span class="req">*</span></span>
+            <textarea class="textarea" name="Materi_Tersampaikan" rows="2" maxlength="500" placeholder="mis. Tilawati Jilid 2 hal. 10–14, hafalan doa sebelum makan">${esc(r.Materi_Tersampaikan || ren)}</textarea>
+            ${ren ? `<span class="field-help">Rencana materi sesi: ${esc(ren)}</span>` : ''}</label>
+          <label class="field"><span class="field-label">Ringkasan pembelajaran</span>
+            <textarea class="textarea" name="Ringkasan" rows="4" maxlength="2000" placeholder="Jalannya pengajian, metode, capaian umum peserta…">${esc(r.Ringkasan || '')}</textarea></label>
+          <div class="grid-2">
+            <label class="field"><span class="field-label">Kendala</span><textarea class="textarea" name="Kendala" rows="3" maxlength="1000" placeholder="mis. 3 anak belum lancar huruf sambung">${esc(r.Kendala || '')}</textarea></label>
+            <label class="field"><span class="field-label">Tindak lanjut</span><textarea class="textarea" name="Tindak_Lanjut" rows="3" maxlength="1000" placeholder="mis. Pengulangan di sesi berikutnya">${esc(r.Tindak_Lanjut || '')}</textarea></label>
+          </div>
+          <div class="field"><span class="field-label">Foto dokumentasi <span class="tiny muted">(maks. ${Jurnal.FOTO_MAKS})</span></span><div class="jr-foto" id="jrFoto"></div><div id="jrFotoMsg" class="tiny muted mt-1"></div></div>
+          <div id="jrErr" class="form-error" hidden></div>
+        </form>`,
+      foot: `<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="jrSave"><i class="bi bi-check-lg"></i> Simpan Jurnal</button>` });
+    const drawFoto = () => {
+      const l = Jurnal.foto(S.idx.jur.get(idKeg));
+      $('#jrFoto', m.el).innerHTML = l.map(f => `<div class="jr-th"><a href="${attr(f.u)}" target="_blank" rel="noopener" style="width:100%;height:100%"><i class="bi bi-image jr-ph"></i><img src="${attr(DRIVE_THUMB + f.id)}" alt="" loading="lazy" onerror="this.remove()"></a>
+          <button type="button" aria-label="Hapus foto" data-foto-x="${attr(f.id)}"><i class="bi bi-x-lg"></i></button></div>`).join('') +
+        (l.length < Jurnal.FOTO_MAKS ? `<label class="jr-add"><span><i class="bi bi-camera" style="font-size:20px"></i><br>Tambah foto</span><input type="file" accept="image/*" multiple hidden id="jrFotoIn"></label>` : '');
+      const inp = $('#jrFotoIn', m.el); if (inp) inp.onchange = e => upload([...e.target.files]);
+      m.el.querySelectorAll('[data-foto-x]').forEach(b => { b.onclick = () => hapus(b.dataset.fotoX, b); });
+    };
+    const msg = t => { $('#jrFotoMsg', m.el).innerHTML = t || ''; };
+    const upload = async files => {
+      for (const file of files) {
+        if (Jurnal.foto(S.idx.jur.get(idKeg)).length >= Jurnal.FOTO_MAKS) { UI.toast(`Maksimal ${Jurnal.FOTO_MAKS} foto per sesi.`, 'warn'); break; }
+        if (!/^image\//.test(file.type)) { UI.toast(file.name + ' bukan gambar.', 'warn'); continue; }
+        msg(`<i class="bi bi-arrow-repeat spin-icon"></i> Mengunggah ${esc(file.name)}…`);
+        try {
+          const data = await Jurnal.kompres(file);
+          const res = await API.run('apiUploadFotoJurnal', idKeg, { name: file.name.replace(/\.[^.]+$/, '') + '.jpg', type: 'image/jpeg', data });
+          Jurnal.apply(res); drawFoto(); if (S.page === 'jurnal') Router.render();
+        } catch (e) { UI.toast(file.name + ': ' + e.message, 'bad'); }
+      }
+      msg('');
+    };
+    const hapus = async (fid, btn) => {
+      if (!(await UI.confirm('Hapus foto ini? File dipindahkan ke Sampah Google Drive.', { ok: 'Hapus', danger: true }))) return;
+      UI.busy(btn, true, '');
+      try { const res = await API.run('apiHapusFotoJurnal', idKeg, fid); Jurnal.apply(res); drawFoto(); if (S.page === 'jurnal') Router.render(); }
+      catch (e) { UI.toast(e.message, 'bad'); UI.busy(btn, false); }
+    };
+    drawFoto();
+    $('#jrSave', m.el).onclick = () => {
+      const f = $('#jrForm', m.el), err = $('#jrErr', m.el);
+      const rec = { ID_Kegiatan: idKeg, Materi_Tersampaikan: f.Materi_Tersampaikan.value.trim(), Ringkasan: f.Ringkasan.value.trim(), Kendala: f.Kendala.value.trim(), Tindak_Lanjut: f.Tindak_Lanjut.value.trim() };
+      if (!rec.Materi_Tersampaikan) { err.textContent = 'Materi yang tersampaikan wajib diisi.'; err.hidden = false; f.Materi_Tersampaikan.focus(); return; }
+      const prev = S.idx.jur.get(idKeg) ? Object.assign({}, S.idx.jur.get(idKeg)) : null;
+      const local = Object.assign({}, prev || { ID_Kegiatan: idKeg, ID_Kelompok: k.ID_Kelompok, Tanggal: k.Tanggal, Jenjang: k.Jenjang, Foto: '[]' }, rec, { Diisi_Nama: S.user.Nama, Diisi_Oleh: S.user.Email, Diubah_Pada: new Date().toISOString() });
+      m.close();
+      App.mutate({
+        apply: () => Jurnal.apply(local),
+        rollback: () => { S.d.jurnal = S.d.jurnal.filter(x => x.ID_Kegiatan !== idKeg).concat(prev ? [prev] : []); Store.index(); },
+        call: () => API.run('apiSaveJurnal', rec),
+        onSaved: res => Jurnal.apply(Object.assign({}, S.idx.jur.get(idKeg) || {}, res)),
+        okMsg: 'Jurnal KBM ' + D.short(k.Tanggal) + ' tersimpan.'
+      }).catch(() => {});
+    };
+  },
+  /** Perkecil foto (maks. 1600 px, JPEG) sebelum diunggah agar hemat kuota & cepat. */
+  kompres(file) {
+    return new Promise((res, rej) => {
+      const fr = new FileReader();
+      fr.onerror = () => rej(new Error('File tidak bisa dibaca.'));
+      fr.onload = () => {
+        const im = new Image();
+        im.onerror = () => rej(new Error('Gambar tidak bisa dibuka.'));
+        im.onload = () => {
+          const sc = Math.min(1, 1600 / Math.max(im.width, im.height)), c = document.createElement('canvas');
+          c.width = Math.round(im.width * sc); c.height = Math.round(im.height * sc);
+          c.getContext('2d').drawImage(im, 0, 0, c.width, c.height);
+          res(c.toDataURL('image/jpeg', 0.82).split(',')[1]);
+        };
+        im.src = fr.result;
+      };
+      fr.readAsDataURL(file);
+    });
+  },
+  lihat(idKeg) {
+    const k = S.idx.keg.get(idKeg), r = S.idx.jur.get(idKeg); if (!k || !r) return;
+    const st = Jurnal.stat(k), blok = (t, v) => v ? `<div><small>${t}</small>${multiline(v)}</div>` : '';
+    UI.modal({ title: 'Jurnal KBM · ' + D.short(k.Tanggal), size: 'lg',
+      body: `<div class="jr-meta mb-2"><span><b>${esc(k.Nama_Kegiatan)}</b></span><span>${esc(isGab(k) ? 'Gabungan' : k.Jenjang + ' · ' + Store.kelName(k.ID_Kelompok))}</span><span>Pengajar: <b>${esc(Jurnal.pengajar(k) || '–')}</b></span><span>Hadir: <b>${st.n ? st.H + '/' + st.n : '–'}</b></span></div>
+        <div class="jr-body">${blok('Materi yang tersampaikan', r.Materi_Tersampaikan)}${blok('Ringkasan pembelajaran', r.Ringkasan)}${blok('Kendala', r.Kendala)}${blok('Tindak lanjut', r.Tindak_Lanjut)}
+          ${Jurnal.foto(r).length ? `<div><small>Foto dokumentasi</small><div class="jr-foto">${Jurnal.foto(r).map(f => `<a href="${attr(f.u)}" target="_blank" rel="noopener"><i class="bi bi-image jr-ph"></i><img src="${attr(DRIVE_THUMB + f.id)}" alt="" loading="lazy" onerror="this.remove()"></a>`).join('')}</div></div>` : ''}</div>
+        <p class="tiny muted mt-2">Diisi oleh ${esc(r.Diisi_Nama || r.Diisi_Oleh || '–')}${r.Diubah_Pada ? ' · ' + esc(String(r.Diubah_Pada).slice(0, 16).replace('T', ' ')) : ''}</p>`,
+      foot: `${Jurnal.can(k) ? `<button class="btn btn-light" data-close onclick="setTimeout(() => Jurnal.form('${k.ID_Kegiatan}'), 60)"><i class="bi bi-pencil"></i> Ubah</button>` : ''}<button class="btn btn-primary" data-close>Tutup</button>` });
+  }
+};
+
+Pages.jurnal = {
+  list() {
+    const f = S.ui.jur;
+    if (!f.bulan) f.bulan = D.ym(new Date());
+    const q = f.q.trim().toLowerCase();
+    return Stats.held(Stats.kegMonth(f.bulan)).filter(k => Jurnal.visible(k) && (f.jenjang === 'ALL' || (f.jenjang === GABUNGAN ? isGab(k) : k.Jenjang === f.jenjang)))
+      .filter(k => { const r = S.idx.jur.get(k.ID_Kegiatan), ok = Jurnal.terisi(r); return f.status === 'ALL' || (f.status === 'isi' ? ok : !ok); })
+      .filter(k => !q || [k.Nama_Kegiatan, Jurnal.pengajar(k), (S.idx.jur.get(k.ID_Kegiatan) || {}).Materi_Tersampaikan].join(' ').toLowerCase().includes(q))
+      .sort((a, b) => (b.Tanggal + b.Waktu_Mulai).localeCompare(a.Tanggal + a.Waktu_Mulai));
+  },
+  set(k, v) { S.ui.jur[k] = v; Pages.jurnal.render(); },
+  render() {
+    const f = S.ui.jur; if (!f.bulan) f.bulan = D.ym(new Date());
+    const el = $('#page-jurnal');
+    if (!Store.absGate(f.bulan + '-01', () => { if (S.page === 'jurnal') Pages.jurnal.render(); }, el)) return;
+    const semua = Stats.held(Stats.kegMonth(f.bulan)).filter(Jurnal.visible), rows = Pages.jurnal.list();
+    const isi = semua.filter(k => Jurnal.terisi(S.idx.jur.get(k.ID_Kegiatan))), nFoto = semua.reduce((a, k) => a + Jurnal.foto(S.idx.jur.get(k.ID_Kegiatan)).length, 0);
+    const bisa = semua.filter(k => Jurnal.can(k) && !Jurnal.terisi(S.idx.jur.get(k.ID_Kegiatan))).length;
+    const card = k => {
+      const r = S.idx.jur.get(k.ID_Kegiatan), ok = Jurnal.terisi(r), st = Jurnal.stat(k), can = Jurnal.can(k), dt = D.parse(k.Tanggal);
+      return `<div class="card jr-card"><div class="row"><div class="jmt-date"><b>${dt.getDate()}</b><small>${esc(BULAN[dt.getMonth()].slice(0, 3))}</small></div>
+        <div class="grow"><div class="row-wrap" style="gap:8px"><b>${esc(k.Nama_Kegiatan)}</b>${ok ? '<span class="badge b-ok"><i class="bi bi-check2"></i> Terisi</span>' : '<span class="badge b-warn">Belum diisi</span>'}</div>
+          <div class="jr-meta"><span>${esc(D.day(k.Tanggal))} · ${esc(k.Waktu_Mulai)}–${esc(k.Waktu_Selesai)}</span><span>${esc(isGab(k) ? gabJenis(k)[1] : k.Jenjang + (k.Kelas ? ' ' + k.Kelas : ''))}${Store.allKel() && !isGab(k) ? ' · ' + esc(Store.kelName(k.ID_Kelompok)) : ''}</span>
+            <span>Pengajar: <b>${esc(Jurnal.pengajar(k) || '–')}</b></span><span>Hadir: <b>${st.n ? st.H + '/' + st.n + ' (' + Math.round(st.pct) + '%)' : 'belum diabsen'}</b></span></div></div>
+        <div class="row" style="gap:6px;flex:none">${ok ? `<button class="btn btn-light btn-sm" onclick="Jurnal.lihat('${k.ID_Kegiatan}')"><i class="bi bi-eye"></i> Lihat</button>` : ''}
+          ${can ? `<button class="btn ${ok ? 'btn-light' : 'btn-primary'} btn-sm" onclick="Jurnal.form('${k.ID_Kegiatan}')"><i class="bi bi-${ok ? 'pencil' : 'journal-plus'}"></i> ${ok ? 'Ubah' : 'Isi Jurnal'}</button>` : ''}</div></div>
+        ${ok ? `<div class="jr-body"><div><small>Materi tersampaikan</small>${esc(r.Materi_Tersampaikan)}</div>${r.Ringkasan ? `<div class="clamp">${esc(r.Ringkasan)}</div>` : ''}
+          ${r.Kendala || r.Tindak_Lanjut ? `<div class="jr-meta" style="margin:0">${r.Kendala ? `<span><i class="bi bi-exclamation-triangle"></i> ${esc(r.Kendala.slice(0, 90))}${r.Kendala.length > 90 ? '…' : ''}</span>` : ''}${r.Tindak_Lanjut ? `<span><i class="bi bi-arrow-return-right"></i> ${esc(r.Tindak_Lanjut.slice(0, 90))}${r.Tindak_Lanjut.length > 90 ? '…' : ''}</span>` : ''}</div>` : ''}
+          ${Jurnal.foto(r).length ? `<div class="jr-foto">${Jurnal.foto(r).map(x => `<a href="${attr(x.u)}" target="_blank" rel="noopener"><i class="bi bi-image jr-ph"></i><img src="${attr(DRIVE_THUMB + x.id)}" alt="" loading="lazy" onerror="this.remove()"></a>`).join('')}</div>` : ''}</div>` : ''}</div>`;
+    };
+    el.innerHTML = pageHead('Pembinaan <i class="bi bi-chevron-right"></i> <b>Jurnal KBM</b>', 'Jurnal Kegiatan Belajar Mengajar',
+      'Catatan pembelajaran tiap sesi pengajian: materi yang tersampaikan, ringkasan, kendala, tindak lanjut, dan foto dokumentasi. Kehadiran & pengajar terisi otomatis.',
+      `<button class="btn btn-light" onclick="Pages.jurnal.exportXlsx()"><i class="bi bi-file-earmark-excel"></i> Ekspor Excel</button>
+       <button class="btn btn-primary" onclick="Pages.jurnal.print()"><i class="bi bi-printer"></i> Cetak / PDF</button>`) + `
+      <div class="grid-4 mb-3">
+        <div class="card kpi compact"><div class="kpi-label">Sesi berlangsung</div><div class="kpi-icon"><i class="bi bi-calendar-check"></i></div><div class="kpi-value">${semua.length}</div><div class="kpi-foot"><span>${esc(D.monthLabel(f.bulan))}</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Jurnal terisi</div><div class="kpi-icon"><i class="bi bi-journal-check"></i></div><div class="kpi-value">${isi.length}</div><div class="kpi-foot"><span>${semua.length ? Math.round(isi.length / semua.length * 100) + '% sesi' : '–'}</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Belum diisi</div><div class="kpi-icon"><i class="bi bi-hourglass-split"></i></div><div class="kpi-value">${semua.length - isi.length}</div><div class="kpi-foot"><span>${bisa ? bisa + ' bisa Anda isi' : 'semua beres'}</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Foto dokumentasi</div><div class="kpi-icon"><i class="bi bi-images"></i></div><div class="kpi-value">${nFoto}</div><div class="kpi-foot"><span>bulan ini</span></div></div>
+      </div>
+      <div class="card toolbar mb-3"><div class="row-wrap" style="gap:10px">
+        <select class="select" style="max-width:190px" aria-label="Bulan" onchange="Pages.jurnal.set('bulan', this.value)">${monthOptions(f.bulan)}</select>
+        <select class="select" style="max-width:190px" aria-label="Jenjang" onchange="Pages.jurnal.set('jenjang', this.value)">${opt('ALL', 'Semua jenjang', f.jenjang)}${Store.jj().map(j => opt(j, j, f.jenjang)).join('')}${Store.isSuper() ? '' : opt(GABUNGAN, 'Pengajian gabungan', f.jenjang)}</select>
+        <select class="select" style="max-width:170px" aria-label="Status jurnal" onchange="Pages.jurnal.set('status', this.value)">${opt('ALL', 'Semua status', f.status)}${opt('isi', 'Sudah diisi', f.status)}${opt('belum', 'Belum diisi', f.status)}</select>
+        <input class="input grow" style="min-width:180px" type="search" placeholder="Cari kegiatan, pengajar, materi…" value="${attr(f.q)}" oninput="S.ui.jur.q=this.value;clearTimeout(Pages.jurnal._t);Pages.jurnal._t=setTimeout(()=>Pages.jurnal.render(),250)">
+      </div></div>
+      <div class="list-stack" style="display:grid;gap:12px">${rows.length ? rows.map(card).join('') : `<div class="card">${emptyState('bi-journal-text', semua.length ? 'Tidak ada sesi yang cocok dengan filter.' : 'Belum ada sesi pengajian yang berlangsung di bulan ini.')}</div>`}</div>`;
+    const s = el.querySelector('input[type=search]'); if (s && f.q && document.activeElement === document.body) { s.focus(); s.setSelectionRange(f.q.length, f.q.length); }
+  },
+  /** Baris untuk cetak & Excel (urut tanggal naik). */
+  data() {
+    return Pages.jurnal.list().slice().reverse().map((k, i) => {
+      const r = S.idx.jur.get(k.ID_Kegiatan) || {}, st = Jurnal.stat(k);
+      return { k, r, st, row: { 'No': i + 1, 'Hari, Tanggal': D.day(k.Tanggal) + ', ' + D.long(k.Tanggal), 'Waktu': k.Waktu_Mulai + '–' + k.Waktu_Selesai,
+        'Kegiatan': k.Nama_Kegiatan, 'Jenjang': isGab(k) ? 'Gabungan' : k.Jenjang + (k.Kelas ? ' ' + k.Kelas : ''), 'Kelompok': isGab(k) ? 'Semua' : Store.kelName(k.ID_Kelompok),
+        'Pengajar': Jurnal.pengajar(k), 'Materi Tersampaikan': r.Materi_Tersampaikan || '', 'Hadir': st.H, 'Izin': st.I, 'Sakit': st.S, 'Alpa': st.A,
+        '% Hadir': st.n ? Math.round(st.pct * 10) / 10 : '', 'Ringkasan': r.Ringkasan || '', 'Kendala': r.Kendala || '', 'Tindak Lanjut': r.Tindak_Lanjut || '',
+        'Foto': Jurnal.foto(r).length, 'Diisi Oleh': r.Diisi_Nama || '' } };
+    });
+  },
+  exportXlsx() {
+    const d = Pages.jurnal.data();
+    if (!d.length) { UI.toast('Tidak ada sesi untuk diekspor.', 'warn'); return; }
+    Excel.export('Jurnal_KBM_' + S.ui.jur.bulan + '_' + D.today(), [{ name: 'Jurnal KBM', rows: d.map(x => x.row) }]);
+  },
+  print() {
+    const d = Pages.jurnal.data(), f = S.ui.jur;
+    if (!d.length) { UI.toast('Tidak ada sesi untuk dicetak.', 'warn'); return; }
+    const kel = Store.allKel() ? (Store.scopeKel() === 'ALL' ? 'Semua Kelompok' : Store.kelName(Store.scopeKel())) : Store.kelName(Store.myKel());
+    const nl = v => esc(v || '').replace(/\n/g, '<br>');
+    let pa = $('#printArea'); if (!pa) { pa = document.createElement('div'); pa.id = 'printArea'; document.body.appendChild(pa); }
+    pa.innerHTML = `<div class="rk-doc"><h2>Jurnal Kegiatan Belajar Mengajar (KBM)</h2>
+      <p>${esc(IdCard.org())} · ${esc(kel)} · ${esc(D.monthLabel(f.bulan))}${f.jenjang !== 'ALL' ? ' · ' + esc(f.jenjang) : ''} · ${d.length} sesi · dicetak ${esc(D.long(D.today()))}</p>
+      <table class="rk"><thead><tr><th>No</th><th>Hari, Tanggal</th><th>Kegiatan / Jenjang</th><th>Pengajar</th><th>Materi Tersampaikan</th><th>Kehadiran</th><th>Ringkasan · Kendala · Tindak Lanjut</th></tr></thead><tbody>
+      ${d.map(({ k, r, st, row }) => `<tr><td>${row.No}</td><td>${esc(row['Hari, Tanggal'])}<br><small>${esc(row.Waktu)}</small></td><td>${esc(k.Nama_Kegiatan)}<br><small>${esc(row.Jenjang)}${Store.allKel() ? ' · ' + esc(row.Kelompok) : ''}</small></td>
+        <td>${esc(row.Pengajar || '–')}</td><td>${nl(r.Materi_Tersampaikan) || '<i>belum diisi</i>'}</td><td>${st.n ? `H ${st.H} · I ${st.I}<br>S ${st.S} · A ${st.A}<br><b>${Math.round(st.pct)}%</b>` : '–'}</td>
+        <td>${r.Ringkasan ? nl(r.Ringkasan) : ''}${r.Kendala ? `<br><b>Kendala:</b> ${nl(r.Kendala)}` : ''}${r.Tindak_Lanjut ? `<br><b>Tindak lanjut:</b> ${nl(r.Tindak_Lanjut)}` : ''}</td></tr>`).join('')}
+      </tbody></table>
+      <div class="jr-ttd"><div>Mengetahui,<br>Ketua / Penerobos Kelompok<div class="sp"></div>( ................................................ )</div><div>${esc(D.long(D.today()))}<br>Pengajar / Guru<div class="sp"></div>( ................................................ )</div></div></div>`;
+    document.body.classList.add('printing');
+    const done = () => { document.body.classList.remove('printing'); window.removeEventListener('afterprint', done); };
+    window.addEventListener('afterprint', done);
+    setTimeout(() => { try { window.print(); } catch (e) { UI.toast('Browser tidak mengizinkan cetak dari halaman ini.', 'warn'); } setTimeout(done, 1500); }, 300);
   }
 };
 
