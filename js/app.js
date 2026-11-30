@@ -1259,7 +1259,7 @@ Pages.jamaah = {
 
       <div class="seg-tabs section-gap" role="tablist" aria-label="Tampilan data jamaah" style="max-width:420px">
         <button type="button" role="tab" class="${f.view !== 'kk' ? 'active' : ''}" aria-selected="${f.view !== 'kk'}" onclick="Pages.jamaah.set('view','list')"><i class="bi bi-list-ul"></i> Daftar Jamaah</button>
-        <button type="button" role="tab" class="${f.view === 'kk' ? 'active' : ''}" aria-selected="${f.view === 'kk'}" onclick="Pages.jamaah.set('view','kk')"><i class="bi bi-house-heart"></i> Per KK <span class="count">${Kk.groups(all).size}</span></button>
+        <button type="button" role="tab" class="${f.view === 'kk' ? 'active' : ''}" aria-selected="${f.view === 'kk'}" onclick="Pages.jamaah.set('view','kk')"><i class="bi bi-house-heart"></i> Jumlah KK <span class="count">${Kk.groups(all).size}</span></button>
       </div>
       <div class="${f.view === 'kk' ? '' : 'card flush '}section-gap" id="jmTable"></div>`;
     $('#jmSearch').addEventListener('input', debounce(e => { S.ui.jm.q = e.target.value; S.ui.jm.page = 1; Pages.jamaah.table(); }, 180));
@@ -1328,7 +1328,7 @@ Pages.jamaah = {
         <div class="field span-2 kk-field"><span class="field-label"><i class="bi bi-house-heart"></i> Kartu Keluarga</span>
           <div class="grid-2" style="gap:10px"><select class="select" name="No_KK" aria-label="Keluarga (KK)">${Kk.options(j)}</select>
           <select class="select" name="Hubungan_KK" aria-label="Hubungan dalam keluarga">${opt('', '— Hubungan dalam keluarga —', j ? j.Hubungan_KK || '' : '')}${HUBUNGAN_KK.map(h => opt(h, h, j ? j.Hubungan_KK || '' : '')).join('')}</select></div>
-          <span class="field-help">Pilih keluarga yang sudah ada, atau "KK baru". No. KK & anggota lain bisa diatur di Data Jamaah → Per KK.</span></div>
+          <span class="field-help">Pilih keluarga yang sudah ada, atau "KK baru". No. KK & anggota lain bisa diatur di Data Jamaah → Jumlah KK.</span></div>
         <label class="field"><span class="field-label">Nama wali / orang tua</span><input class="input" name="Nama_Wali" maxlength="120" placeholder="mis. Bpk. Suryanto, atau 'Mandiri'" value="${attr(j ? j.Nama_Wali : '')}"></label>
         <label class="field"><span class="field-label">No. HP wali / orang tua</span><input class="input" name="No_HP" inputmode="tel" maxlength="16" placeholder="08xxxxxxxxxx" value="${attr(j ? j.No_HP : '')}"></label>
         <label class="field span-2" id="hpJmField" ${j && JENJANG_HP.includes(j.Jenjang) ? '' : 'hidden'}><span class="field-label"><i class="bi bi-phone"></i> No. HP / WhatsApp jamaah</span><input class="input" name="No_HP_Jamaah" inputmode="tel" maxlength="16" placeholder="08xxxxxxxxxx" value="${attr(j ? (j.No_HP_Jamaah || '') : '')}"><span class="field-help">Untuk jenjang Pra Remaja, Remaja, Usia Nikah & Dewasa (nomor pribadi jamaah).</span></label>
