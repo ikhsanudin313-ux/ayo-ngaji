@@ -719,6 +719,26 @@ body.is-guru .no-guru { display: none !important; }
 /* Dapukan pilihan ganda */
 .dpk-pick { display: grid; gap: 10px; }
 .dpk-sel { display: grid; gap: 8px; }
+/* Kartu Keluarga */
+.seg-tabs .count { margin-left: 6px; font-size: 11.5px; padding: 1px 7px; border-radius: 99px; background: rgba(0,0,0,.08); }
+.kk-grid { display: grid; gap: 12px; grid-template-columns: 1fr; }
+@media (min-width: 1100px) { .kk-grid { grid-template-columns: repeat(2, 1fr); } }
+.kk-card, .kk-none { padding: 14px 16px; }
+.kk-head { display: flex; align-items: center; gap: 12px; }
+.kk-ic { width: 42px; height: 42px; flex: none; border-radius: 12px; display: grid; place-items: center; font-size: 20px; background: var(--tint); color: var(--primary); }
+.kk-none .tiny { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.kk-ic.warn { background: var(--warn-bg); color: var(--warn-text); }
+.kk-mem { margin-top: 10px; display: grid; gap: 2px; border-top: 1px solid var(--border); padding-top: 8px; }
+.kk-row, .kk-res button { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 6px 8px; border: 0; border-radius: 10px; background: transparent; text-align: left; font: inherit; color: inherit; cursor: pointer; }
+.kk-row:hover, .kk-row:focus-visible, .kk-res button:hover, .kk-res button:focus-visible { background: var(--surface-2); }
+.kk-row b, .kk-erow b, .kk-res b { display: block; font-size: 14px; font-weight: 600; }
+.kk-row small, .kk-erow small, .kk-res small { display: block; font-size: 12px; color: var(--muted); }
+.kk-edit { display: grid; gap: 6px; }
+.kk-erow { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 10px; }
+.kk-erow .select { width: 170px; flex: none; }
+@media (max-width: 560px) { .kk-erow { flex-wrap: wrap; } .kk-erow .select { width: 100%; order: 3; } }
+.kk-search { position: relative; }
+.kk-res { position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 5; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow-lg, 0 10px 30px rgba(0,0,0,.12)); max-height: 320px; overflow: auto; padding: 4px; }
 /* Jurnal KBM */
 .jr-card { padding: 16px 18px; }
 .jr-card .row { align-items: flex-start; }

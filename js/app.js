@@ -49,6 +49,7 @@ const JENJANG_HP = ['Pra Remaja', 'Remaja', 'Usia Nikah', 'Dewasa'];
 const DAPUKAN = ['994', 'Wakil 994', '995', 'Wakil 995', 'Penulis KU Kelompok', 'KU Kelompok', 'Penulis KU Desa', 'KU Desa', 'Penerobos Desa', 'Penerobos Kelompok',
   "Agnia' Desa", "Agnia' Kelompok", 'Mubalegh Desa', 'Mubalegh Kelompok', 'MT', 'MS', "Ro'yah"];
 const DAPUKAN_LAIN = ['MT', 'MS', "Ro'yah"];
+const HUBUNGAN_KK = ['Kepala Keluarga', 'Istri', 'Suami', 'Anak', 'Menantu', 'Cucu', 'Orang Tua', 'Mertua', 'Famili Lain', 'Lainnya'];
 const DAPUKAN_PENGURUS = DAPUKAN.filter(d => !DAPUKAN_LAIN.includes(d));
 const dpkList = v => String(v || '').split(/[,;\n]/).map(x => x.trim()).filter(Boolean);
 /** Pemilih dapukan: dropdown (pengurus / lainnya / tulis manual) + chip terpilih yang bisa dihapus. */
@@ -296,7 +297,7 @@ const S = {
   page: 'dashboard',
   ui: {
     kel: 'ALL', dashMonth: D.ym(new Date()),
-    jm: { q: '', jenjang: 'ALL', kelas: 'ALL', dapukan: 'ALL', status: 'Aktif', jk: 'ALL', page: 1, per: 10 },
+    jm: { q: '', jenjang: 'ALL', kelas: 'ALL', dapukan: 'ALL', status: 'Aktif', jk: 'ALL', page: 1, per: 10, view: 'list' },
     kur: { jenjang: 'Caberawit', kelas: 'ALL' },
     keg: { jenjang: 'ALL', bulan: D.ym(new Date()), status: 'ALL', q: '' },
     abs: { kegId: null, filter: 'ALL', q: '' },
@@ -1196,7 +1197,7 @@ Pages.jamaah = {
       (f.dapukan === 'ALL' || (f.dapukan === '-' ? !j.Dapukan : f.dapukan === '*PENGURUS' ? dpkList(j.Dapukan).some(x => DAPUKAN_PENGURUS.includes(x)) : dpkList(j.Dapukan).includes(f.dapukan))) &&
       (f.status === 'ALL' || j.Status_Aktif === f.status) &&
       (f.jk === 'ALL' || j.Jenis_Kelamin === f.jk) &&
-      (!q || (j.Nama_Lengkap + ' ' + j.ID_Jamaah + ' ' + j.Nama_Wali + ' ' + j.No_HP + ' ' + (j.No_HP_Jamaah || '') + ' ' + (j.Kelas || '') + ' ' + (j.Dapukan || '')).toLowerCase().includes(q))
+      (!q || (j.Nama_Lengkap + ' ' + j.ID_Jamaah + ' ' + (j.No_KK || '') + ' ' + j.Nama_Wali + ' ' + j.No_HP + ' ' + (j.No_HP_Jamaah || '') + ' ' + (j.Kelas || '') + ' ' + (j.Dapukan || '')).toLowerCase().includes(q))
     ).sort((a, b) => JENJANG.indexOf(a.Jenjang) - JENJANG.indexOf(b.Jenjang) || String(a.Kelas || 'Z').localeCompare(String(b.Kelas || 'Z')) || a.Nama_Lengkap.localeCompare(b.Nama_Lengkap));
   },
   render() {
@@ -1252,17 +1253,22 @@ Pages.jamaah = {
           <select class="select" onchange="Pages.jamaah.set('status',this.value)" aria-label="Status">${Object.keys(STATUS_JM).map(s => opt(s, 'Status: ' + STATUS_JM[s][0] + ' (' + all.filter(x => x.Status_Aktif === s).length + ')', f.status)).join('')}${opt('ALL', 'Semua Status', f.status)}</select>
           <select class="select" onchange="Pages.jamaah.set('dapukan',this.value)" aria-label="Dapukan">${opt('ALL', 'Semua Dapukan', f.dapukan)}${opt('-', 'Tanpa dapukan', f.dapukan)}${opt('*PENGURUS', 'Semua pengurus (994 – Mubalegh)', f.dapukan)}${[...new Set(DAPUKAN.concat(all.flatMap(x => dpkList(x.Dapukan))))].map(d => opt(d, d, f.dapukan)).join('')}</select>
           <select class="select" onchange="Pages.jamaah.set('jk',this.value)" aria-label="Jenis kelamin">${opt('ALL', 'Laki-laki & Wanita', f.jk)}${opt('Ikhwan', 'Laki-laki', f.jk)}${opt('Akhwat', 'Wanita', f.jk)}</select>
-          <button class="btn btn-light btn-sm" onclick="S.ui.jm={q:'',jenjang:'ALL',kelas:'ALL',dapukan:'ALL',status:'Aktif',jk:'ALL',page:1,per:S.ui.jm.per};Pages.jamaah.render()"><i class="bi bi-arrow-counterclockwise"></i> Reset</button>
+          <button class="btn btn-light btn-sm" onclick="S.ui.jm={q:'',jenjang:'ALL',kelas:'ALL',dapukan:'ALL',status:'Aktif',jk:'ALL',page:1,per:S.ui.jm.per,view:S.ui.jm.view};Pages.jamaah.render()"><i class="bi bi-arrow-counterclockwise"></i> Reset</button>
         </div>
       </div>
 
-      <div class="card flush section-gap" id="jmTable"></div>`;
+      <div class="seg-tabs section-gap" role="tablist" aria-label="Tampilan data jamaah" style="max-width:420px">
+        <button type="button" role="tab" class="${f.view !== 'kk' ? 'active' : ''}" aria-selected="${f.view !== 'kk'}" onclick="Pages.jamaah.set('view','list')"><i class="bi bi-list-ul"></i> Daftar Jamaah</button>
+        <button type="button" role="tab" class="${f.view === 'kk' ? 'active' : ''}" aria-selected="${f.view === 'kk'}" onclick="Pages.jamaah.set('view','kk')"><i class="bi bi-house-heart"></i> Per KK <span class="count">${Kk.groups(all).size}</span></button>
+      </div>
+      <div class="${f.view === 'kk' ? '' : 'card flush '}section-gap" id="jmTable"></div>`;
     $('#jmSearch').addEventListener('input', debounce(e => { S.ui.jm.q = e.target.value; S.ui.jm.page = 1; Pages.jamaah.table(); }, 180));
     Pages.jamaah.table();
   },
   set(k, v) { S.ui.jm[k] = v; if (k === 'jenjang') S.ui.jm.kelas = 'ALL'; S.ui.jm.page = 1; Pages.jamaah.render(); },
   page(p) { S.ui.jm.page = p; Pages.jamaah.table(); $('#jmTable').scrollIntoView({ behavior: 'smooth', block: 'start' }); },
   table() {
+    if (S.ui.jm.view === 'kk') return Kk.render();
     const rows = Pages.jamaah.filtered(), f = S.ui.jm;
     const pages = Math.max(1, Math.ceil(rows.length / f.per));
     f.page = clamp(f.page, 1, pages);
@@ -1319,6 +1325,10 @@ Pages.jamaah = {
         <div class="field span-2"><span class="field-label">Dapukan <span class="tiny muted">(boleh lebih dari satu)</span></span>
           ${DpkPick.html(j ? j.Dapukan : '')}
           <span class="field-help">Pilih dari daftar atau "Tulis manual". Dapukan Pengurus menentukan daftar absen Pengajian Pengurus; MT/MS untuk Pengajian MT/MS.</span></div>
+        <div class="field span-2 kk-field"><span class="field-label"><i class="bi bi-house-heart"></i> Kartu Keluarga</span>
+          <div class="grid-2" style="gap:10px"><select class="select" name="No_KK" aria-label="Keluarga (KK)">${Kk.options(j)}</select>
+          <select class="select" name="Hubungan_KK" aria-label="Hubungan dalam keluarga">${opt('', '— Hubungan dalam keluarga —', j ? j.Hubungan_KK || '' : '')}${HUBUNGAN_KK.map(h => opt(h, h, j ? j.Hubungan_KK || '' : '')).join('')}</select></div>
+          <span class="field-help">Pilih keluarga yang sudah ada, atau "KK baru". No. KK & anggota lain bisa diatur di Data Jamaah → Per KK.</span></div>
         <label class="field"><span class="field-label">Nama wali / orang tua</span><input class="input" name="Nama_Wali" maxlength="120" placeholder="mis. Bpk. Suryanto, atau 'Mandiri'" value="${attr(j ? j.Nama_Wali : '')}"></label>
         <label class="field"><span class="field-label">No. HP wali / orang tua</span><input class="input" name="No_HP" inputmode="tel" maxlength="16" placeholder="08xxxxxxxxxx" value="${attr(j ? j.No_HP : '')}"></label>
         <label class="field span-2" id="hpJmField" ${j && JENJANG_HP.includes(j.Jenjang) ? '' : 'hidden'}><span class="field-label"><i class="bi bi-phone"></i> No. HP / WhatsApp jamaah</span><input class="input" name="No_HP_Jamaah" inputmode="tel" maxlength="16" placeholder="08xxxxxxxxxx" value="${attr(j ? (j.No_HP_Jamaah || '') : '')}"><span class="field-help">Untuk jenjang Pra Remaja, Remaja, Usia Nikah & Dewasa (nomor pribadi jamaah).</span></label>
@@ -1367,6 +1377,7 @@ Pages.jamaah = {
       rec.No_HP_Jamaah = JENJANG_HP.includes(rec.Jenjang) ? (fd.No_HP_Jamaah || '').replace(/[\s-]/g, '') : '';
       rec.Kelas = rec.Jenjang === 'Caberawit' ? (fd.Kelas || '') : '';
       rec.Dapukan = $$('[name=DPK]', m.el).map(x => x.value).join(', ');
+      rec.No_KK = fd.No_KK || ''; rec.Hubungan_KK = rec.No_KK ? (fd.Hubungan_KK || '') : '';
       const dup = S.d.jamaah.find(x => x.ID_Jamaah !== rec.ID_Jamaah && x.Nama_Lengkap.toLowerCase() === rec.Nama_Lengkap.toLowerCase() && x.Tanggal_Lahir === rec.Tanggal_Lahir);
       const go = () => {
         m.close();
@@ -1488,9 +1499,12 @@ Pages.jamaah = {
     const rows = Pages.jamaah.filtered().map(j => ({
       'ID Jamaah': j.ID_Jamaah, 'Nama Lengkap': j.Nama_Lengkap, 'Jenis Kelamin': jkLabel(j.Jenis_Kelamin), 'Tempat Lahir': j.Tempat_Lahir || '', 'Tanggal Lahir': j.Tanggal_Lahir, 'Umur': D.age(j.Tanggal_Lahir),
       'Jenjang': j.Jenjang, 'Kelas': j.Kelas || '', 'Dapukan': j.Dapukan || '', 'Kelompok': Store.kelName(j.ID_Kelompok), 'No HP Jamaah': j.No_HP_Jamaah || '', 'Nama Wali': j.Nama_Wali, 'No HP Wali': j.No_HP, 'Alamat': j.Alamat, 'Status': (STATUS_JM[j.Status_Aktif] || [j.Status_Aktif])[0], 'Tanggal Status': j.Tanggal_Status || '', 'Keterangan Status': j.Keterangan_Status || '',
-      'Kehadiran (%)': Stats.jamAttendance(j.ID_Jamaah).pct
+      'Kehadiran (%)': Stats.jamAttendance(j.ID_Jamaah).pct, 'No KK': Kk.nomor(j.No_KK), 'Hubungan KK': j.Hubungan_KK || ''
     }));
-    Excel.export('Data_Jamaah_' + Store.scopeLabel().replace(/\W+/g, '_') + '_' + D.today(), [{ name: 'Data Jamaah', rows }]);
+    const kk = [];
+    Kk.groups(Pages.jamaah.filtered()).forEach((mem, key) => { const kp = Kk.kepala(mem); Kk.urut(mem).forEach(j => kk.push({ 'No KK': Kk.nomor(key) || '(belum diisi)', 'Kepala Keluarga': kp.Nama_Lengkap,
+      'Nama Anggota': j.Nama_Lengkap, 'Hubungan': j.Hubungan_KK || '', 'Jenis Kelamin': jkLabel(j.Jenis_Kelamin), 'Tanggal Lahir': j.Tanggal_Lahir, 'Umur': D.age(j.Tanggal_Lahir), 'Jenjang': j.Jenjang, 'Kelompok': Store.kelName(j.ID_Kelompok), 'Alamat': kp.Alamat || '' })); });
+    Excel.export('Data_Jamaah_' + Store.scopeLabel().replace(/\W+/g, '_') + '_' + D.today(), [{ name: 'Data Jamaah', rows }].concat(kk.length ? [{ name: 'Per KK', rows: kk }] : []));
   }
 };
 
@@ -1658,9 +1672,114 @@ const Dokumen = {
   }
 };
 
+/* ───────────────────────── KARTU KELUARGA (data jamaah per KK) ───────────────────────── */
+const Kk = {
+  /** Kelompokkan daftar jamaah per No. KK → Map(kunci → [jamaah]). */
+  groups(list) {
+    const g = new Map();
+    (list || []).forEach(j => { if (j.No_KK) { let a = g.get(j.No_KK); if (!a) g.set(j.No_KK, a = []); a.push(j); } });
+    return g;
+  },
+  /** Nomor KK untuk ditampilkan ('' bila masih kode sementara KK-xxxx). */
+  nomor(key) { return key && !/^KK-|^\*$/.test(key) ? key : ''; },
+  label(key) { const n = Kk.nomor(key); return n ? n.replace(/(\d{4})(?=\d)/g, '$1 ') : 'No. KK belum diisi'; },
+  urut(mem) { return mem.slice().sort((a, b) => (HUBUNGAN_KK.indexOf(a.Hubungan_KK || 'Lainnya') - HUBUNGAN_KK.indexOf(b.Hubungan_KK || 'Lainnya')) || String(a.Tanggal_Lahir).localeCompare(String(b.Tanggal_Lahir))); },
+  kepala(mem) { return mem.find(j => j.Hubungan_KK === 'Kepala Keluarga') || mem.slice().sort((a, b) => String(a.Tanggal_Lahir).localeCompare(String(b.Tanggal_Lahir)))[0]; },
+  /** Pilihan keluarga untuk form jamaah (keluarga di kelompok yang sama). */
+  options(j) {
+    const cur = j ? j.No_KK || '' : '', kel = j ? j.ID_Kelompok : Store.myKel();
+    const fams = [...Kk.groups(Store.jamaahScope(true, true)).entries()].filter(([k, mem]) => k === cur || mem.some(x => x.ID_Kelompok === kel) || Store.allKel())
+      .map(([k, mem]) => [k, 'Keluarga ' + Kk.kepala(mem).Nama_Lengkap + ' · ' + (Kk.nomor(k) || 'tanpa No. KK') + ' (' + mem.length + ')']).sort((a, b) => a[1].localeCompare(b[1]));
+    return opt('', '— Belum / tidak masuk KK —', cur) + opt('*', '+ KK baru (atur No. KK nanti)', cur) + fams.map(([k, l]) => opt(k, l, cur)).join('');
+  },
+  canEdit() { return !Store.readOnly(); },
+  render() {
+    const f = S.ui.jm, rows = Pages.jamaah.filtered(), scope = Store.jamaahScope(true, true), allG = Kk.groups(scope);
+    const keys = [...new Set(rows.filter(j => j.No_KK).map(j => j.No_KK))];
+    const fams = keys.map(k => ({ k, mem: Kk.urut(allG.get(k) || []) })).filter(x => x.mem.length)
+      .sort((a, b) => Kk.kepala(a.mem).Nama_Lengkap.localeCompare(Kk.kepala(b.mem).Nama_Lengkap));
+    const tanpa = rows.filter(j => !j.No_KK), edit = Kk.canEdit();
+    const pages = Math.max(1, Math.ceil(fams.length / f.per)); f.page = clamp(f.page, 1, pages);
+    const slice = fams.slice((f.page - 1) * f.per, f.page * f.per);
+    const card = ({ k, mem }) => {
+      const kp = Kk.kepala(mem), gen = mem.filter(j => j.Jenjang !== 'Dewasa').length, kels = [...new Set(mem.map(j => Store.kelName(j.ID_Kelompok)))];
+      return `<div class="card kk-card"><div class="kk-head"><div class="kk-ic"><i class="bi bi-house-heart"></i></div>
+          <div class="grow"><div class="cell-strong">Keluarga ${esc(kp.Nama_Lengkap)}</div>
+            <div class="jr-meta" style="margin-top:2px"><span class="mono">${esc(Kk.label(k))}</span><span>${mem.length} anggota · ${mem.length - gen} dewasa · ${gen} generus</span><span>${esc(kels.join(', '))}</span>${kp.Alamat ? `<span><i class="bi bi-geo-alt"></i> ${esc(kp.Alamat.slice(0, 60))}</span>` : ''}</div></div>
+          ${edit ? `<button class="btn btn-light btn-sm" onclick="Kk.form('${attr(k)}')"><i class="bi bi-pencil-square"></i> Kelola</button>` : ''}</div>
+        <div class="kk-mem">${mem.map(j => `<button type="button" class="kk-row" onclick="Pages.jamaah.profile('${j.ID_Jamaah}')">${avatar(j, 'sm')}
+            <span class="grow"><b>${esc(j.Nama_Lengkap)}</b><small>${esc(j.Hubungan_KK || 'Anggota')} · ${jkLabel(j.Jenis_Kelamin)} · ${D.age(j.Tanggal_Lahir)} th</small></span>
+            ${jjBadge(j.Jenjang)}${j.Status_Aktif !== 'Aktif' ? `<span class="badge b-outline">${esc((STATUS_JM[j.Status_Aktif] || [j.Status_Aktif])[0])}</span>` : ''}</button>`).join('')}</div></div>`;
+    };
+    $('#jmTable').innerHTML = `
+      ${tanpa.length ? `<div class="card kk-none mb-3"><div class="kk-head"><div class="kk-ic warn"><i class="bi bi-person-exclamation"></i></div>
+          <div class="grow"><div class="cell-strong">${tanpa.length} jamaah belum masuk KK</div><div class="tiny muted">${tanpa.slice(0, 12).map(j => esc(j.Nama_Lengkap)).join(', ')}${tanpa.length > 12 ? ', …' : ''}</div></div>
+          ${edit ? `<button class="btn btn-primary btn-sm" onclick="Kk.form()"><i class="bi bi-plus-lg"></i> Buat KK</button>` : ''}</div></div>`
+        : edit ? `<div class="row mb-3" style="justify-content:flex-end"><button class="btn btn-primary btn-sm" onclick="Kk.form()"><i class="bi bi-plus-lg"></i> Buat KK</button></div>` : ''}
+      ${slice.length ? `<div class="kk-grid">${slice.map(card).join('')}</div>` : `<div class="card">${emptyState('bi-house-heart', keys.length ? 'Tidak ada keluarga yang cocok.' : 'Belum ada data KK. Klik "Buat KK" untuk mengelompokkan jamaah per keluarga.')}</div>`}
+      ${pages > 1 ? `<div class="row mt-3" style="justify-content:center;gap:8px"><button class="btn btn-light btn-sm" ${f.page <= 1 ? 'disabled' : ''} onclick="Pages.jamaah.page(${f.page - 1})"><i class="bi bi-chevron-left"></i></button><span class="small muted">Halaman ${f.page} dari ${pages} · ${fams.length} keluarga</span><button class="btn btn-light btn-sm" ${f.page >= pages ? 'disabled' : ''} onclick="Pages.jamaah.page(${f.page + 1})"><i class="bi bi-chevron-right"></i></button></div>` : ''}`;
+  },
+  /** Buat / kelola satu KK: No. KK, anggota & hubungannya. */
+  form(key) {
+    const scope = Store.jamaahScope(true, true), mem0 = key ? Kk.urut(scope.filter(j => j.No_KK === key)) : [];
+    let mem = mem0.map(j => ({ id: j.ID_Jamaah, h: j.Hubungan_KK || '' }));
+    const m = UI.modal({ title: key ? 'Kelola Kartu Keluarga' : 'Buat Kartu Keluarga', size: 'lg',
+      body: `<div class="form-grid">
+        <label class="field"><span class="field-label">No. KK</span><input class="input mono" id="kkNo" inputmode="numeric" maxlength="24" placeholder="16 digit, boleh dikosongkan dulu" value="${attr(Kk.nomor(key))}">
+          <span class="field-help">Kosongkan bila belum tahu — keluarga tetap tersimpan dan nomornya bisa diisi nanti.</span></label>
+        <div class="field"><span class="field-label">Anggota keluarga</span><div id="kkMem" class="kk-edit"></div></div>
+        <div class="field"><span class="field-label">Tambah anggota</span><div class="kk-search"><input class="input" id="kkQ" placeholder="Ketik nama jamaah…" autocomplete="off"><div id="kkRes" class="kk-res" hidden></div></div></div>
+        <div id="kkErr" class="form-error" hidden></div></div>`,
+      foot: `${key ? '<button class="btn btn-light" id="kkBubar" style="margin-right:auto"><i class="bi bi-x-octagon"></i> Bubarkan KK</button>' : ''}<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="kkSave"><i class="bi bi-check-lg"></i> Simpan</button>` });
+    const J = id => S.idx.jam.get(id);
+    const draw = () => {
+      $('#kkMem', m.el).innerHTML = mem.length ? mem.map((x, i) => { const j = J(x.id); return `<div class="kk-erow">${avatar(j, 'sm')}<span class="grow"><b>${esc(j.Nama_Lengkap)}</b><small>${jkLabel(j.Jenis_Kelamin)} · ${D.age(j.Tanggal_Lahir)} th · ${esc(j.Jenjang)}${j.No_KK && j.No_KK !== key ? ' · <span style="color:var(--warn-text)">pindah dari KK lain</span>' : ''}</small></span>
+          <select class="select" data-i="${i}" aria-label="Hubungan ${attr(j.Nama_Lengkap)}">${opt('', 'Hubungan…', x.h)}${HUBUNGAN_KK.map(h => opt(h, h, x.h)).join('')}</select>
+          <button type="button" class="icon-btn sm" data-x="${i}" aria-label="Keluarkan ${attr(j.Nama_Lengkap)}"><i class="bi bi-x-lg"></i></button></div>`; }).join('')
+        : '<div class="muted small">Belum ada anggota. Cari nama di bawah untuk menambahkan.</div>';
+      m.el.querySelectorAll('#kkMem select').forEach(sel => { sel.onchange = () => { mem[+sel.dataset.i].h = sel.value; }; });
+      m.el.querySelectorAll('#kkMem [data-x]').forEach(b => { b.onclick = () => { mem.splice(+b.dataset.x, 1); draw(); }; });
+    };
+    const q = $('#kkQ', m.el), res = $('#kkRes', m.el);
+    q.addEventListener('input', () => {
+      const t = q.value.trim().toLowerCase();
+      if (t.length < 2) { res.hidden = true; return; }
+      const hit = scope.filter(j => !mem.some(x => x.id === j.ID_Jamaah) && (j.Nama_Lengkap.toLowerCase().includes(t) || j.ID_Jamaah.toLowerCase().includes(t))).slice(0, 8);
+      res.innerHTML = hit.length ? hit.map(j => `<button type="button" data-add="${j.ID_Jamaah}">${avatar(j, 'sm')}<span class="grow"><b>${esc(j.Nama_Lengkap)}</b><small>${esc(j.Jenjang)} · ${D.age(j.Tanggal_Lahir)} th · ${esc(Store.kelName(j.ID_Kelompok))}${j.No_KK ? ' · sudah di KK ' + esc(Kk.kepala(scope.filter(x => x.No_KK === j.No_KK)).Nama_Lengkap) : ''}</small></span><i class="bi bi-plus-circle"></i></button>`).join('')
+        : '<div class="muted small" style="padding:10px">Tidak ditemukan.</div>';
+      res.hidden = false;
+      res.querySelectorAll('[data-add]').forEach(b => { b.onclick = () => {
+        const j = J(b.dataset.add); if (mem.length >= 30) { UI.toast('Maksimal 30 anggota.', 'warn'); return; }
+        mem.push({ id: j.ID_Jamaah, h: !mem.some(x => x.h === 'Kepala Keluarga') && j.Jenjang === 'Dewasa' && j.Jenis_Kelamin === 'Ikhwan' ? 'Kepala Keluarga' : (j.Jenjang === 'Dewasa' ? '' : 'Anak') });
+        q.value = ''; res.hidden = true; draw(); q.focus(); }; });
+    });
+    const err = t => { const e = $('#kkErr', m.el); e.textContent = t || ''; e.hidden = !t; };
+    const kirim = async (btn, anggota) => {
+      UI.busy(btn, true, 'Menyimpan…'); err('');
+      try {
+        const r = await API.run('apiSaveKK', { lama: key || '', No_KK: $('#kkNo', m.el).value.replace(/\s+/g, ''), anggota });
+        r.ubah.forEach(x => Store.upsert('jamaah', Object.assign({}, J(x.ID_Jamaah), x), 'ID_Jamaah'));
+        Store.index(); Store.persist(); m.close(); Pages.jamaah.render();
+        UI.toast(anggota.length ? 'Kartu Keluarga tersimpan (' + anggota.length + ' anggota).' : 'KK dibubarkan; anggota kembali tanpa KK.', 'ok');
+      } catch (e) { err(e.message); UI.busy(btn, false); }
+    };
+    $('#kkSave', m.el).onclick = e => {
+      if (!mem.length) return err('Tambahkan minimal satu anggota.');
+      if (mem.filter(x => x.h === 'Kepala Keluarga').length > 1) return err('Hanya boleh satu Kepala Keluarga.');
+      if (mem.some(x => !x.h)) return err('Pilih hubungan dalam keluarga untuk setiap anggota.');
+      const no = $('#kkNo', m.el).value.replace(/[\s.\-]/g, '');
+      if (no && !/^\d{8,20}$/.test(no)) return err('No. KK harus berupa angka (biasanya 16 digit).');
+      kirim(e.currentTarget, mem.map(x => ({ ID_Jamaah: x.id, Hubungan_KK: x.h })));
+    };
+    const bb = $('#kkBubar', m.el);
+    if (bb) bb.onclick = async e => { const btn = e.currentTarget; if (await UI.confirm('Bubarkan KK ini? Data jamaah tidak dihapus — hanya pengelompokan keluarganya yang dilepas.', { ok: 'Bubarkan', danger: true })) kirim(btn, []); };
+    draw();
+  }
+};
+
 /* ───────────────────────── IMPOR JAMAAH DARI EXCEL ───────────────────────── */
 const JamImpor = {
-  KOLOM: ['ID_Jamaah', 'Nama_Lengkap', 'Jenis_Kelamin', 'Tanggal_Lahir', 'Tempat_Lahir', 'Kelompok', 'Kelas', 'Dapukan', 'Nama_Wali', 'No_HP', 'No_HP_Jamaah', 'Alamat', 'Jenjang', 'Status'],
+  KOLOM: ['ID_Jamaah', 'Nama_Lengkap', 'Jenis_Kelamin', 'Tanggal_Lahir', 'Tempat_Lahir', 'Kelompok', 'Kelas', 'Dapukan', 'Nama_Wali', 'No_HP', 'No_HP_Jamaah', 'Alamat', 'Jenjang', 'Status', 'No_KK', 'Hubungan_KK'],
   WAJIB: ['Nama_Lengkap', 'Jenis_Kelamin', 'Tanggal_Lahir'],
   multiKel() { return Store.allKel() || Store.guruSemua(); },
   /** isi = true → berisi data jamaah saat ini (untuk diedit massal); false → template kosong + contoh. */
@@ -1672,14 +1791,14 @@ const JamImpor = {
       const defKel = JamImpor.multiKel() ? ((S.d.kelompok[0] || {}).Nama_Kelompok || '') : kelNm(Store.myKel());
       let rows = isi ? Store.jamaahScope(true).map(j => ({ ID_Jamaah: j.ID_Jamaah, Nama_Lengkap: j.Nama_Lengkap, Jenis_Kelamin: jkLabel(j.Jenis_Kelamin), Tanggal_Lahir: j.Tanggal_Lahir,
           Tempat_Lahir: j.Tempat_Lahir || '', Kelompok: kelNm(j.ID_Kelompok), Kelas: j.Kelas || '', Dapukan: j.Dapukan || '', Nama_Wali: j.Nama_Wali || '', No_HP: j.No_HP || '',
-          No_HP_Jamaah: j.No_HP_Jamaah || '', Alamat: j.Alamat || '', Jenjang: j.Jenjang_Manual === 'Ya' ? j.Jenjang : '', Status: j.Status_Aktif })) : [];
+          No_HP_Jamaah: j.No_HP_Jamaah || '', Alamat: j.Alamat || '', Jenjang: j.Jenjang_Manual === 'Ya' ? j.Jenjang : '', Status: j.Status_Aktif, No_KK: j.No_KK || '', Hubungan_KK: j.Hubungan_KK || '' })) : [];
       if (!rows.length) rows = [
-        { ID_Jamaah: '', Nama_Lengkap: 'Ahmad Fauzan', Jenis_Kelamin: 'Laki-laki', Tanggal_Lahir: '2015-03-21', Tempat_Lahir: 'Ketapang', Kelompok: defKel, Kelas: 'A4', Dapukan: '', Nama_Wali: 'Bpk. Suryanto', No_HP: '081234567890', No_HP_Jamaah: '', Alamat: 'Jl. Merdeka No. 1', Jenjang: '', Status: 'Aktif' },
-        { ID_Jamaah: '', Nama_Lengkap: 'Siti Aminah', Jenis_Kelamin: 'Wanita', Tanggal_Lahir: '21/07/1990', Tempat_Lahir: 'Pontianak', Kelompok: defKel, Kelas: '', Dapukan: 'MT, KU Desa', Nama_Wali: 'Mandiri', No_HP: '', No_HP_Jamaah: '085712345678', Alamat: '', Jenjang: '', Status: 'Aktif' }];
+        { ID_Jamaah: '', Nama_Lengkap: 'Ahmad Fauzan', Jenis_Kelamin: 'Laki-laki', Tanggal_Lahir: '2015-03-21', Tempat_Lahir: 'Ketapang', Kelompok: defKel, Kelas: 'A4', Dapukan: '', Nama_Wali: 'Bpk. Suryanto', No_HP: '081234567890', No_HP_Jamaah: '', Alamat: 'Jl. Merdeka No. 1', Jenjang: '', Status: 'Aktif', No_KK: '6104010101100001', Hubungan_KK: 'Anak' },
+        { ID_Jamaah: '', Nama_Lengkap: 'Siti Aminah', Jenis_Kelamin: 'Wanita', Tanggal_Lahir: '21/07/1990', Tempat_Lahir: 'Pontianak', Kelompok: defKel, Kelas: '', Dapukan: 'MT, KU Desa', Nama_Wali: 'Mandiri', No_HP: '', No_HP_Jamaah: '085712345678', Alamat: '', Jenjang: '', Status: 'Aktif', No_KK: 'KK-SITI01', Hubungan_KK: 'Kepala Keluarga' }];
       const ws = XLSX.utils.json_to_sheet(rows, { header: JamImpor.KOLOM });
-      ws['!cols'] = [14, 26, 12, 13, 14, 20, 7, 22, 20, 15, 15, 30, 11, 9].map(w => ({ wch: w }));
-      // nomor HP & tanggal sebagai teks agar angka 0 di depan tidak hilang
-      Object.keys(ws).filter(a => /^[DJK]\d+$/.test(a) && a !== 'D1' && a !== 'J1' && a !== 'K1').forEach(a => { ws[a].t = 's'; ws[a].z = '@'; });
+      ws['!cols'] = [14, 26, 12, 13, 14, 20, 7, 22, 20, 15, 15, 30, 11, 9, 20, 16].map(w => ({ wch: w }));
+      // nomor HP, No. KK & tanggal sebagai teks agar angka 0 di depan / digit KK tidak hilang
+      Object.keys(ws).filter(a => /^[DJKO]\d+$/.test(a) && !/^[DJKO]1$/.test(a)).forEach(a => { ws[a].t = 's'; ws[a].z = '@'; });
       const P = [['PETUNJUK IMPOR JAMAAH AYO NGAJI'], [''],
         ['Kolom wajib', 'Nama_Lengkap, Jenis_Kelamin (Laki-laki / Wanita), Tanggal_Lahir.'],
         ['Tanggal_Lahir', 'Format 2015-03-21, 21/03/2015, atau 21 Maret 2015. Jenjang dihitung otomatis dari usia.'],
@@ -1689,7 +1808,9 @@ const JamImpor = {
         ['No_HP / No_HP_Jamaah', 'HP wali/orang tua dan HP jamaah (Pra Remaja ke atas). Tulis 08xxxxxxxxxx.'],
         ['Jenjang', 'Kosongkan agar otomatis dari usia. Isi hanya bila ingin mengatur jenjang manual.'],
         ['Status', 'Aktif atau Nonaktif (kosong = Aktif untuk jamaah baru).'],
-        ['ID_Jamaah', 'Kosongkan untuk jamaah baru. Isi ID yang ada untuk memperbarui data jamaah tersebut.'], [''],
+        ['ID_Jamaah', 'Kosongkan untuk jamaah baru. Isi ID yang ada untuk memperbarui data jamaah tersebut.'],
+        ['No_KK', 'Nomor Kartu Keluarga (16 digit, ketik sebagai TEKS). Anggota keluarga diberi No_KK yang sama. Bila nomor belum tahu, pakai kode bebas berawalan KK- (mis. KK-AHMAD1).'],
+        ['Hubungan_KK', HUBUNGAN_KK.join(', ') + '.'], [''],
         ['Catatan', '• Impor aman diulang: jamaah dengan ID sama, atau nama + tanggal lahir + kelompok sama, akan diperbarui (tidak dobel).'],
         ['', '• Bila ada satu baris salah, tidak ada data yang disimpan. Perbaiki baris yang disebutkan lalu impor lagi.'],
         ['', '• Hapus 2 baris contoh sebelum mengisi data asli. Maksimal 2.000 jamaah per file.']];
@@ -1723,9 +1844,11 @@ const JamImpor = {
     const nm = wb.SheetNames.find(x => norm(x) === 'jamaah') || wb.SheetNames[0];
     const alias = { nama: 'Nama_Lengkap', namalengkap: 'Nama_Lengkap', jk: 'Jenis_Kelamin', jeniskelamin: 'Jenis_Kelamin', tgllahir: 'Tanggal_Lahir', tanggallahir: 'Tanggal_Lahir',
       tempatlahir: 'Tempat_Lahir', kelompok: 'Kelompok', namakelompok: 'Kelompok', kelas: 'Kelas', dapukan: 'Dapukan', namawali: 'Nama_Wali', wali: 'Nama_Wali', nohp: 'No_HP', hpwali: 'No_HP',
-      nohpwali: 'No_HP', nohpjamaah: 'No_HP_Jamaah', hpjamaah: 'No_HP_Jamaah', alamat: 'Alamat', jenjang: 'Jenjang', status: 'Status', idjamaah: 'ID_Jamaah', id: 'ID_Jamaah' };
+      nohpwali: 'No_HP', nohpjamaah: 'No_HP_Jamaah', hpjamaah: 'No_HP_Jamaah', alamat: 'Alamat', jenjang: 'Jenjang', status: 'Status', idjamaah: 'ID_Jamaah', id: 'ID_Jamaah',
+      nokk: 'No_KK', kk: 'No_KK', nomorkk: 'No_KK', nokartukeluarga: 'No_KK', hubungankk: 'Hubungan_KK', hubungan: 'Hubungan_KK', statusdalamkeluarga: 'Hubungan_KK', shdk: 'Hubungan_KK' };
     const rows = XLSX.utils.sheet_to_json(wb.Sheets[nm], { defval: '', raw: true }).map(r => {
       const o = {}; Object.keys(r).forEach(k => { const c = alias[norm(k)]; if (c) o[c] = r[k]; });
+      if (typeof o.No_KK === 'number') o.No_KK = o.No_KK > 1e15 ? '!' + o.No_KK.toFixed(0) : o.No_KK.toFixed(0); // angka >15 digit dipotong Excel
       Object.keys(o).forEach(k => { o[k] = k === 'Tanggal_Lahir' ? JamImpor.tgl(o[k]) : (k === 'No_HP' || k === 'No_HP_Jamaah') ? JamImpor.hp(o[k]) : String(o[k] == null ? '' : o[k]).trim(); });
       return o;
     }).filter(o => Object.values(o).some(Boolean));
@@ -1742,6 +1865,7 @@ const JamImpor = {
       else if (!jk(r.Jenis_Kelamin)) errs.push(b + 'jenis kelamin harus Laki-laki atau Wanita.');
       else if (!r.Tanggal_Lahir) errs.push(b + 'tanggal lahir wajib diisi.');
       else if (JamImpor.multiKel() && !kelOk(r.Kelompok)) errs.push(b + `kelompok "${r.Kelompok}" tidak ditemukan.`);
+      else if (String(r.No_KK || '').startsWith('!')) errs.push(b + 'No. KK terbaca sebagai angka oleh Excel sehingga digit terakhirnya hilang. Ubah format kolom No_KK menjadi Teks lalu ketik ulang.');
     });
     return errs;
   },
