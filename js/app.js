@@ -1490,6 +1490,37 @@ Pages.jamaah = {
   }
 };
 
+/* ───────────────────────── PASANG APLIKASI (PWA) ───────────────────────── */
+const Pasang = {
+  evt: null,
+  standalone() { try { return matchMedia('(display-mode: standalone)').matches || navigator.standalone === true; } catch (e) { return false; } },
+  ios() { return /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1); },
+  /** Tombol tampil bila aplikasi belum terpasang dan browser mendukung (Android/Chrome: prompt; iPhone: petunjuk). */
+  refresh() {
+    const ok = !Pasang.standalone() && (Pasang.evt || Pasang.ios() || /android/i.test(navigator.userAgent));
+    $$('.pasang-btn').forEach(b => { b.hidden = !ok; });
+  },
+  async klik() {
+    if (Pasang.evt) {
+      const e = Pasang.evt; Pasang.evt = null;
+      e.prompt();
+      try { const r = await e.userChoice; if (r && r.outcome === 'accepted') UI.toast('Ayo Ngaji sedang dipasang di perangkat Anda.', 'ok'); } catch (x) { /* abaikan */ }
+      Pasang.refresh(); return;
+    }
+    const ios = Pasang.ios();
+    UI.modal({ title: 'Pasang Ayo Ngaji di HP', size: 'sm',
+      body: ios ? `<ol class="steps-list"><li>Buka halaman ini di <b>Safari</b>.</li><li class="mt-2">Ketuk tombol <b>Bagikan</b> <i class="bi bi-box-arrow-up"></i> di bawah layar.</li><li class="mt-2">Pilih <b>Tambah ke Layar Utama</b> (Add to Home Screen), lalu <b>Tambah</b>.</li></ol>`
+        : `<ol class="steps-list"><li>Buka halaman ini di <b>Google Chrome</b>.</li><li class="mt-2">Ketuk menu <b>⋮</b> di kanan atas.</li><li class="mt-2">Pilih <b>Instal aplikasi</b> atau <b>Tambahkan ke layar utama</b>, lalu <b>Instal</b>.</li></ol>`,
+      foot: '<button class="btn btn-primary" data-close>Mengerti</button>' });
+  },
+  init() {
+    window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); Pasang.evt = e; Pasang.refresh(); });
+    window.addEventListener('appinstalled', () => { Pasang.evt = null; Pasang.refresh(); UI.toast('Ayo Ngaji berhasil dipasang. Buka dari layar utama HP Anda.', 'ok'); });
+    Pasang.refresh();
+  }
+};
+Pasang.init();
+
 /* ───────────────────────── LAMPIRAN FILE (materi & target) ───────────────────────── */
 const Lampiran = {
   MAKS: 5, MB: 25,

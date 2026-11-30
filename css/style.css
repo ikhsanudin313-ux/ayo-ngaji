@@ -718,6 +718,16 @@ body.is-guru .no-guru { display: none !important; }
 .jm-izin i { font-size: 18px; margin-top: 1px; }
 /* Dapukan pilihan ganda */
 .dpk-pick { display: grid; gap: 10px; }
+.dpk-sel { display: grid; gap: 8px; }
+/* Tombol pasang aplikasi (PWA) */
+.pasang-side { margin: 8px 12px 0; width: auto; }
+@media (display-mode: standalone) { .pasang-btn { display: none !important; } }
+.dpk-chosen { display: flex; flex-wrap: wrap; gap: 6px; min-height: 36px; align-items: center; }
+.dpk-chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 4px 4px 12px; border-radius: 999px; background: var(--gold-bg, #FBF3DC); border: 1px solid var(--gold); color: var(--gold-text, #7A5B00); font-size: 13px; font-weight: 600; }
+.dpk-chip button { display: inline-grid; place-items: center; width: 28px; height: 28px; border: 0; border-radius: 50%; background: transparent; color: inherit; cursor: pointer; }
+.dpk-chip button:hover, .dpk-chip button:focus-visible { background: rgba(0,0,0,.08); }
+.dpk-manual { display: flex; gap: 8px; }
+.dpk-manual .input { flex: 1; }
 .dpk-grp small { display: block; font-size: 12px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin-bottom: 6px; }
 .dpk-grp > div { display: flex; flex-wrap: wrap; gap: 6px; }
 .dpk-opt { position: relative; cursor: pointer; }

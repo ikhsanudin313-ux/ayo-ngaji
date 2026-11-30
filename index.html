@@ -6,6 +6,13 @@
   <meta name="theme-color" content="#0F6B4F">
   <meta name="description" content="Ayo Ngaji — database jamaah, jadwal pengajian, absensi & capaian.">
   <title>Ayo Ngaji</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Ayo Ngaji">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <!-- Font & ikon dimuat tanpa menahan tampilan: bila CDN lambat/terblokir, aplikasi tetap terbuka -->
@@ -126,6 +133,7 @@
         <button type="submit" class="btn btn-primary btn-block" id="waliBtn"><i class="bi bi-box-arrow-in-right"></i> Masuk</button>
         <p class="tiny muted center mt-3">Belum punya PIN atau lupa? Hubungi pengurus/pengajar kelompok.</p>
       </form>
+      <button type="button" class="btn btn-light btn-block pasang-btn mt-3" onclick="Pasang.klik()" hidden><i class="bi bi-phone"></i> Pasang Aplikasi di HP</button>
       </div>
     </div>
   </div>
@@ -143,6 +151,7 @@
       </div>
       <div class="kel-switch" id="kelSwitch"></div>
       <nav id="sideNav" class="side-nav"></nav>
+      <button type="button" class="btn btn-soft btn-block pasang-btn pasang-side" onclick="Pasang.klik()" hidden><i class="bi bi-download"></i> Pasang Aplikasi</button>
       <div class="sync-card">
         <div class="sync-row"><span class="dot dot-ok" id="syncDot"></span><span id="syncCardText">Sinkron Google Workspace</span></div>
         <div class="sync-links">
@@ -204,5 +213,11 @@
 
   <script src="js/config.js"></script>
   <script src="js/app.js"></script>
+  <script>
+    /* PWA: daftarkan service worker (hanya di HTTPS) agar aplikasi bisa dipasang & dibuka cepat */
+    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+      window.addEventListener('load', function () { navigator.serviceWorker.register('sw.js').catch(function () {}); });
+    }
+  </script>
 </body>
 </html>
