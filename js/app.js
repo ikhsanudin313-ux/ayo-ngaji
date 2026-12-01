@@ -39,6 +39,9 @@ const kelasBadge = k => k ? `<span class="badge b-gold" title="Kelas ${attr(k)}"
 const JJ_COLOR = { 'Balita': '#D97A98', 'PAUD/TK': '#4F8FD0', 'Caberawit': '#0F6B4F', 'Pra Remaja': '#69DCA2', 'Remaja': '#1E9E6A', 'Usia Nikah': '#C9A227', 'Dewasa': '#52606D', 'Gabungan': '#B8860B' };
 const GABUNGAN = 'Gabungan', KEL_SEMUA = 'SEMUA'; // pengajian gabungan semua jamaah
 const isGab = k => !!k && k.ID_Kelompok === KEL_SEMUA;
+// Pengajian Kelompok: satu sesi untuk jamaah Pra Remaja–Dewasa satu kelompok (materi & pengajar manual)
+const PK = 'Kelompok', PK_JJ = ['Pra Remaja', 'Remaja', 'Usia Nikah', 'Dewasa'];
+const isPK = k => !!k && k.Jenjang === PK && !isGab(k);
 /** Menu yang terbuka untuk akun Penerobos Desa. */
 const PNR_NAV = ['dashboard', 'jamaah', 'kegiatan', 'absensi', 'kehadiran'];
 /** Menu yang terbuka untuk akun Penerobos Kelompok. */
@@ -181,7 +184,7 @@ const F = {
 };
 const uid = p => p + '-' + (crypto.getRandomValues ? Array.from(crypto.getRandomValues(new Uint8Array(4))).map(b => b.toString(16).padStart(2, '0')).join('') : Math.random().toString(16).slice(2, 10)).toUpperCase();
 const jjKey = j => String(j || '').replace(/[^A-Za-z0-9]/g, '');
-const jjBadge = j => j ? `<span class="jj jj-${jjKey(j)}">${esc(j)}</span>` : '';
+const jjBadge = j => j ? (j === PK ? '<span class="badge b-primary"><i class="bi bi-house-door"></i> Pengajian Kelompok</span>' : `<span class="jj jj-${jjKey(j)}">${esc(j)}</span>`) : '';
 const jkBadge = jk => jk ? `<span class="badge ${jk === 'Akhwat' ? 'b-akhwat' : 'b-ikhwan'}">${esc(jkLabel(jk))}</span>` : '';
 const avatar = (j, cls = '') => {
   const ini = esc(F.initials(j.Nama_Lengkap || j.Nama));
@@ -330,6 +333,8 @@ const Store = {
   /** Akun hanya-lihat untuk data induk jamaah (Guru & Penerobos Desa). */
   isPnrKel() { return !!S.user && S.user.Peran === 'Penerobos Kelompok'; },
   /** Boleh mengelola jadwal Khotbah Jum'at. */
+  /** Pengajian Kelompok (Pra Remaja–Dewasa): hanya Master Admin & Admin Kelompok. */
+  canPK() { return Store.isMaster() || (!!S.user && S.user.Peran === 'Admin Kelompok'); },
   /** Jadwal Jum'at: hanya Master Admin, Admin Kelompok & Penerobos Kelompok. */
   canJumat() { return Store.isMaster() || (!!S.user && S.user.Peran === 'Admin Kelompok') || Store.isPnrKel(); },
   /** Infaq Jum'atan dicatat Penerobos Kelompok / Admin Kelompok; Master Admin hanya melihat. */
@@ -2255,6 +2260,7 @@ Pages.kegiatan = {
     $('#page-kegiatan').innerHTML = pageHead('Pembinaan & Kegiatan <i class="bi bi-chevron-right"></i> <b>Kegiatan & Jadwal</b>', 'Kegiatan & Jadwal Pengajian',
       'Jadwal sesi pengajian per jenjang dan kelompok, lengkap dengan materi yang diajarkan.',
       (Store.canGab() ? `<button class="btn btn-gold" onclick="S.ui.kegGab=true;Pages.kegiatan.form()"><i class="bi bi-people-fill"></i> Pengajian Gabungan</button>` : '') +
+      (Store.canPK() ? `<button class="btn btn-light" onclick="S.ui.kegPK=true;Pages.kegiatan.form()"><i class="bi bi-house-door"></i> Pengajian Kelompok</button>` : '') +
       `<button class="btn btn-light" onclick="JadwalWA.open()"><i class="bi bi-whatsapp" style="color:#25D366"></i> Kirim Jadwal via WA</button>${Store.isPenerobos() ? '' : '<button class="btn btn-primary" onclick="Pages.kegiatan.form()"><i class="bi bi-plus-lg"></i> Sesi Baru</button>'}`) + `
       <div class="grid-4">
         <div class="card kpi compact"><div class="kpi-label">Sesi Periode Ini</div><div class="kpi-icon"><i class="bi bi-calendar3"></i></div><div class="kpi-value">${all.length}</div><div class="kpi-foot"><span>${Stats.held(all).length} terlaksana</span><span>${all.length - Stats.held(all).length} terjadwal</span></div></div>
@@ -2265,7 +2271,7 @@ Pages.kegiatan = {
       <div class="card section-gap"><div class="toolbar">
         <label class="search-input"><i class="bi bi-search"></i><input class="input" id="kgSearch" placeholder="Cari kegiatan, tempat, pengajar…" value="${attr(f.q)}"></label>
         <select class="select" onchange="S.ui.keg.bulan=this.value;Pages.kegiatan.render()" aria-label="Bulan">${opt('ALL', 'Semua Bulan', f.bulan)}${monthOptions(f.bulan)}</select>
-        <select class="select" onchange="S.ui.keg.jenjang=this.value;Pages.kegiatan.render()" aria-label="Jenjang">${opt('ALL', 'Semua Jenjang', f.jenjang)}${Store.jjAbs().concat([GABUNGAN]).map(j => opt(j, j, f.jenjang)).join('')}</select>
+        <select class="select" onchange="S.ui.keg.jenjang=this.value;Pages.kegiatan.render()" aria-label="Jenjang">${opt('ALL', 'Semua Jenjang', f.jenjang)}${Store.jjAbs().concat(Store.canPK() ? [PK] : [], [GABUNGAN]).map(j => opt(j, j, f.jenjang)).join('')}</select>
         <select class="select" onchange="S.ui.keg.status=this.value;Pages.kegiatan.render()" aria-label="Status">${opt('ALL', 'Semua Status', f.status)}${opt('up', 'Mendatang', f.status)}${opt('todo', 'Belum diabsen', f.status)}${opt('lock', 'Terkunci', f.status)}</select>
       </div></div>
       ${up.length || f.status === 'up' ? table('Jadwal Mendatang', up, 'bi-calendar-event') : ''}
@@ -2300,7 +2306,7 @@ Pages.kegiatan = {
     const m = UI.modal({
       title: k0 ? 'Ubah Sesi Pengajian' : 'Buat Sesi Pengajian', size: 'lg',
       body: `<form id="kgForm" class="form-grid two" novalidate>
-        <label class="field"><span class="field-label">Jenjang <span class="req">*</span></span><select class="select" name="Jenjang">${((k0 && isGab(k0)) || Store.isPenerobos() ? [GABUNGAN] : Store.jj().concat(pusat && !k0 ? [GABUNGAN] : [])).map(j => opt(j, j === GABUNGAN ? 'Pengajian Gabungan (pilih jenis)' : j, k0 ? k0.Jenjang : (S.ui.kegGab ? GABUNGAN : 'Caberawit'))).join('')}</select></label>
+        <label class="field"><span class="field-label">Jenjang <span class="req">*</span></span><select class="select" name="Jenjang">${((k0 && isGab(k0)) || Store.isPenerobos() ? [GABUNGAN] : k0 && isPK(k0) ? [PK] : Store.jj().concat(Store.canPK() && !k0 ? [PK] : [], pusat && !k0 ? [GABUNGAN] : [])).map(j => opt(j, j === GABUNGAN ? 'Pengajian Gabungan (pilih jenis)' : j === PK ? 'Pengajian Kelompok (Pra Remaja–Dewasa)' : j, k0 ? k0.Jenjang : (S.ui.kegGab ? GABUNGAN : S.ui.kegPK ? PK : 'Caberawit'))).join('')}</select></label>
         <label class="field" id="kgKelField"><span class="field-label">Kelompok <span class="req">*</span></span>${master ? `<select class="select" name="ID_Kelompok">${kelOptions(defKel)}</select>` : `<input class="input" readonly value="${attr(Store.kelName(Store.myKel()))}">`}</label>
         <label class="field span-2" id="kgKelasField" ${(k0 ? k0.Jenjang : 'Caberawit') === 'Caberawit' ? '' : 'hidden'}><span class="field-label">Kelas Caberawit</span><select class="select" name="Kelas">${opt('', 'Semua kelas (A1–A6)', k0 ? k0.Kelas : '')}${KELAS.map(x => opt(x, 'Kelas ' + x, k0 ? k0.Kelas : '')).join('')}</select><span class="field-help">Pilih satu kelas agar daftar absensi hanya berisi jamaah kelas tersebut.</span></label>
         <div class="field span-2" id="kgGabField" hidden><span class="field-label">Nama / jenis pengajian gabungan <span class="req">*</span></span>
@@ -2309,6 +2315,7 @@ Pages.kegiatan = {
           <div class="pt-box mt-3"><div class="row" style="margin-bottom:6px"><span class="field-label grow" style="margin:0"><i class="bi bi-person-plus"></i> Peserta tambahan <span class="tiny muted">(opsional · di luar kriteria jenis)</span></span><span class="tiny muted" id="kgPtN"></span></div>
             <div class="pt-search"><label class="search-input"><i class="bi bi-search"></i><input class="input" id="kgPtQ" placeholder="Cari nama atau ID jamaah untuk ditambahkan…" autocomplete="off"></label><div class="pt-res" id="kgPtRes" hidden></div></div>
             <div class="pt-chips mt-2" id="kgPtChips"></div></div></div>
+        <div class="note span-2" id="kgPkNote" hidden><i class="bi bi-house-door"></i><div>Peserta: jamaah aktif <b>Pra Remaja, Remaja, Usia Nikah & Dewasa</b> di kelompok ini <span id="kgPkN"></span>. Materi & pengajar diisi manual.</div></div>
         <div class="field span-2" id="kgSusField" hidden><div class="row" style="margin-bottom:6px"><span class="field-label grow" style="margin:0">Materi pengajian, pengajar & durasi <span class="req">*</span></span><span class="tiny" id="kgSusTot"></span></div>
           <div class="sus-head" aria-hidden="true"><span>#</span><span>Materi pengajian</span><span>Pengajar</span><span>Durasi (menit)</span><span></span></div>
           <div id="kgSusRows" class="sus-rows"></div>
@@ -2348,22 +2355,25 @@ Pages.kegiatan = {
       const kl = form.Jenjang.value === 'Caberawit' && form.Kelas.value ? ' ' + form.Kelas.value : '';
       if (form.Jenjang.value === GABUNGAN) { const g = GAB_JENIS.find(x => x[0] === (form.Jenis_Gabungan.value || 'UMUM')); form.Nama_Kegiatan.value = g[1]; return; }
       if (form.Jenjang.value === 'Dewasa') { form.Nama_Kegiatan.value = 'Pengajian Umum Dewasa'; return; }
+      if (form.Jenjang.value === PK) { form.Nama_Kegiatan.value = 'Pengajian Kelompok'; return; }
       form.Nama_Kegiatan.value = (form.Jenjang.value === 'Dewasa' ? 'Kajian Dewasa' : 'Halaqah ' + form.Jenjang.value + kl) + (mat ? ' — ' + mat.Nama_Materi : '');
     };
     form.Nama_Kegiatan.addEventListener('input', () => { autoName = false; });
     const toggleKelas = () => {
       const g = form.Jenjang.value === GABUNGAN;
       $('#kgKelasField', m.el).hidden = form.Jenjang.value !== 'Caberawit';
-      const dw = form.Jenjang.value === 'Dewasa';
-      $('#kgKelField', m.el).hidden = g; $('#kgMatField', m.el).hidden = g || dw; $('#kgGabField', m.el).hidden = !g; $('#kgSusField', m.el).hidden = !g;
-      if (g) $('#kgPjField', m.el).hidden = true;
+      const dw = form.Jenjang.value === 'Dewasa', pk = form.Jenjang.value === PK;
+      $('#kgKelField', m.el).hidden = g; $('#kgMatField', m.el).hidden = g || dw || pk; $('#kgGabField', m.el).hidden = !g; $('#kgSusField', m.el).hidden = !(g || pk);
+      $('#kgPkNote', m.el).hidden = !pk;
+      if (pk) { const kel = master ? form.ID_Kelompok.value : Store.myKel(); $('#kgPkN', m.el).textContent = '(' + S.d.jamaah.filter(j => j.ID_Kelompok === kel && j.Status_Aktif === 'Aktif' && PK_JJ.includes(j.Jenjang)).length + ' orang)'; }
+      if (g || pk) $('#kgPjField', m.el).hidden = true;
       // nama mengikuti jenis gabungan (kecuali gabungan umum yang boleh diberi nama sendiri)
       $('#kgNamaField', m.el).hidden = g && form.Jenis_Gabungan.value !== 'UMUM';
-      $('#kgDwsField', m.el).hidden = !dw; if (!g) $('#kgPjField', m.el).hidden = dw;
+      $('#kgDwsField', m.el).hidden = !dw; if (!g && !pk) $('#kgPjField', m.el).hidden = dw;
     };
     form.Jenjang.addEventListener('change', () => { toggleKelas(); fillMateri(); autoFill(); });
     form.Kelas.addEventListener('change', () => { fillMateri(); autoFill(); });
-    if (master) form.ID_Kelompok.addEventListener('change', () => { fillMateri(); autoFill(); });
+    if (master) form.ID_Kelompok.addEventListener('change', () => { fillMateri(); autoFill(); toggleKelas(); });
     form.ID_Materi.addEventListener('change', autoFill);
     form.DM1.addEventListener('change', autoFill);
     // susunan materi manual (gabungan)
@@ -2412,7 +2422,7 @@ Pages.kegiatan = {
     $$('[name=Jenis_Gabungan]', m.el).forEach(r => r.addEventListener('change', () => { if (form.Jenis_Gabungan.value !== 'UMUM') autoName = true; toggleKelas(); autoFill(); }));
     { const aktif = S.d.jamaah.filter(j => j.Status_Aktif === 'Aktif'); $$('.gab-n', m.el).forEach(el => { const n = aktif.filter(j => gabCocok(el.dataset.n, j)).length; el.textContent = n + ' peserta'; }); }
     fillMateri(); toggleKelas(); if (!k0) autoFill();
-    S.ui.kegGab = false;
+    S.ui.kegGab = false; S.ui.kegPK = false;
 
     $('#kgSave', m.el).onclick = () => {
       const fd = Object.fromEntries(new FormData(form).entries());
@@ -2428,7 +2438,7 @@ Pages.kegiatan = {
       }
       if (bad) { e.textContent = bad; e.hidden = false; return; }
       let sus = null;
-      if (fd.Jenjang === GABUNGAN) {
+      if (fd.Jenjang === GABUNGAN || fd.Jenjang === PK) {
         sus = $$('.sus-row', susRows).map(r => ({ m: r.querySelector('[data-f=m]').value.replace(/\s+/g, ' ').trim(), p: r.querySelector('[data-f=p]').value.replace(/\s+/g, ' ').trim(), d: parseInt(r.querySelector('[data-f=d]').value, 10) || 0 })).filter(x => x.m || x.p || x.d);
         const i = sus.findIndex(x => !x.m || !x.p || x.d < 5 || x.d > 600);
         const err = !sus.length ? 'Isi minimal satu materi pengajian beserta pengajar dan durasinya.' : i >= 0 ? `Materi ${i + 1}: isi nama materi, pengajar, dan durasi (5–600 menit).` : '';
@@ -2439,6 +2449,7 @@ Pages.kegiatan = {
       else Object.assign(fd, { ID_Materi_2: '', Pengajar_2: '', ID_Materi_3: '', Pengajar_3: '' });
       const rec = Object.assign({ ID_Kegiatan: k0 ? k0.ID_Kegiatan : uid('KGT'), Status_Absensi: k0 ? k0.Status_Absensi : 'Terbuka' }, fd, { ID_Kelompok: fd.Jenjang === GABUNGAN ? KEL_SEMUA : master ? fd.ID_Kelompok : Store.myKel(), Kelas: fd.Jenjang === 'Caberawit' ? (fd.Kelas || '') : '' });
       if (fd.Jenjang === GABUNGAN) { rec.ID_Materi = ''; rec.Jenis_Gabungan = form.Jenis_Gabungan.value || 'UMUM'; rec.Susunan_Materi = JSON.stringify(sus); rec.Peserta_Tambahan = pt.join(','); rec.Pengajar = [...new Set(sus.map(x => x.p))].join(', ').slice(0, 100); if (rec.Jenis_Gabungan !== 'UMUM') rec.Nama_Kegiatan = gabJenis(rec)[1]; }
+      else if (fd.Jenjang === PK) { rec.ID_Materi = ''; rec.Kelas = ''; rec.Jenis_Gabungan = ''; rec.Susunan_Materi = JSON.stringify(sus); rec.Peserta_Tambahan = ''; rec.Pengajar = [...new Set(sus.map(x => x.p))].join(', ').slice(0, 100); }
       else { rec.Jenis_Gabungan = ''; rec.Susunan_Materi = ''; rec.Peserta_Tambahan = ''; }
       m.close();
       const prev = S.d.kegiatan;
@@ -2470,6 +2481,11 @@ Pages.absensi = {
       return S.d.jamaah.filter(j => ((j.Status_Aktif === 'Aktif' && gabPeserta(k, j)) || m.has(j.ID_Jamaah)) && (Store.allKel() || j.ID_Kelompok === Store.myKel()))
         .filter(j => (gk === 'ALL' || j.ID_Kelompok === gk) && (gj === 'ALL' || j.Jenjang === gj))
         .sort((a, b) => Store.kelName(a.ID_Kelompok).localeCompare(Store.kelName(b.ID_Kelompok)) || JENJANG.indexOf(a.Jenjang) - JENJANG.indexOf(b.Jenjang) || a.Nama_Lengkap.localeCompare(b.Nama_Lengkap));
+    }
+    if (isPK(k)) { // pengajian kelompok: Pra Remaja–Dewasa satu kelompok (bisa disaring per jenjang)
+      const gj = PK_JJ.includes(S.ui.abs.gj) ? S.ui.abs.gj : 'ALL';
+      return S.d.jamaah.filter(j => j.ID_Kelompok === k.ID_Kelompok && ((j.Status_Aktif === 'Aktif' && PK_JJ.includes(j.Jenjang)) || m.has(j.ID_Jamaah)) && (gj === 'ALL' || j.Jenjang === gj))
+        .sort((a, b) => JENJANG.indexOf(a.Jenjang) - JENJANG.indexOf(b.Jenjang) || a.Nama_Lengkap.localeCompare(b.Nama_Lengkap));
     }
     return S.d.jamaah.filter(j => j.ID_Kelompok === k.ID_Kelompok && ((j.Jenjang === k.Jenjang && j.Status_Aktif === 'Aktif' && (!k.Kelas || j.Kelas === k.Kelas)) || m.has(j.ID_Jamaah)))
       .sort((a, b) => a.Nama_Lengkap.localeCompare(b.Nama_Lengkap));
@@ -2552,6 +2568,7 @@ Pages.absensi = {
           <label class="search-input"><i class="bi bi-search"></i><input class="input" id="absSearch" placeholder="Cari nama jamaah di sesi ini…" value="${attr(S.ui.abs.q)}"></label>
           ${isGab(k) ? `${Store.allKel() ? `<select class="select" aria-label="Filter kelompok" onchange="S.ui.abs.gk=this.value;Pages.absensi.refreshParts()">${opt('ALL', 'Semua Kelompok', S.ui.abs.gk || 'ALL')}${S.d.kelompok.map(x => opt(x.ID_Kelompok, x.Nama_Kelompok, S.ui.abs.gk || 'ALL')).join('')}</select>` : ''}
           <select class="select" aria-label="Filter jenjang" onchange="S.ui.abs.gj=this.value;Pages.absensi.refreshParts()">${opt('ALL', 'Semua Jenjang', S.ui.abs.gj || 'ALL')}${Store.jjAbs().map(x => opt(x, x, S.ui.abs.gj || 'ALL')).join('')}</select>` : ''}
+          ${isPK(k) ? `<select class="select" aria-label="Filter jenjang" onchange="S.ui.abs.gj=this.value;Pages.absensi.refreshParts()">${opt('ALL', 'Semua Jenjang', PK_JJ.includes(S.ui.abs.gj) ? S.ui.abs.gj : 'ALL')}${PK_JJ.map(x => opt(x, x, S.ui.abs.gj || 'ALL')).join('')}</select>` : ''}
           <div class="seg-tabs" id="absTabs"></div>
           <button class="btn btn-primary" id="absSaveTop" onclick="Pages.absensi.save(false, this)" ${lockedForMe ? 'disabled' : ''}><i class="bi bi-floppy"></i> Simpan Massal</button>
         </div>
@@ -3577,10 +3594,11 @@ const Jurnal = {
   can(k) {
     if (!k || !S.user || Store.isPenerobos() || Store.isPnrKel() || k.Tanggal > D.today()) return false;
     if (isGab(k)) return Store.isMaster();
+    if (isPK(k)) return Store.canPK() && Store.inScope(k);
     return Store.inScope(k) && Store.jj().includes(k.Jenjang);
   },
   /** Sesi yang tampil di halaman jurnal untuk akun ini. */
-  visible(k) { return isGab(k) ? !Store.isSuper() : Store.jj().includes(k.Jenjang); },
+  visible(k) { return isGab(k) ? !Store.isSuper() : isPK(k) ? Store.canPK() : Store.jj().includes(k.Jenjang); },
   foto(r) { return Lampiran.list(r && r.Foto); },
   terisi(r) { return !!(r && (r.Materi_Tersampaikan || r.Ringkasan)); },
   stat(k) {
@@ -3601,7 +3619,7 @@ const Jurnal = {
       body: `<div class="jr-info mb-3">
           <div><small>Sesi</small><b>${esc(k.Nama_Kegiatan)}</b></div>
           <div><small>Tanggal</small><b>${esc(D.day(k.Tanggal))}, ${esc(D.long(k.Tanggal))}</b><div class="tiny muted">${esc(k.Waktu_Mulai)}–${esc(k.Waktu_Selesai)} WIB</div></div>
-          <div><small>${isGab(k) ? 'Jenis' : 'Jenjang · Kelompok'}</small><b>${esc(isGab(k) ? gabJenis(k)[1] : k.Jenjang + (k.Kelas ? ' ' + k.Kelas : ''))}</b><div class="tiny muted">${esc(isGab(k) ? 'Gabungan' : Store.kelName(k.ID_Kelompok))}</div></div>
+          <div><small>${isGab(k) ? 'Jenis' : 'Jenjang · Kelompok'}</small><b>${esc(isGab(k) ? gabJenis(k)[1] : isPK(k) ? 'Pra Remaja–Dewasa' : k.Jenjang + (k.Kelas ? ' ' + k.Kelas : ''))}</b><div class="tiny muted">${esc(isGab(k) ? 'Gabungan' : Store.kelName(k.ID_Kelompok))}</div></div>
           <div><small>Pengajar</small><b>${esc(Jurnal.pengajar(k) || '–')}</b></div>
           <div><small>Kehadiran</small><b>${st.n ? `${st.H}/${st.n} hadir (${Math.round(st.pct)}%)` : 'Belum diabsen'}</b>${st.n ? `<div class="tiny muted">Izin ${st.I} · Sakit ${st.S} · Alpa ${st.A}</div>` : ''}</div></div>
         <form id="jrForm" class="form-grid" novalidate>
@@ -3736,7 +3754,7 @@ Pages.jurnal = {
       </div>
       <div class="card toolbar mb-3"><div class="row-wrap" style="gap:10px">
         <select class="select" style="max-width:190px" aria-label="Bulan" onchange="Pages.jurnal.set('bulan', this.value)">${monthOptions(f.bulan)}</select>
-        <select class="select" style="max-width:190px" aria-label="Jenjang" onchange="Pages.jurnal.set('jenjang', this.value)">${opt('ALL', 'Semua jenjang', f.jenjang)}${Store.jj().map(j => opt(j, j, f.jenjang)).join('')}${Store.isSuper() ? '' : opt(GABUNGAN, 'Pengajian gabungan', f.jenjang)}</select>
+        <select class="select" style="max-width:190px" aria-label="Jenjang" onchange="Pages.jurnal.set('jenjang', this.value)">${opt('ALL', 'Semua jenjang', f.jenjang)}${Store.jj().map(j => opt(j, j, f.jenjang)).join('')}${Store.canPK() ? opt(PK, 'Pengajian Kelompok', f.jenjang) : ''}${Store.isSuper() ? '' : opt(GABUNGAN, 'Pengajian gabungan', f.jenjang)}</select>
         <select class="select" style="max-width:170px" aria-label="Status jurnal" onchange="Pages.jurnal.set('status', this.value)">${opt('ALL', 'Semua status', f.status)}${opt('isi', 'Sudah diisi', f.status)}${opt('belum', 'Belum diisi', f.status)}</select>
         <input class="input grow" style="min-width:180px" type="search" placeholder="Cari kegiatan, pengajar, materi…" value="${attr(f.q)}" oninput="S.ui.jur.q=this.value;clearTimeout(Pages.jurnal._t);Pages.jurnal._t=setTimeout(()=>Pages.jurnal.render(),250)">
       </div></div>
@@ -4503,7 +4521,7 @@ const JamaahApp = {
         : s.State === 'belum' ? `<div class="note mt-2"><i class="bi bi-clock"></i><div>Absen dibuka pukul <b>${esc(s.Buka)}</b>.</div></div>`
         : s.State === 'terkunci' ? `<div class="note gold mt-2"><i class="bi bi-lock"></i><div>Absensi sesi ini sudah dikunci pengurus.${s.Status ? ' Status Anda: <b>' + esc(ST_LABEL[s.Status] || s.Status) + '</b>.' : ''}</div></div>`
         : `<div class="note gold mt-2"><i class="bi bi-clock-history"></i><div>Waktu absen sudah ditutup (pukul ${esc(s.Tutup)}).${s.Status ? ' Status Anda: <b>' + esc(ST_LABEL[s.Status] || s.Status) + '</b>.' : ' Hubungi pengurus bila Anda hadir.'}</div></div>`;
-      return `<div class="card mb-3 ${done ? 'jm-ok' : ''}"><div class="row" style="gap:8px">${s.Gabungan ? '<span class="badge b-gold"><i class="bi bi-people-fill"></i> Gabungan</span>' : jjBadge(a.Jenjang)}<span class="spacer"></span><span class="tiny muted"><i class="bi bi-clock"></i> ${esc(s.Waktu_Mulai)}–${esc(s.Waktu_Selesai)}</span></div>
+      return `<div class="card mb-3 ${done ? 'jm-ok' : ''}"><div class="row" style="gap:8px">${s.Gabungan ? '<span class="badge b-gold"><i class="bi bi-people-fill"></i> Gabungan</span>' : s.PK ? jjBadge(PK) : jjBadge(a.Jenjang)}<span class="spacer"></span><span class="tiny muted"><i class="bi bi-clock"></i> ${esc(s.Waktu_Mulai)}–${esc(s.Waktu_Selesai)}</span></div>
         <h3 class="mt-2" style="margin-bottom:2px">${esc(s.Nama_Kegiatan)}</h3><div class="tiny muted"><i class="bi bi-geo-alt"></i> ${esc(s.Tempat || '–')}</div>${(s.Susunan || []).length ? `<ol class="jm-sus">${s.Susunan.map(x => `<li><b>${esc(x.m || '–')}</b>${x.p || x.d ? `<span>${esc(x.p || '')}${x.p && x.d ? ' · ' : ''}${x.d ? menit(x.d) : ''}</span>` : ''}</li>`).join('')}</ol>` : ''}${izinBox(s)}${st}${izinBtn(s)}</div>`;
     };
     $('#waliView').innerHTML = `<div class="wali-top"><div class="wali-wrap row"><div class="brand-mark app-logo ${Logo.get() ? 'has-img' : ''}">${Logo.html()}</div><div class="grow"><b>Ayo Ngaji</b><div class="tiny muted">Jadwal &amp; Absen Jamaah</div></div>
@@ -4511,7 +4529,8 @@ const JamaahApp = {
         <button class="btn btn-light btn-sm" onclick="JamaahApp.logout()"><i class="bi bi-box-arrow-right"></i> Keluar</button></div></div>
       <div class="wali-wrap">
         <div class="card wali-child"><div class="row" style="gap:14px">${avatar(a, 'lg')}<div class="grow"><div class="tiny muted">Assalamu'alaikum,</div><h2 style="margin:0">${esc(a.Nama_Lengkap)}</h2>
-          <div class="row-wrap mt-1" style="gap:6px">${jjBadge(a.Jenjang)}${kelasBadge(a.Kelas)}<span class="tiny muted"><i class="bi bi-geo-alt"></i> ${esc(a.Kelompok)}</span></div></div></div></div>
+          <div class="row-wrap mt-1" style="gap:6px">${jjBadge(a.Jenjang)}${kelasBadge(a.Kelas)}<span class="tiny muted"><i class="bi bi-geo-alt"></i> ${esc(a.Kelompok)}</span></div></div></div>
+          ${d.rekap ? `<button type="button" class="jm-rk-pill mt-3" onclick="document.getElementById('jmRekap').scrollIntoView({behavior:'smooth'})"><i class="bi bi-bar-chart-line"></i><span class="grow">Kehadiran saya (12 bulan): <b>${d.rekap.pct === null ? '–' : String(d.rekap.pct).replace('.', ',') + '%'}</b> · ${d.rekap.H} hadir dari ${d.rekap.tercatat} sesi</span><i class="bi bi-chevron-down"></i></button>` : ''}</div>
         <div class="row mt-3 mb-2"><b><i class="bi bi-calendar-check"></i> Pengajian Hari Ini</b><span class="spacer"></span><span class="tiny muted">${esc(D.long(D.today()))}</span></div>
         ${d.hariIni.length ? d.hariIni.map(card).join('') : `<div class="card mb-3">${emptyState('bi-calendar-x', 'Tidak ada pengajian untuk Anda hari ini.')}</div>`}
         <div class="row mt-4 mb-2" id="jmJadwal"><b class="grow"><i class="bi bi-calendar-week"></i> Jadwal Pengajian <span class="badge b-outline">${d.mendatang.length}</span></b>${d.mendatang.length ? `<a class="btn btn-light btn-sm" target="_blank" rel="noopener" href="${attr(JamaahApp.waUrl())}"><i class="bi bi-whatsapp" style="color:#25D366"></i> Bagikan</a>` : ''}</div>
@@ -4519,7 +4538,7 @@ const JamaahApp = {
           const show = JamaahApp.all ? d.mendatang : d.mendatang.slice(0, 6), by = new Map();
           show.forEach(x => { if (!by.has(x.Tanggal)) by.set(x.Tanggal, []); by.get(x.Tanggal).push(x); });
           return [...by].map(([tg, list]) => `<div class="jm-day"><div class="jm-day-h"><b>${esc(D.dayLong(tg))}</b><span class="tiny muted">${(() => { const n = Math.round((D.parse(tg) - D.parse(D.today())) / 864e5); return n === 1 ? 'Besok' : n + ' hari lagi'; })()}</span></div>
-            ${list.map(x => `<div class="card jm-sched mb-2"><div class="row" style="gap:8px">${x.Gabungan ? '<span class="badge b-gold"><i class="bi bi-people-fill"></i> Gabungan</span>' : jjBadge(a.Jenjang)}<span class="spacer"></span><span class="tiny muted"><i class="bi bi-clock"></i> ${esc(x.Waktu_Mulai)}–${esc(x.Waktu_Selesai || '')}</span></div>
+            ${list.map(x => `<div class="card jm-sched mb-2"><div class="row" style="gap:8px">${x.Gabungan ? '<span class="badge b-gold"><i class="bi bi-people-fill"></i> Gabungan</span>' : x.PK ? jjBadge(PK) : jjBadge(a.Jenjang)}<span class="spacer"></span><span class="tiny muted"><i class="bi bi-clock"></i> ${esc(x.Waktu_Mulai)}–${esc(x.Waktu_Selesai || '')}</span></div>
               <div class="cell-strong mt-1">${esc(x.Nama_Kegiatan)}</div><div class="tiny muted"><i class="bi bi-geo-alt"></i> ${esc(x.Tempat || '–')}</div>
               ${(x.Susunan || []).length ? `<ol class="jm-sus">${x.Susunan.map(m => `<li><b>${esc(m.m || '–')}</b>${m.p || m.d ? `<span>${esc(m.p || '')}${m.p && m.d ? ' · ' : ''}${m.d ? menit(m.d) : ''}</span>` : ''}</li>`).join('')}</ol>` : ''}
               ${x.Keterangan ? `<div class="tiny muted mt-1"><i class="bi bi-info-circle"></i> ${esc(x.Keterangan)}</div>` : ''}
@@ -4527,8 +4546,29 @@ const JamaahApp = {
               ${x.ID_Kegiatan && canIzin(x) ? `<div class="mt-2"><button class="btn btn-light btn-sm" onclick="JamaahApp.izin('${x.ID_Kegiatan}')"><i class="bi bi-envelope-paper"></i> ${x.Status === 'I' ? 'Ubah Alasan Izin' : 'Ajukan Izin'}</button></div>` : ''}</div>`).join('')}</div>`).join('')
             + (d.mendatang.length > 6 ? `<button class="btn btn-light btn-block mt-2" onclick="JamaahApp.all=!JamaahApp.all;JamaahApp.render()"><i class="bi bi-chevron-${JamaahApp.all ? 'up' : 'down'}"></i> ${JamaahApp.all ? 'Tampilkan lebih sedikit' : 'Lihat semua jadwal (' + d.mendatang.length + ')'}</button>` : '');
         })() : `<div class="card">${emptyState('bi-calendar-x', 'Belum ada jadwal pengajian untuk Anda dalam 60 hari ke depan.')}</div>`}
-        <p class="tiny muted center mt-3">Akun jamaah: lihat jadwal, absen kehadiran & izin · diperbarui ${esc(D.rel(d.serverTime))}</p>
+        ${JamaahApp.rekapHtml(d.rekap)}
+        <p class="tiny muted center mt-3">Akun jamaah: lihat jadwal, absen kehadiran, izin & rekap absensi · diperbarui ${esc(D.rel(d.serverTime))}</p>
       </div>`;
+  },
+  /** Rekap absensi jamaah sendiri: persentase 12 bulan, jumlah H/I/S/A, grafik per bulan & riwayat. */
+  rekapHtml(r) {
+    if (!r) return '';
+    const pct = r.pct, warna = pct === null ? 'var(--muted)' : pct >= 80 ? 'var(--ok)' : pct >= 60 ? 'var(--warn)' : 'var(--bad)';
+    const nilai = pct === null ? '–' : String(pct).replace('.', ',') + '%';
+    const ket = pct === null ? 'Belum ada catatan absensi.' : pct >= 80 ? 'Alhamdulillah, kehadiran sangat baik. Pertahankan!' : pct >= 60 ? 'Kehadiran cukup — ayo lebih rajin hadir.' : 'Kehadiran masih kurang — yuk usahakan hadir di setiap pengajian.';
+    const ST = { H: ['Hadir', 'b-ok'], I: ['Izin', 'b-warn'], S: ['Sakit', 'b-gold'], A: ['Alpa', 'b-bad'] };
+    const list = JamaahApp.rAll ? r.riwayat : r.riwayat.slice(0, 8);
+    const bulan = r.bulan.slice(-6);
+    return `<div class="row mt-4 mb-2" id="jmRekap"><b class="grow"><i class="bi bi-bar-chart-line"></i> Rekap Absensi Saya</b><span class="tiny muted">sejak ${esc(D.monthLabel(r.dari.slice(0, 7)))}</span></div>
+      <div class="card jm-rekap"><div class="row" style="gap:16px;align-items:center">
+          <div class="jm-ring" style="--p:${pct || 0};--c:${warna}"><b>${nilai}</b><small>hadir</small></div>
+          <div class="grow"><div class="small">${esc(ket)}</div><div class="tiny muted mt-1">Dihitung dari ${r.tercatat} sesi yang tercatat${r.belum ? ` · ${r.belum} sesi belum dicatat pengurus` : ''}.</div></div></div>
+        <div class="jm-cnt mt-3">${['H', 'I', 'S', 'A'].map(k => `<div class="jm-cnt-i"><b>${r[k]}</b><span class="badge ${ST[k][1]}">${ST[k][0]}</span></div>`).join('')}</div>
+        ${bulan.length ? `<div class="jm-bars mt-3" aria-label="Persentase hadir per bulan">${bulan.map(b => `<div class="jm-bar" title="${attr(D.monthLabel(b.ym))}: ${b.pct === null ? 'belum ada catatan' : b.H + ' dari ' + b.n + ' sesi'}"><span class="jm-bar-v">${b.pct === null ? '–' : Math.round(b.pct) + '%'}</span><div class="jm-bar-t"><i style="height:${b.pct || 0}%"></i></div><small>${esc(BULAN[+b.ym.slice(5) - 1].slice(0, 3))}</small></div>`).join('')}</div>` : ''}
+      </div>
+      ${r.riwayat.length ? `<div class="card mt-2" style="padding:6px 0">${list.map(x => `<div class="jm-hist"><div class="grow"><div class="small"><b>${esc(x.Nama_Kegiatan)}</b></div><div class="tiny muted">${esc(D.dayLong(x.Tanggal))} · ${esc(x.Waktu_Mulai)}${x.Gabungan ? ' · Gabungan' : x.PK ? ' · Pengajian Kelompok' : ''}${x.Status === 'I' && x.Alasan ? ' · ' + esc(x.Alasan) : ''}</div></div>
+          ${x.Status ? `<span class="badge ${ST[x.Status][1]}">${ST[x.Status][0]}${x.Status === 'H' && x.Mandiri ? ' <i class="bi bi-phone"></i>' : ''}</span>` : '<span class="badge b-outline">Belum dicatat</span>'}</div>`).join('')}
+        ${r.riwayat.length > 8 ? `<button class="btn btn-light btn-sm" style="margin:8px 12px" onclick="JamaahApp.rAll=!JamaahApp.rAll;JamaahApp.render();document.getElementById('jmRekap').scrollIntoView()"><i class="bi bi-chevron-${JamaahApp.rAll ? 'up' : 'down'}"></i> ${JamaahApp.rAll ? 'Tampilkan lebih sedikit' : 'Lihat semua riwayat (' + r.riwayat.length + ')'}</button>` : ''}</div>` : ''}`;
   },
   /** Teks jadwal (hari ini + mendatang) untuk dibagikan jamaah via WhatsApp. */
   waUrl() {
