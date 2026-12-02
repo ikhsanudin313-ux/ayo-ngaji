@@ -1,5 +1,5 @@
 /* Ayo Ngaji — service worker (PWA). Versi berubah tiap build agar HP memakai kode terbaru. */
-const VERSI = 'an-20261201201645';
+const VERSI = 'an-20261202165350';
 const INTI = ['./', 'index.html', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', e => {

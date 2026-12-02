@@ -46,6 +46,7 @@ const isPK = k => !!k && k.Jenjang === PK && !isGab(k);
 const PNR_NAV = ['dashboard', 'jamaah', 'kegiatan', 'absensi', 'kehadiran'];
 /** Menu yang terbuka untuk akun Penerobos Kelompok. */
 const PNRK_NAV = ['dashboard', 'jamaah', 'kegiatan', 'absensi', 'kehadiran', 'jumat'];
+const ABSJK_NAV = ['absensi']; // Admin Putra / Admin Putri: khusus mengabsen Pengajian Kelompok
 /** Jenjang yang punya No. HP pribadi jamaah (selain No. HP wali). */
 const JENJANG_HP = ['Pra Remaja', 'Remaja', 'Usia Nikah', 'Dewasa'];
 // Dapukan baku (jamaah boleh punya lebih dari satu, disimpan "994, MT")
@@ -332,6 +333,8 @@ const Store = {
   canGab() { return Store.isMaster() || Store.isPenerobos(); },
   /** Akun hanya-lihat untuk data induk jamaah (Guru & Penerobos Desa). */
   isPnrKel() { return !!S.user && S.user.Peran === 'Penerobos Kelompok'; },
+  /** Admin Putra → 'Ikhwan', Admin Putri → 'Akhwat', peran lain → ''. */
+  absJK() { return !S.user ? '' : S.user.Peran === 'Admin Putra' ? 'Ikhwan' : S.user.Peran === 'Admin Putri' ? 'Akhwat' : ''; },
   /** Boleh mengelola jadwal Khotbah Jum'at. */
   /** Pengajian Kelompok (Pra Remaja–Dewasa): hanya Master Admin & Admin Kelompok. */
   canPK() { return Store.isMaster() || (!!S.user && S.user.Peran === 'Admin Kelompok'); },
@@ -339,7 +342,7 @@ const Store = {
   canJumat() { return Store.isMaster() || (!!S.user && S.user.Peran === 'Admin Kelompok') || Store.isPnrKel(); },
   /** Infaq Jum'atan dicatat Penerobos Kelompok / Admin Kelompok; Master Admin hanya melihat. */
   canInfaqJumat() { return (!!S.user && S.user.Peran === 'Admin Kelompok') || Store.isPnrKel(); },
-  readOnly() { return Store.isGuru() || Store.isPenerobos() || Store.isPnrKel(); },
+  readOnly() { return Store.isGuru() || Store.isPenerobos() || Store.isPnrKel() || !!Store.absJK(); },
   allKel() { return Store.isMaster() || Store.isSuper() || Store.guruSemua() || Store.isPenerobos(); },
   /** Jenjang yang boleh dikelola: Admin PPG tanpa Dewasa; Guru jenjang ajarnya. */
   jj() { return Store.isGuru() ? Store.guruJJ() : Store.isSuper() ? JENJANG_TARGET : JENJANG; },
@@ -348,7 +351,7 @@ const Store = {
   /** Sesi yang infaqnya boleh dicatat akun ini (bukan gabungan; Guru hanya Balita–Usia Nikah). */
   infOk(k) { return !!k && !isGab(k) && (!Store.isGuru() || JENJANG_TARGET.includes(k.Jenjang)); },
   /** Boleh mencatat/mengubah infaq (Admin Kelompok & Guru; Master/Admin PPG hanya melihat). */
-  canInfaq() { return !Store.isMaster() && !Store.isSuper() && !Store.isPenerobos() && !Store.isPnrKel(); },
+  canInfaq() { return !Store.isMaster() && !Store.isSuper() && !Store.isPenerobos() && !Store.isPnrKel() && !Store.absJK(); },
   myKel() { return S.user ? String(S.user.ID_Kelompok || '') : ''; },
   /** Filter kelompok global: master bisa pilih, admin selalu kelompoknya. */
   scopeKel() { return Store.allKel() ? S.ui.kel : Store.myKel(); },
@@ -713,9 +716,9 @@ const NAV = [
 const BOTTOM = [['dashboard', 'bi-grid-1x2', 'Beranda'], ['jamaah', 'bi-people', 'Jamaah'], ['absensi', 'bi-check2-square', 'Absensi'], ['capaian', 'bi-award', 'Capaian'], ['__menu', 'bi-list', 'Menu']];
 
 const Router = {
-  allowed(id) { const n = NAV.find(x => x.id === id); return n && (!n.master || Store.isMaster()) && (!n.adm || Store.isAdm()) && (!n.noGuru || !Store.isGuru()) && (!n.jumat || Store.canJumat()) && (!Store.isPenerobos() || PNR_NAV.includes(id)) && (!Store.isPnrKel() || PNRK_NAV.includes(id)); },
+  allowed(id) { const n = NAV.find(x => x.id === id); return n && (!n.master || Store.isMaster()) && (!n.adm || Store.isAdm()) && (!n.noGuru || !Store.isGuru()) && (!n.jumat || Store.canJumat()) && (!Store.isPenerobos() || PNR_NAV.includes(id)) && (!Store.isPnrKel() || PNRK_NAV.includes(id)) && (!Store.absJK() || ABSJK_NAV.includes(id)); },
   go(page, params) {
-    if (!Router.allowed(page)) page = 'dashboard';
+    if (!Router.allowed(page)) page = Store.absJK() ? 'absensi' : 'dashboard';
     S.page = page;
     LS.set('an_page', page);
     if (Date.now() - (S.lastCheck || 0) > 5000) setTimeout(App.checkVer, 0); // pindah menu → cek data baru di latar
@@ -747,7 +750,7 @@ const Router = {
         ${Store.isSuper() ? '<span class="badge b-primary">PPG</span>' : Store.isGuru() ? '<span class="badge b-mint">Guru</span>' : '<span class="badge b-gold">Pusat</span>'}`;
       $('#kelSelect').onchange = e => { S.ui.kel = e.target.value; LS.set('an_kel', S.ui.kel); S.ui.jm.page = 1; S.ui.cap.page = 1; Router.render(); };
     } else {
-      el.innerHTML = `<i class="bi bi-people-fill lead"></i><div class="grow"><small>Kelompok Aktif</small><b>${esc(Store.kelName(Store.myKel()))}</b></div>${Store.isGuru() ? '<span class="badge b-mint">Guru</span>' : Store.isPnrKel() ? '<span class="badge b-gold">Penerobos</span>' : '<span class="badge b-ok">Admin</span>'}`;
+      el.innerHTML = `<i class="bi bi-people-fill lead"></i><div class="grow"><small>Kelompok Aktif</small><b>${esc(Store.kelName(Store.myKel()))}</b></div>${Store.isGuru() ? '<span class="badge b-mint">Guru</span>' : Store.isPnrKel() ? '<span class="badge b-gold">Penerobos</span>' : Store.absJK() ? `<span class="badge b-outline">${Store.absJK() === 'Ikhwan' ? 'Putra' : 'Putri'}</span>` : '<span class="badge b-ok">Admin</span>'}`;
     }
   }
 };
@@ -883,7 +886,7 @@ const App = {
     $('#userRole').textContent = S.user.Peran + (Store.isGuru() ? ' · ' + Store.guruJJ().join(', ') : Store.allKel() ? '' : ' · ' + Store.kelName(Store.myKel()));
     document.body.classList.toggle('is-guru', Store.readOnly());
     $('#userAvatar').textContent = F.initials(S.user.Nama);
-    $('#rolePill span').textContent = Store.isMaster() ? 'Master Admin · Pusat' : Store.isSuper() ? 'Admin PPG · Generus' : Store.isPenerobos() ? 'Penerobos Desa · Gabungan' : Store.isPnrKel() ? 'Penerobos · ' + Store.kelName(Store.myKel()) : Store.isGuru() ? 'Guru · ' + (Store.guruSemua() ? 'Semua Kelompok' : Store.kelName(Store.myKel())) : 'Admin · ' + Store.kelName(Store.myKel());
+    $('#rolePill span').textContent = Store.isMaster() ? 'Master Admin · Pusat' : Store.isSuper() ? 'Admin PPG · Generus' : Store.isPenerobos() ? 'Penerobos Desa · Gabungan' : Store.isPnrKel() ? 'Penerobos · ' + Store.kelName(Store.myKel()) : Store.absJK() ? S.user.Peran + ' · ' + Store.kelName(Store.myKel()) : Store.isGuru() ? 'Guru · ' + (Store.guruSemua() ? 'Semua Kelompok' : Store.kelName(Store.myKel())) : 'Admin · ' + Store.kelName(Store.myKel());
     Router.buildNav();
     Router.buildKelSwitch();
     UI.sync();
@@ -2528,10 +2531,10 @@ Pages.absensi = {
       'Pencatatan kehadiran jamaah per jenjang & kelompok. Ketuk H/I/S/A — tersimpan sebagai draf di perangkat, lalu kirim sekaligus ke Google Sheets.',
       k ? `${Jurnal.can(k) ? `<button class="btn btn-light" onclick="Jurnal.form('${k.ID_Kegiatan}')"><i class="bi bi-journal-text"></i> ${S.idx.jur.get(k.ID_Kegiatan) ? 'Ubah' : 'Isi'} Jurnal</button>` : ''}
            <button class="btn btn-light" onclick="Pages.absensi.pickSession()"><i class="bi bi-arrow-left-right"></i> Pilih Sesi Lain</button>
-           <button class="btn btn-light" onclick="Pages.laporan.pdf('absensi',{bulan:'${String(k.Tanggal).slice(0, 7)}',Jenjang:'${k.Jenjang}',ID_Kelompok:'${k.ID_Kelompok}'},this)"><i class="bi bi-file-earmark-pdf"></i> Rekap PDF</button>
-           <button class="btn btn-primary" onclick="Pages.kegiatan.form()"><i class="bi bi-plus-circle"></i> Sesi Baru</button>` : '',
+           ${Store.absJK() ? '' : `<button class="btn btn-light" onclick="Pages.laporan.pdf('absensi',{bulan:'${String(k.Tanggal).slice(0, 7)}',Jenjang:'${k.Jenjang}',ID_Kelompok:'${k.ID_Kelompok}'},this)"><i class="bi bi-file-earmark-pdf"></i> Rekap PDF</button>
+           <button class="btn btn-primary" onclick="Pages.kegiatan.form()"><i class="bi bi-plus-circle"></i> Sesi Baru</button>`}` : '',
       '<span class="badge b-ok"><span class="dot"></span>Mode Batch Attendance</span>');
-    if (!k) { el.innerHTML = head + `<div class="card">${emptyState('bi-calendar-x', 'Belum ada kegiatan. Buat sesi pengajian terlebih dahulu.')}</div>`; return; }
+    if (!k) { el.innerHTML = head + `<div class="card">${emptyState('bi-calendar-x', Store.absJK() ? 'Belum ada jadwal Pengajian Kelompok. Jadwal dibuat oleh Admin Kelompok.' : 'Belum ada kegiatan. Buat sesi pengajian terlebih dahulu.')}</div>`; return; }
 
     const mat = S.idx.mat.get(k.ID_Materi);
     const lockedForMe = Pages.absensi.locked(k);
@@ -2559,6 +2562,7 @@ Pages.absensi = {
         </div>
       </div>
       ${isGab(k) ? `<div class="note gold section-gap"><i class="bi bi-people-fill"></i><div><b>${esc(gabJenis(k)[1])}</b> (pengajian gabungan) — daftar hadir berisi: <b>${esc(gabJenis(k)[2])}</b>${tambahan(k).length ? ` + <b>${tambahan(k).length} peserta tambahan</b>` : ''}. ${Store.allKel() ? 'Gunakan filter kelompok/jenjang untuk mempercepat pengisian; "Tandai Semua Hadir" berlaku untuk daftar yang sedang tampil.' : Store.isGuru() ? `Anda mengabsen peserta dari jenjang yang Anda ajar (${esc(Store.guruJJ().join(', '))}) di ${esc(Store.kelName(Store.myKel()))}. Peserta lain diabsen admin/guru masing-masing.` : `Anda mengabsen peserta dari kelompok <b>${esc(Store.kelName(Store.myKel()))}</b>. Kelompok lain diabsen admin kelompoknya masing-masing.`}${Store.canGab() ? '' : ' Penguncian absensi dilakukan Master Admin / Penerobos Desa.'}</div></div>` : ''}
+      ${Store.absJK() ? `<div class="note section-gap"><i class="bi bi-${Store.absJK() === 'Ikhwan' ? 'gender-male' : 'gender-female'}"></i><div>Akun <b>${esc(S.user.Peran)}</b>: daftar ini hanya berisi jamaah <b>${Store.absJK() === 'Ikhwan' ? 'laki-laki' : 'wanita'}</b>. Jamaah ${Store.absJK() === 'Ikhwan' ? 'wanita diabsen oleh Admin Putri' : 'laki-laki diabsen oleh Admin Putra'}; penguncian absensi oleh Admin Kelompok.</div></div>` : ''}
       ${k.Status_Absensi === 'Terkunci' ? `<div class="lock-banner section-gap"><i class="bi bi-lock-fill"></i><span class="grow">Absensi sesi ini sudah dikunci${lockedForMe ? '. Hubungi Master Admin / Admin PPG bila perlu koreksi.' : '. Sebagai ' + (Store.isSuper() ? 'Admin PPG' : 'Master Admin') + ' Anda tetap bisa mengoreksi atau membuka kunci.'}</span>${Store.isAdm() || (isGab(k) && Store.isPenerobos()) ? '<button class="btn btn-light btn-sm" onclick="Pages.absensi.unlock()"><i class="bi bi-unlock"></i> Buka Kunci</button>' : ''}</div>` : ''}
       <div class="grid-5 section-gap" id="absKpi"></div>
       <div class="card section-gap">
@@ -2684,7 +2688,7 @@ Pages.absensi = {
         <button class="btn btn-light" onclick="Pages.absensi.printSheet()"><i class="bi bi-printer"></i> Cetak Lembar Presensi</button>
         <span class="spacer"></span>
         <button class="btn btn-ghost" onclick="Pages.absensi.save(false,this)" ${lockedForMe ? 'disabled' : ''}><i class="bi bi-floppy"></i> Simpan</button>
-        ${isGab(k) && !Store.canGab() ? '' : `<button class="btn btn-primary" onclick="Pages.absensi.save(true,this)" ${lockedForMe ? 'disabled' : ''}><i class="bi bi-lock"></i> Kirim & Kunci Absensi</button>`}
+        ${(isGab(k) && !Store.canGab()) || Store.absJK() ? '' : `<button class="btn btn-primary" onclick="Pages.absensi.save(true,this)" ${lockedForMe ? 'disabled' : ''}><i class="bi bi-lock"></i> Kirim & Kunci Absensi</button>`}
       </div>`;
   },
 
@@ -3260,7 +3264,7 @@ Pages.pengguna = {
       <div class="card flush section-gap"><div style="padding:16px 20px"><label class="search-input"><i class="bi bi-search"></i><input class="input" id="usrSearch" placeholder="Cari nama, email, atau kelompok…" value="${attr(S.ui.usr.q)}"></label></div>
         <div class="table-wrap"><table class="table stack"><thead><tr><th>Pengguna & Akun</th><th>Peran</th><th>Cakupan Akses</th><th>Terakhir Masuk</th><th>Status</th><th class="actions">Aksi</th></tr></thead><tbody>
         ${rows.map(u => `<tr><td class="td-main"><div class="cell-person"><span class="avatar ${u.Peran === 'Master Admin' || u.Peran === 'Guru' ? 'gold' : ''}">${esc(F.initials(u.Nama))}</span><div><div class="nm">${esc(u.Nama)}${u.Email === S.user.Email ? ' <span class="badge b-outline">Anda</span>' : ''}</div><div class="cell-sub"><i class="bi bi-envelope"></i> ${esc(u.Email)}</div></div></div></td>
-          <td data-label="Peran"><span class="badge ${u.Peran === 'Master Admin' ? 'b-gold' : u.Peran === 'Admin PPG' ? 'b-dark' : u.Peran === 'Guru' ? 'b-primary' : u.Peran === 'Penerobos Desa' || u.Peran === 'Penerobos Kelompok' ? 'b-gold' : 'b-mint'}">${esc(u.Peran)}</span></td>
+          <td data-label="Peran"><span class="badge ${u.Peran === 'Master Admin' ? 'b-gold' : u.Peran === 'Admin PPG' ? 'b-dark' : u.Peran === 'Guru' ? 'b-primary' : u.Peran === 'Penerobos Desa' || u.Peran === 'Penerobos Kelompok' ? 'b-gold' : u.Peran === 'Admin Putra' || u.Peran === 'Admin Putri' ? 'b-outline' : 'b-mint'}">${esc(u.Peran)}</span></td>
           <td data-label="Cakupan">${u.Peran === 'Master Admin' ? '<b>Semua Kelompok</b>' : u.Peran === 'Admin PPG' ? '<b>Semua Kelompok</b><div class="cell-sub">Generus (tanpa Dewasa & gabungan)</div>' : u.Peran === 'Penerobos Desa' ? '<b>Semua Kelompok</b><div class="cell-sub">Pengajian gabungan desa</div>' : u.Peran === 'Guru' ? `<b>${u.ID_Kelompok === KEL_SEMUA ? 'Semua Kelompok' : esc(Store.kelName(u.ID_Kelompok))}</b><div class="cell-sub">Mengajar: ${esc(String(u.Jenjang_Ajar || '–').split(',').join(', '))}</div>` : `<b>${esc(Store.kelName(u.ID_Kelompok))}</b><div class="cell-sub">${esc((S.idx.kel.get(u.ID_Kelompok) || {}).Desa_Daerah || '')}</div>`}</td>
           <td data-label="Terakhir">${u.Terakhir_Login ? esc(D.rel(u.Terakhir_Login)) : '<span class="faint">Belum pernah</span>'}</td>
           <td data-label="Status">${u.Status_Aktif === 'Aktif' ? '<span class="badge b-ok"><span class="dot"></span>Aktif</span>' : '<span class="badge b-bad"><span class="dot"></span>Nonaktif</span>'}</td>
@@ -3291,7 +3295,7 @@ Pages.pengguna = {
         <label class="field"><span class="field-label">Email <span class="req">*</span></span><input class="input" type="email" name="Email" value="${attr(u0 ? u0.Email : '')}" ${u0 ? 'readonly' : ''} placeholder="nama@contoh.id"></label>
         <label class="field"><span class="field-label">Nama lengkap & gelar <span class="req">*</span></span><input class="input" name="Nama" maxlength="100" value="${attr(u0 ? u0.Nama : '')}" placeholder="mis. Ust. Muhammad Ilham"></label>
         <div class="field span-2"><span class="field-label">Peran <span class="req">*</span></span><div class="grid-2" style="gap:10px">
-          ${[['Master Admin', 'bi-shield-lock', 'Wewenang penuh semua kelompok.'], ['Admin PPG', 'bi-shield-check', 'Seperti Master Admin untuk Balita–Usia Nikah semua kelompok; tanpa kelola pengguna, Dewasa & pengajian gabungan.'], ['Admin Kelompok', 'bi-person-badge', 'Kelola jamaah, absensi & infaq kelompoknya.'], ['Guru', 'bi-mortarboard', 'Guru pengajar Balita–Usia Nikah: kegiatan, capaian & materi ekstrakurikuler; absensi semua pengajian kelompok & infaq generus.'], ['Penerobos Desa', 'bi-signpost-2', 'Buat jadwal pengajian gabungan, absen semua pesertanya & lihat rekapnya.'], ['Penerobos Kelompok', 'bi-signpost', "Jadwal & absensi pengajian kelompoknya, serta jadwal Khotbah Jum'at."]].map(([p, ic, d]) => `<label class="card" style="box-shadow:none;cursor:pointer;padding:14px;${self && p !== 'Master Admin' ? 'opacity:.5;pointer-events:none' : ''}"><span class="row"><input type="radio" name="Peran" value="${p}" ${(u0 ? u0.Peran : 'Admin Kelompok') === p ? 'checked' : ''} style="accent-color:var(--primary)"><b><i class="bi ${ic}"></i> ${p}</b></span><span class="tiny muted">${d}</span></label>`).join('')}</div></div>
+          ${[['Master Admin', 'bi-shield-lock', 'Wewenang penuh semua kelompok.'], ['Admin PPG', 'bi-shield-check', 'Seperti Master Admin untuk Balita–Usia Nikah semua kelompok; tanpa kelola pengguna, Dewasa & pengajian gabungan.'], ['Admin Kelompok', 'bi-person-badge', 'Kelola jamaah, absensi & infaq kelompoknya.'], ['Guru', 'bi-mortarboard', 'Guru pengajar Balita–Usia Nikah: kegiatan, capaian & materi ekstrakurikuler; absensi semua pengajian kelompok & infaq generus.'], ['Penerobos Desa', 'bi-signpost-2', 'Buat jadwal pengajian gabungan, absen semua pesertanya & lihat rekapnya.'], ['Penerobos Kelompok', 'bi-signpost', "Jadwal & absensi pengajian kelompoknya, serta jadwal Khotbah Jum'at."], ['Admin Putra', 'bi-gender-male', 'Khusus mengabsen jamaah laki-laki pada Pengajian Kelompok di kelompoknya.'], ['Admin Putri', 'bi-gender-female', 'Khusus mengabsen jamaah wanita pada Pengajian Kelompok di kelompoknya.']].map(([p, ic, d]) => `<label class="card" style="box-shadow:none;cursor:pointer;padding:14px;${self && p !== 'Master Admin' ? 'opacity:.5;pointer-events:none' : ''}"><span class="row"><input type="radio" name="Peran" value="${p}" ${(u0 ? u0.Peran : 'Admin Kelompok') === p ? 'checked' : ''} style="accent-color:var(--primary)"><b><i class="bi ${ic}"></i> ${p}</b></span><span class="tiny muted">${d}</span></label>`).join('')}</div></div>
         <label class="field" id="usrKelF"><span class="field-label">Kelompok yang ditugaskan <span class="req">*</span></span><select class="select" name="ID_Kelompok"><option value="${KEL_SEMUA}" id="usrKelAll" ${u0 && u0.ID_Kelompok === KEL_SEMUA ? 'selected' : ''}>Semua Kelompok (khusus Guru)</option>${kelOptions(u0 ? u0.ID_Kelompok : '')}</select></label>
         <div class="field span-2" id="usrJjF"><span class="field-label">Jenjang yang diajar <span class="req">*</span></span><div class="chips">${JENJANG_TARGET.map(j => `<label class="chip" style="cursor:pointer"><input type="checkbox" name="JJA" value="${attr(j)}" ${u0 && String(u0.Jenjang_Ajar || '').split(',').includes(j) ? 'checked' : ''}> ${esc(j)}</label>`).join('')}</div><span class="field-help">Guru hanya melihat dan mengelola kegiatan, absensi, capaian, buku penghubung, serta materi ekstrakurikuler untuk jenjang yang dicentang.</span></div>
         <label class="field"><span class="field-label">Status akun</span><select class="select" name="Status_Aktif" ${self ? 'disabled' : ''}>${opt('Aktif', 'Aktif', u0 ? u0.Status_Aktif : 'Aktif')}${opt('Nonaktif', 'Nonaktif', u0 && u0.Status_Aktif)}</select></label>
@@ -3304,7 +3308,7 @@ Pages.pengguna = {
     const form = $('#usrForm', m.el);
     const syncKel = () => {
       const p = form.Peran.value, guru = p === 'Guru';
-      $('#usrKelF', m.el).style.display = p === 'Admin Kelompok' || p === 'Penerobos Kelompok' || guru ? '' : 'none';
+      $('#usrKelF', m.el).style.display = ['Admin Kelompok', 'Penerobos Kelompok', 'Admin Putra', 'Admin Putri'].includes(p) || guru ? '' : 'none';
       $('#usrJjF', m.el).style.display = guru ? '' : 'none';
       const all = $('#usrKelAll', m.el); all.hidden = !guru; all.disabled = !guru;
       if (!guru && form.ID_Kelompok.value === KEL_SEMUA) form.ID_Kelompok.selectedIndex = 1;
@@ -3592,7 +3596,7 @@ const Jurnal = {
   FOTO_MAKS: 4,
   /** Boleh mengisi: Guru (jenjang ajar), Admin Kelompok, Admin PPG (tanpa Dewasa), Master Admin (termasuk gabungan). */
   can(k) {
-    if (!k || !S.user || Store.isPenerobos() || Store.isPnrKel() || k.Tanggal > D.today()) return false;
+    if (!k || !S.user || Store.isPenerobos() || Store.isPnrKel() || Store.absJK() || k.Tanggal > D.today()) return false;
     if (isGab(k)) return Store.isMaster();
     if (isPK(k)) return Store.canPK() && Store.inScope(k);
     return Store.inScope(k) && Store.jj().includes(k.Jenjang);
