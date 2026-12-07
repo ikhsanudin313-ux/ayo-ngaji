@@ -1,1080 +1,35 @@
-/* Ayo Ngaji — logika aplikasi (frontend statis, backend Google Apps Script REST API) */
-'use strict';
-/* ============================================================
-   AYO NGAJI — Frontend (JavaScript.html)
-   Prinsip instant UX:
-   1) SPA: semua halaman ada di DOM, navigasi = tampil/sembunyi (0 ms)
-   2) Optimistic UI: UI berubah dulu, sinkron ke Sheets di latar belakang
-   3) Data awal 1x panggilan + snapshot localStorage (buka ulang instan)
-   4) Filter/cari/hitung statistik di klien (tanpa RTT server)
-   ============================================================ */
-
-// ── Util ───────────────────────────────────────────────────
-const $ = (s, r = document) => r.querySelector(s);
-const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
-const esc = v => String(v === null || v === undefined ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const attr = esc;
-const debounce = (fn, ms = 200) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
-const sum = (arr, f = x => x) => arr.reduce((a, b) => a + (Number(f(b)) || 0), 0);
-const pct = (a, b) => (b ? Math.round((a / b) * 1000) / 10 : 0);
-const clamp = (n, a, b) => Math.max(a, Math.min(b, n));
-
-const LS = {
-  get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
-  set(k, v) { try { localStorage.setItem(k, v); return true; } catch (e) { return false; } },
-  del(k) { try { localStorage.removeItem(k); } catch (e) { /* abaikan */ } },
-  json(k) { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch (e) { return null; } },
-  setJson(k, v) { return this.set(k, JSON.stringify(v)); }
-};
-
-const JENJANG = ['Balita', 'PAUD/TK', 'Caberawit', 'Pra Remaja', 'Remaja', 'Usia Nikah', 'Dewasa'];
-const JENJANG_TARGET = JENJANG.filter(j => j !== 'Dewasa'); // kurikulum & target disusun Master Admin
-const STATUS_JM = { // status jamaah: label, badge, ikon
-  'Aktif': ['Aktif', 'b-ok', 'bi-person-check'], 'Nonaktif': ['Nonaktif', 'b-bad', 'bi-person-dash'],
-  'Pindah': ['Pindah', 'b-warn', 'bi-box-arrow-right'], 'Meninggal': ['Meninggal Dunia', 'b-dark', 'bi-flower1']
-};
-const statusBadge = j => { const s = STATUS_JM[j.Status_Aktif] || STATUS_JM.Nonaktif; return `<span class="badge ${s[1]}"><i class="bi ${s[2]}"></i> ${s[0]}</span>`; };
-const KELAS = ['A1', 'A2', 'A3', 'A4', 'A5', 'A6']; // kelas khusus jenjang Caberawit
-const kelasBadge = k => k ? `<span class="badge b-gold" title="Kelas ${attr(k)}"><i class="bi bi-mortarboard"></i> ${esc(k)}</span>` : '';
-const JJ_COLOR = { 'Balita': '#D97A98', 'PAUD/TK': '#4F8FD0', 'Caberawit': '#0F6B4F', 'Pra Remaja': '#69DCA2', 'Remaja': '#1E9E6A', 'Usia Nikah': '#C9A227', 'Dewasa': '#52606D', 'Gabungan': '#B8860B' };
-const GABUNGAN = 'Gabungan', KEL_SEMUA = 'SEMUA'; // pengajian gabungan semua jamaah
-const isGab = k => !!k && k.ID_Kelompok === KEL_SEMUA;
-// Pengajian Kelompok: satu sesi untuk jamaah Pra Remaja–Dewasa satu kelompok (materi & pengajar manual)
-const PK = 'Kelompok', PK_JJ = ['Pra Remaja', 'Remaja', 'Usia Nikah', 'Dewasa'];
-const isPK = k => !!k && k.Jenjang === PK && !isGab(k);
-/** Menu yang terbuka untuk akun Penerobos Desa. */
-const PNR_NAV = ['dashboard', 'jamaah', 'kegiatan', 'absensi', 'kehadiran'];
-/** Menu yang terbuka untuk akun Penerobos Kelompok. */
-const PNRK_NAV = ['dashboard', 'jamaah', 'kegiatan', 'absensi', 'kehadiran', 'jumat'];
-const ABSJK_NAV = ['absensi']; // Admin Putra / Admin Putri: khusus mengabsen Pengajian Kelompok
-/** Jenjang yang punya No. HP pribadi jamaah (selain No. HP wali). */
-const JENJANG_HP = ['Pra Remaja', 'Remaja', 'Usia Nikah', 'Dewasa'];
-// Dapukan baku (jamaah boleh punya lebih dari satu, disimpan "994, MT")
-const DAPUKAN = ['994', 'Wakil 994', '995', 'Wakil 995', 'Penulis KU Kelompok', 'KU Kelompok', 'Penulis KU Desa', 'KU Desa', 'Penerobos Desa', 'Penerobos Kelompok',
-  "Agnia' Desa", "Agnia' Kelompok", 'Mubalegh Desa', 'Mubalegh Kelompok', 'MT', 'MS', "Ro'yah"];
-const DAPUKAN_LAIN = ['MT', 'MS', "Ro'yah"];
-const HUBUNGAN_KK = ['Kepala Keluarga', 'Istri', 'Suami', 'Anak', 'Menantu', 'Cucu', 'Orang Tua', 'Mertua', 'Famili Lain', 'Lainnya'];
-const DAPUKAN_PENGURUS = DAPUKAN.filter(d => !DAPUKAN_LAIN.includes(d));
-const dpkList = v => String(v || '').split(/[,;\n]/).map(x => x.trim()).filter(Boolean);
-/** Pemilih dapukan: dropdown (pengurus / lainnya / tulis manual) + chip terpilih yang bisa dihapus. */
-const DpkPick = {
-  html(curVal) {
-    const cur = dpkList(curVal);
-    return `<div class="dpk-sel"><div class="dpk-chosen" id="dpkChosen">${DpkPick.chips(cur)}</div>
-      <select class="select" id="dpkAdd" aria-label="Tambah dapukan">${DpkPick.options(cur)}</select>
+"use strict";const $=(e,a=document)=>a.querySelector(e),$$=(e,a=document)=>Array.from(a.querySelectorAll(e)),esc=e=>String(e??"").replace(/[&<>"']/g,a=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[a]),attr=esc,debounce=(e,a=200)=>{let i;return(...t)=>{clearTimeout(i),i=setTimeout(()=>e(...t),a)}},sum=(e,a=i=>i)=>e.reduce((i,t)=>i+(Number(a(t))||0),0),pct=(e,a)=>a?Math.round(e/a*1e3)/10:0,clamp=(e,a,i)=>Math.max(a,Math.min(i,e)),LS={get(e){try{return localStorage.getItem(e)}catch{return null}},set(e,a){try{return localStorage.setItem(e,a),!0}catch{return!1}},del(e){try{localStorage.removeItem(e)}catch{}},json(e){try{return JSON.parse(localStorage.getItem(e)||"null")}catch{return null}},setJson(e,a){return this.set(e,JSON.stringify(a))}},JENJANG=["Balita","PAUD/TK","Caberawit","Pra Remaja","Remaja","Usia Nikah","Dewasa"],JENJANG_TARGET=JENJANG.filter(e=>e!=="Dewasa"),STATUS_JM={Aktif:["Aktif","b-ok","bi-person-check"],Nonaktif:["Nonaktif","b-bad","bi-person-dash"],Pindah:["Pindah","b-warn","bi-box-arrow-right"],Meninggal:["Meninggal Dunia","b-dark","bi-flower1"]},statusBadge=e=>{const a=STATUS_JM[e.Status_Aktif]||STATUS_JM.Nonaktif;return`<span class="badge ${a[1]}"><i class="bi ${a[2]}"></i> ${a[0]}</span>`},KELAS=["A1","A2","A3","A4","A5","A6"],kelasBadge=e=>e?`<span class="badge b-gold" title="Kelas ${attr(e)}"><i class="bi bi-mortarboard"></i> ${esc(e)}</span>`:"",JJ_COLOR={Balita:"#D97A98","PAUD/TK":"#4F8FD0",Caberawit:"#0F6B4F","Pra Remaja":"#69DCA2",Remaja:"#1E9E6A","Usia Nikah":"#C9A227",Dewasa:"#52606D",Gabungan:"#B8860B"},GABUNGAN="Gabungan",KEL_SEMUA="SEMUA",isGab=e=>!!e&&e.ID_Kelompok===KEL_SEMUA,PK="Kelompok",PK_JJ=["Pra Remaja","Remaja","Usia Nikah","Dewasa"],isPK=e=>!!e&&e.Jenjang===PK&&!isGab(e),PNR_NAV=["dashboard","jamaah","kegiatan","absensi","kehadiran"],PNRK_NAV=["dashboard","jamaah","kegiatan","absensi","kehadiran","jumat"],ABSJK_NAV=["absensi"],JENJANG_HP=["Pra Remaja","Remaja","Usia Nikah","Dewasa"],DAPUKAN=["994","Wakil 994","995","Wakil 995","Penulis KU Kelompok","KU Kelompok","Penulis KU Desa","KU Desa","Penerobos Desa","Penerobos Kelompok","Agnia' Desa","Agnia' Kelompok","Mubalegh Desa","Mubalegh Kelompok","MT","MS","Ro'yah"],DAPUKAN_LAIN=["MT","MS","Ro'yah"],HUBUNGAN_KK=["Kepala Keluarga","Istri","Suami","Anak","Menantu","Cucu","Orang Tua","Mertua","Famili Lain","Lainnya"],DAPUKAN_PENGURUS=DAPUKAN.filter(e=>!DAPUKAN_LAIN.includes(e)),dpkList=e=>String(e||"").split(/[,;\n]/).map(a=>a.trim()).filter(Boolean),DpkPick={html(e){const a=dpkList(e);return`<div class="dpk-sel"><div class="dpk-chosen" id="dpkChosen">${DpkPick.chips(a)}</div>
+      <select class="select" id="dpkAdd" aria-label="Tambah dapukan">${DpkPick.options(a)}</select>
       <div class="dpk-manual" id="dpkManual" hidden><input class="input" id="dpkTxt" maxlength="40" placeholder="Tulis dapukan, mis. Bendahara Desa">
-        <button type="button" class="btn btn-primary" id="dpkTxtBtn"><i class="bi bi-plus-lg"></i> Tambah</button><button type="button" class="btn btn-light" id="dpkTxtX">Batal</button></div></div>`;
-  },
-  chips(cur) {
-    return cur.length ? cur.map(d => `<span class="dpk-chip"><input type="checkbox" name="DPK" value="${attr(d)}" checked hidden><i class="bi bi-award"></i>${esc(d)}<button type="button" aria-label="Hapus dapukan ${attr(d)}" data-dpk-x="${attr(d)}"><i class="bi bi-x"></i></button></span>`).join('')
-      : '<span class="muted small">Belum ada dapukan.</span>';
-  },
-  options(cur) {
-    const o = d => `<option value="${attr(d)}" ${cur.includes(d) ? 'disabled' : ''}>${esc(d)}${cur.includes(d) ? ' ✓' : ''}</option>`;
-    return `<option value="">+ Pilih dapukan…</option><optgroup label="Pengurus">${DAPUKAN_PENGURUS.map(o).join('')}</optgroup><optgroup label="Lainnya">${DAPUKAN_LAIN.map(o).join('')}</optgroup><option value="__manual">✎ Tulis manual…</option>`;
-  },
-  init(root) {
-    const sel = $('#dpkAdd', root), box = $('#dpkManual', root), txt = $('#dpkTxt', root);
-    if (!sel) return;
-    const cur = () => $$('[name=DPK]', root).map(x => x.value);
-    const draw = list => { $('#dpkChosen', root).innerHTML = DpkPick.chips(list); sel.innerHTML = DpkPick.options(list); sel.value = ''; };
-    const add = v => {
-      v = String(v || '').replace(/[,;<>]/g, ' ').replace(/\s+/g, ' ').trim();
-      if (!v) return;
-      const baku = DAPUKAN.find(d => d.toLowerCase() === v.toLowerCase()) || v, list = cur();
-      if (list.some(x => x.toLowerCase() === baku.toLowerCase())) { UI.toast('Dapukan "' + baku + '" sudah dipilih.', 'warn'); return; }
-      if (list.length >= 10) { UI.toast('Maksimal 10 dapukan.', 'warn'); return; }
-      draw(list.concat([baku]));
-    };
-    sel.addEventListener('change', () => {
-      if (sel.value === '__manual') { box.hidden = false; sel.value = ''; txt.focus(); return; }
-      add(sel.value);
-    });
-    const manualOk = () => { add(txt.value); txt.value = ''; box.hidden = true; };
-    $('#dpkTxtBtn', root).addEventListener('click', manualOk);
-    $('#dpkTxtX', root).addEventListener('click', () => { txt.value = ''; box.hidden = true; });
-    txt.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); manualOk(); } });
-    $('#dpkChosen', root).addEventListener('click', e => { const b = e.target.closest('[data-dpk-x]'); if (b) draw(cur().filter(x => x !== b.dataset.dpkX)); });
-  }
-};
-const dpkBadges = v => dpkList(v).map(d => `<span class="badge b-gold"><i class="bi bi-award"></i> ${esc(d)}</span>`).join(' ');
-// Jenis pengajian gabungan → peserta daftar absen
-const GAB_JENIS = [
-  ['UMUM', 'Pengajian Gabungan', 'Semua jamaah aktif semua kelompok & jenjang', 'bi-people-fill'],
-  ['MUDAMUDI', 'Pengajian Muda-mudi Desa', 'Jenjang Pra Remaja, Remaja & Usia Nikah', 'bi-person-arms-up'],
-  ['MTMS', 'Pengajian MT/MS', 'Jamaah yang punya dapukan MT atau MS', 'bi-mortarboard'],
-  ['IBU', 'Pengajian Ibu-ibu dan Keputrian', 'Wanita jenjang Pra Remaja sampai Dewasa', 'bi-gender-female'],
-  ['PENGURUS', 'Pengajian Pengurus', 'Dapukan 994, 995, KU, Penerobos, Agnia\', Mubalegh (desa & kelompok)', 'bi-briefcase'],
-  ['AGHNIA', 'Pengajian Aghnia', 'Dapukan Agnia\' (desa & kelompok) + peserta tambahan', 'bi-gem']
-];
-const DAPUKAN_AGHNIA = ["Agnia' Desa", "Agnia' Kelompok"]; // + peserta yang ditambahkan manual
-const tambahan = k => String((k && k.Peserta_Tambahan) || '').split(',').map(x => x.trim()).filter(Boolean);
-/** Peserta sesi gabungan = sesuai jenis ATAU ditambahkan manual (sama dengan server). */
-const gabPeserta = (k, j) => gabCocok(k.Jenis_Gabungan || 'UMUM', j) || tambahan(k).includes(j.ID_Jamaah);
-// Jenis kelamin: disimpan Ikhwan/Akhwat, ditampilkan Laki-laki/Wanita
-const JK_LABEL = { Ikhwan: 'Laki-laki', Akhwat: 'Wanita' };
-const jkLabel = jk => JK_LABEL[jk] || jk || '';
-const gabJenis = k => GAB_JENIS.find(g => g[0] === ((k && k.Jenis_Gabungan) || 'UMUM')) || GAB_JENIS[0];
-/** Apakah jamaah j peserta pengajian gabungan jenis ini? (aturan sama dengan server) */
-const gabCocok = (jenis, j) => {
-  const d = dpkList(j.Dapukan);
-  switch (jenis) {
-    case 'MUDAMUDI': return ['Pra Remaja', 'Remaja', 'Usia Nikah'].includes(j.Jenjang);
-    case 'MTMS': return d.includes('MT') || d.includes('MS');
-    case 'IBU': return j.Jenis_Kelamin === 'Akhwat' && ['Pra Remaja', 'Remaja', 'Usia Nikah', 'Dewasa'].includes(j.Jenjang);
-    case 'PENGURUS': return d.some(x => DAPUKAN_PENGURUS.includes(x));
-    case 'AGHNIA': return d.some(x => DAPUKAN_AGHNIA.includes(x));
-    default: return true;
-  }
-};
-/** Daftar materi + guru sebuah sesi (Dewasa bisa sampai 3 materi dengan guru berbeda). */
-/** Susunan materi manual pengajian gabungan: [{m, p, d}] (d = durasi menit). */
-const susunan = k => { if (!k || !k.Susunan_Materi) return []; try { const a = typeof k.Susunan_Materi === 'string' ? JSON.parse(k.Susunan_Materi) : k.Susunan_Materi; return Array.isArray(a) ? a : []; } catch (e) { return []; } };
-const menit = n => { n = Number(n) || 0; const h = Math.floor(n / 60), m = n % 60; return h ? h + ' jam' + (m ? ' ' + m + ' mnt' : '') : m + ' mnt'; };
-const durasiSesi = k => { const t = v => { const [h, m] = String(v || '0:0').split(':').map(Number); return h * 60 + m; }; return Math.max(0, t(k.Waktu_Selesai) - t(k.Waktu_Mulai)); };
-const kegMateri = k => !k ? [] : susunan(k).length ? susunan(k).map(x => ({ mat: { Nama_Materi: x.m }, guru: x.p || '', durasi: x.d }))
-  : [[k.ID_Materi, k.Pengajar], [k.ID_Materi_2, k.Pengajar_2], [k.ID_Materi_3, k.Pengajar_3]]
-  .filter(s => s[0] || s[1]).map(s => ({ mat: S.idx.mat.get(s[0]), guru: s[1] || '' }));
-const JJ_SUB = { 'Balita': 'Usia 0–3', 'PAUD/TK': 'PAUD/TK', 'Caberawit': 'Anak-anak (SD)', 'Pra Remaja': 'SMP', 'Remaja': 'SMA/SMK', 'Usia Nikah': 'Dewasa Muda', 'Dewasa': 'Bapak/Ibu' };
-const ST_LABEL = { H: 'Hadir', I: 'Izin', S: 'Sakit', A: 'Alpa' };
-const BULAN = ['Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
-const BULAN_S = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
-const HARI = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
-
-const D = {
-  pad: n => String(n).padStart(2, '0'),
-  iso(d) { return d.getFullYear() + '-' + D.pad(d.getMonth() + 1) + '-' + D.pad(d.getDate()); },
-  today() { return D.iso(new Date()); },
-  ym(d) { return (typeof d === 'string' ? d : D.iso(d)).slice(0, 7); },
-  parse(s) { return new Date(String(s).slice(0, 10) + 'T00:00:00'); },
-  addMonths(ym, n) { const [y, m] = ym.split('-').map(Number); const d = new Date(y, m - 1 + n, 1); return D.ym(d); },
-  months(endYm, n) { const out = []; for (let i = n - 1; i >= 0; i--) out.push(D.addMonths(endYm, -i)); return out; },
-  monthLabel(ym) { const [y, m] = ym.split('-').map(Number); return BULAN[m - 1] + ' ' + y; },
-  monthShort(ym) { const [, m] = ym.split('-').map(Number); return BULAN_S[m - 1]; },
-  addDays(s, n) { const d = D.parse(s); d.setDate(d.getDate() + n); return D.iso(d); },
-  /** "Selasa, 10 November 2026" */
-  dayLong(s) { const d = D.parse(s); return isNaN(d) ? String(s) : HARI[d.getDay()] + ', ' + d.getDate() + ' ' + BULAN[d.getMonth()] + ' ' + d.getFullYear(); },
-  long(s) { if (!s) return '–'; const d = D.parse(s); return isNaN(d) ? esc(s) : d.getDate() + ' ' + BULAN[d.getMonth()] + ' ' + d.getFullYear(); },
-  short(s) { if (!s) return '–'; const d = D.parse(s); return isNaN(d) ? esc(s) : D.pad(d.getDate()) + ' ' + BULAN_S[d.getMonth()] + ' ' + d.getFullYear(); },
-  day(s) { const d = D.parse(s); return HARI[d.getDay()]; },
-  rel(s) {
-    if (!s) return '';
-    const t = new Date(String(s).replace(' ', 'T')).getTime();
-    if (isNaN(t)) return s;
-    const m = Math.round((Date.now() - t) / 60000);
-    if (m < 1) return 'baru saja'; if (m < 60) return m + ' menit lalu';
-    const h = Math.round(m / 60); if (h < 24) return h + ' jam lalu';
-    const d = Math.round(h / 24); if (d < 30) return d + ' hari lalu';
-    return D.short(s);
-  },
-  age(tgl) {
-    if (!tgl) return null;
-    const b = D.parse(tgl), r = new Date();
-    let a = r.getFullYear() - b.getFullYear();
-    const m = r.getMonth() - b.getMonth();
-    if (m < 0 || (m === 0 && r.getDate() < b.getDate())) a--;
-    return a;
-  }
-};
-const F = {
-  rp: n => 'Rp ' + Math.round(Number(n) || 0).toLocaleString('id-ID'),
-  rpShort(n) { n = Number(n) || 0; if (n >= 1e9) return 'Rp ' + (n / 1e9).toFixed(1).replace('.', ',') + ' M'; if (n >= 1e6) return 'Rp ' + (n / 1e6).toFixed(2).replace('.', ',') + ' jt'; if (n >= 1e3) return 'Rp ' + Math.round(n / 1e3) + ' rb'; return F.rp(n); },
-  num: n => (Number(n) || 0).toLocaleString('id-ID'),
-  pct: (n, d = 1) => (Number(n) || 0).toFixed(d).replace('.', ',') + '%',
-  initials: s => String(s || '?').replace(/^(Bpk\.|Ibu|Ust\.|Ustzh\.|H\.)\s*/i, '').split(/\s+/).filter(Boolean).slice(0, 2).map(w => w[0]).join('').toUpperCase()
-};
-const uid = p => p + '-' + (crypto.getRandomValues ? Array.from(crypto.getRandomValues(new Uint8Array(4))).map(b => b.toString(16).padStart(2, '0')).join('') : Math.random().toString(16).slice(2, 10)).toUpperCase();
-const jjKey = j => String(j || '').replace(/[^A-Za-z0-9]/g, '');
-const jjBadge = j => j ? (j === PK ? '<span class="badge b-primary"><i class="bi bi-house-door"></i> Pengajian Kelompok</span>' : `<span class="jj jj-${jjKey(j)}">${esc(j)}</span>`) : '';
-const jkBadge = jk => jk ? `<span class="badge ${jk === 'Akhwat' ? 'b-akhwat' : 'b-ikhwan'}">${esc(jkLabel(jk))}</span>` : '';
-const avatar = (j, cls = '') => {
-  const ini = esc(F.initials(j.Nama_Lengkap || j.Nama));
-  return j.Foto_URL
-    ? `<span class="avatar ${cls}"><img src="${attr(j.Foto_URL)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.parentNode.textContent='${ini}'"></span>`
-    : `<span class="avatar ${cls}">${ini}</span>`;
-};
-const emptyState = (icon, text) => `<div class="empty"><i class="bi ${icon}"></i>${esc(text)}</div>`;
-const opt = (v, label, sel) => `<option value="${attr(v)}" ${String(v) === String(sel) ? 'selected' : ''}>${esc(label)}</option>`;
-
-function computeJenjang(tgl, usia) {
-  const a = D.age(tgl);
-  if (a === null || isNaN(a)) return '';
-  for (const j of JENJANG) {
-    const r = usia[j];
-    if (a >= Number(r[0]) && (r[1] === '' || r[1] === null || a <= Number(r[1]))) return j;
-  }
-  return a < Number(usia[JENJANG[0]][0]) ? JENJANG[0] : JENJANG[JENJANG.length - 1];
-}
-
-// ── API (fetch → backend Google Apps Script REST) ─────────
-const GAS_URL = String((window.APP_CONFIG && window.APP_CONFIG.GAS_URL) || '').trim();
-const API = {
-  /** Panggil fungsi backend. POST text/plain agar tidak memicu preflight CORS. */
-  async call(name, ...args) {
-    if (!/^https:\/\/script\.google\.com\/macros\/s\/[^/]+\/exec$/.test(GAS_URL) || /GANTI/.test(GAS_URL)) {
-      throw new Error('Alamat backend belum diisi. Isi GAS_URL di file js/config.js dengan URL /exec dari Apps Script.');
-    }
-    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = ctl ? setTimeout(() => ctl.abort(), /^apiUpload/.test(name) ? 300000 : 90000) : null; // unggah file besar: 5 menit
-    let res;
-    try {
-      const r = await fetch(GAS_URL, {
-        method: 'POST', redirect: 'follow', signal: ctl ? ctl.signal : undefined,
-        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ fn: name, args, app: location.protocol === 'https:' ? location.href : '' })
-      });
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      const txt = await r.text();
-      try { res = JSON.parse(txt); }
-      catch (e) { throw new Error(/<html/i.test(txt) ? 'Backend membalas halaman, bukan JSON. Pastikan deployment Apps Script: Execute as "Me" dan akses "Anyone".' : 'Balasan server tidak valid.'); }
-    } catch (err) {
-      if (err && err.name === 'AbortError') throw new Error('Server terlalu lama merespons. Coba lagi.');
-      throw new Error(err && /^Backend|^Balasan|^HTTP/.test(err.message) ? err.message : 'Koneksi ke server gagal. Periksa internet Anda.');
-    } finally { if (timer) clearTimeout(timer); }
-    if (res && res.ok) return res.data;
-    const e = new Error((res && res.message) || 'Terjadi kesalahan di server.');
-    e.code = res && res.code;
-    if (e.code === 'AUTH') App.sessionExpired(e.message);
-    throw e;
-  },
-  /** Panggilan terautentikasi (token otomatis jadi argumen pertama). */
-  run(name, ...args) { return API.call(name, S.token, ...args); }
-};
-
-// ── Logo aplikasi (bisa diganti Master Admin) ─────────────
-const Logo = {
-  ICON: '<i class="bi bi-book-half"></i>',
-  url: '',
-  ok(u) { return typeof u === 'string' && /^data:image\/(png|jpeg|webp);base64,/.test(u); },
-  get() { if (Logo.url) return Logo.url; const u = LS.get('an_logo'); return Logo.ok(u) ? (Logo.url = u) : ''; },
-  html() { const u = Logo.get(); return u ? `<img src="${u}" alt="Logo">` : Logo.ICON; },
-  /** Simpan logo baru (string kosong = bawaan) lalu terapkan ke semua tempat. */
-  set(u) {
-    u = Logo.ok(u) ? u : '';
-    if (u === Logo.get()) return;
-    Logo.url = u;
-    if (u) LS.set('an_logo', u); else LS.del('an_logo');
-    Logo.apply();
-  },
-  apply() {
-    const has = !!Logo.get();
-    $$('.app-logo').forEach(el => { el.innerHTML = Logo.html(); el.classList.toggle('has-img', has); });
-  },
-  /** Ambil logo publik (tanpa login) di latar belakang. */
-  sync() { API.call('apiPublicInfo').then(r => { if (r) Logo.set(r.logo || ''); }).catch(() => {}); },
-  /** Kecilkan gambar ke ≤256px agar muat di satu sel Sheets (< 45.000 karakter). */
-  compress(file) {
-    return new Promise((resolve, reject) => {
-      if (!file || !/^image\//.test(file.type)) return reject(new Error('Pilih berkas gambar (PNG, JPG, atau WEBP).'));
-      if (file.size > 5 * 1024 * 1024) return reject(new Error('Ukuran gambar maksimal 5 MB.'));
-      const fr = new FileReader();
-      fr.onerror = () => reject(new Error('Gambar tidak bisa dibaca.'));
-      fr.onload = () => {
-        const img = new Image();
-        img.onerror = () => reject(new Error('Format gambar tidak didukung.'));
-        img.onload = () => {
-          const tries = [];
-          [256, 200, 160, 128, 96].forEach(px => { tries.push([px, 'image/webp', 0.9], [px, 'image/png'], [px, 'image/webp', 0.7]); });
-          [160, 128, 96].forEach(px => tries.push([px, 'image/jpeg', 0.85]));
-          for (const [px, type, q] of tries) {
-            const sc = Math.min(1, px / Math.max(img.width, img.height));
-            const w = Math.max(1, Math.round(img.width * sc)), h = Math.max(1, Math.round(img.height * sc));
-            const c = document.createElement('canvas'); c.width = w; c.height = h;
-            const x = c.getContext('2d');
-            if (type === 'image/jpeg') { x.fillStyle = '#fff'; x.fillRect(0, 0, w, h); }
-            x.imageSmoothingQuality = 'high'; x.drawImage(img, 0, 0, w, h);
-            const u = c.toDataURL(type, q);
-            if (u.indexOf('data:' + type) === 0 && u.length <= 45000) return resolve(u);
-          }
-          reject(new Error('Gambar terlalu rumit untuk dijadikan logo. Coba gambar yang lebih sederhana.'));
-        };
-        img.src = fr.result;
-      };
-      fr.readAsDataURL(file);
-    });
-  }
-};
-
-// ── Store (state lokal = sumber render) ────────────────────
-const S = {
-  token: null, user: null, d: null, idx: {}, pending: 0, lastSync: 0, charts: {},
-  page: 'dashboard',
-  ui: {
-    kel: 'ALL', dashMonth: D.ym(new Date()),
-    jm: { q: '', jenjang: 'ALL', kelas: 'ALL', dapukan: 'ALL', status: 'Aktif', jk: 'ALL', page: 1, per: 10, view: 'list' },
-    kur: { jenjang: 'Caberawit', kelas: 'ALL' },
-    keg: { jenjang: 'ALL', bulan: D.ym(new Date()), status: 'ALL', q: '' },
-    abs: { kegId: null, filter: 'ALL', q: '' },
-    cap: { jenjang: 'Caberawit', kelas: 'ALL', q: '', filter: 'ALL', page: 1 },
-    buku: { jenjang: 'ALL', kelas: 'ALL', q: '', sel: null },
-    khd: { per: '3', status: 'Aktif', jenjang: 'ALL', kelas: 'ALL', q: '', only: 'ALL', sort: 'jenjang', page: 1, mode: 'jenjang' },
-    khdg: { jenis: 'ALL', kel: 'ALL', q: '', page: 1, sort: 'pct_asc', only: 'ALL' },
-    jmt: { per: 'next', kel: 'ALL' },
-    jur: { bulan: '', jenjang: 'ALL', status: 'ALL', q: '' },
-    inf: { bulan: D.ym(new Date()), q: '' },
-    lap: { bulan: D.ym(new Date()), jenjang: '', jamaah: '' },
-    usr: { q: '' }
-  },
-  absDraft: {}
-};
-
-const Store = {
-  isMaster() { return S.user && S.user.Peran === 'Master Admin'; },
-  /** Admin PPG (dulu "Super Admin"): seperti Master untuk generus, tanpa kelola pengguna, tanpa Dewasa & gabungan. */
-  isSuper() { return !!S.user && (S.user.Peran === 'Admin PPG' || S.user.Peran === 'Super Admin'); },
-  /** Admin pusat (Master Admin & Admin PPG). */
-  isAdm() { return Store.isMaster() || Store.isSuper(); },
-  isGuru() { return !!S.user && S.user.Peran === 'Guru'; },
-  /** Jenjang yang diajar Guru (Balita–Usia Nikah). */
-  guruJJ() { return String((S.user && S.user.Jenjang_Ajar) || '').split(',').map(x => x.trim()).filter(j => JENJANG_TARGET.includes(j)); },
-  guruSemua() { return Store.isGuru() && String(S.user.ID_Kelompok) === KEL_SEMUA; },
-  isPenerobos() { return !!S.user && S.user.Peran === 'Penerobos Desa'; },
-  /** Boleh membuat/mengubah/mengunci pengajian gabungan. */
-  canGab() { return Store.isMaster() || Store.isPenerobos(); },
-  /** Akun hanya-lihat untuk data induk jamaah (Guru & Penerobos Desa). */
-  isPnrKel() { return !!S.user && S.user.Peran === 'Penerobos Kelompok'; },
-  /** Admin Putra → 'Ikhwan', Admin Putri → 'Akhwat', peran lain → ''. */
-  absJK() { return !S.user ? '' : S.user.Peran === 'Admin Putra' ? 'Ikhwan' : S.user.Peran === 'Admin Putri' ? 'Akhwat' : ''; },
-  /** Boleh mengelola jadwal Khotbah Jum'at. */
-  /** Pengajian Kelompok (Pra Remaja–Dewasa): hanya Master Admin & Admin Kelompok. */
-  canPK() { return Store.isMaster() || (!!S.user && S.user.Peran === 'Admin Kelompok'); },
-  /** Jadwal Jum'at: hanya Master Admin, Admin Kelompok & Penerobos Kelompok. */
-  canJumat() { return Store.isMaster() || (!!S.user && S.user.Peran === 'Admin Kelompok') || Store.isPnrKel(); },
-  /** Infaq Jum'atan dicatat Penerobos Kelompok / Admin Kelompok; Master Admin hanya melihat. */
-  canInfaqJumat() { return (!!S.user && S.user.Peran === 'Admin Kelompok') || Store.isPnrKel(); },
-  readOnly() { return Store.isGuru() || Store.isPenerobos() || Store.isPnrKel() || !!Store.absJK(); },
-  allKel() { return Store.isMaster() || Store.isSuper() || Store.guruSemua() || Store.isPenerobos(); },
-  /** Jenjang yang boleh dikelola: Admin PPG tanpa Dewasa; Guru jenjang ajarnya. */
-  jj() { return Store.isGuru() ? Store.guruJJ() : Store.isSuper() ? JENJANG_TARGET : JENJANG; },
-  /** Jenjang untuk absensi & rekap kehadiran: Guru mengabsen semua pengajian kelompoknya (termasuk Dewasa). */
-  jjAbs() { return Store.isGuru() ? JENJANG : Store.jj(); },
-  /** Sesi yang infaqnya boleh dicatat akun ini (bukan gabungan; Guru hanya Balita–Usia Nikah). */
-  infOk(k) { return !!k && !isGab(k) && (!Store.isGuru() || JENJANG_TARGET.includes(k.Jenjang)); },
-  /** Boleh mencatat/mengubah infaq (Admin Kelompok & Guru; Master/Admin PPG hanya melihat). */
-  canInfaq() { return !Store.isMaster() && !Store.isSuper() && !Store.isPenerobos() && !Store.isPnrKel() && !Store.absJK(); },
-  myKel() { return S.user ? String(S.user.ID_Kelompok || '') : ''; },
-  /** Filter kelompok global: master bisa pilih, admin selalu kelompoknya. */
-  scopeKel() { return Store.allKel() ? S.ui.kel : Store.myKel(); },
-  inScope(r) { const k = Store.scopeKel(); return k === 'ALL' || String(r.ID_Kelompok) === k || r.ID_Kelompok === KEL_SEMUA; },
-  kelName(id) { if (id === KEL_SEMUA) return 'Semua Kelompok'; const k = S.idx.kel.get(String(id)); return k ? k.Nama_Kelompok : (id ? id : '–'); },
-  scopeLabel() { const k = Store.scopeKel(); return k === 'ALL' ? 'Semua Kelompok' : Store.kelName(k); },
-
-  load(data) {
-    S.d = data;
-    S.d.jumat = S.d.jumat || [];
-    S.d.dokumen = S.d.dokumen || [];
-    S.d.jurnal = S.d.jurnal || [];
-    ['jamaah', 'kelompok', 'materi', 'target', 'kegiatan', 'infaq', 'log', 'pengguna', 'absensi', 'capaian', 'buku'].forEach(k => { if (!Array.isArray(S.d[k])) S.d[k] = []; });
-    if (!S.d.settings) S.d.settings = { usia: { Caberawit: [4, 11], 'Pra Remaja': [12, 14], Remaja: [15, 18], 'Usia Nikah': [19, 30], Dewasa: [31, ''] } };
-    S.d.infaq.forEach(i => { i.Jumlah = Number(i.Jumlah) || 0; });
-    S.d.absFrom = S.d.absFrom || '';           // '' = seluruh riwayat absensi sudah termuat
-    if (S.d.absFrom0 === undefined) S.d.absFrom0 = S.d.absFrom; // batas bawaan dari server (untuk snapshot)
-    if (S.d.settings.logo !== undefined) Logo.set(S.d.settings.logo);
-    Store.index();
-  },
-
-  index() {
-    const d = S.d;
-    const idx = S.idx = {};
-    idx.kel = new Map(d.kelompok.map(k => [String(k.ID_Kelompok), k]));
-    idx.jam = new Map(d.jamaah.map(j => [j.ID_Jamaah, j]));
-    idx.bukuJam = new Map(); d.buku.forEach(b => { if (!idx.bukuJam.has(b.ID_Jamaah)) idx.bukuJam.set(b.ID_Jamaah, []); idx.bukuJam.get(b.ID_Jamaah).push(b); });
-    idx.mat = new Map(d.materi.map(m => [m.ID_Materi, m]));
-    idx.tgt = new Map(d.target.map(t => [t.ID_Target, t]));
-    idx.keg = new Map(d.kegiatan.map(k => [k.ID_Kegiatan, k]));
-    idx.tgtByJenjang = {};
-    JENJANG_TARGET.forEach(j => { idx.tgtByJenjang[j] = d.target.filter(t => t.Jenjang === j && t.Status_Aktif !== 'Nonaktif'); });
-    idx.jur = new Map((d.jurnal || []).map(r => [r.ID_Kegiatan, r])); // idKeg → jurnal KBM
-    idx.abs = new Map();      // idKeg → Map(idJam → {s, c})
-    idx.absJam = new Map();   // idJam → [{keg, s}]
-    d.absensi.forEach(a => {
-      let m = idx.abs.get(a[0]); if (!m) idx.abs.set(a[0], m = new Map());
-      m.set(a[1], { s: a[2], c: a[3], m: a[4] ? 1 : 0 });
-      let l = idx.absJam.get(a[1]); if (!l) idx.absJam.set(a[1], l = []);
-      l.push({ keg: a[0], s: a[2] });
-    });
-    idx.cap = new Map();      // idJam → Map(idTarget → {s, t, c, u})
-    d.capaian.forEach(c => {
-      let m = idx.cap.get(c[0]); if (!m) idx.cap.set(c[0], m = new Map());
-      m.set(c[1], { s: c[2], t: c[3], c: c[4], u: c[5] });
-    });
-    idx.infKeg = new Map(d.infaq.map(i => [i.ID_Kegiatan, i]));
-  },
-
-  persist: debounce(() => {
-    if (!S.user || !S.d) return;
-    // Snapshot hanya menyimpan absensi periode bawaan agar tidak membengkak setelah membuka riwayat lama
-    let d = S.d;
-    if (d.absFrom0 && d.absFrom !== d.absFrom0) {
-      const f = d.absFrom0;
-      d = Object.assign({}, d, { absFrom: f, absensi: d.absensi.filter(a => { const k = S.idx.keg.get(a[0]); return !k || String(k.Tanggal) >= f; }) });
-    }
-    const ok = LS.setJson('an_snap_' + S.user.Email, { v: 1, at: Date.now(), d });
-    if (!ok) LS.del('an_snap_' + S.user.Email); // kuota penuh → abaikan snapshot
-  }, 600),
-
-  /** Riwayat absensi: saat login hanya 12 bulan terakhir; yang lebih lama dimuat saat dibutuhkan. */
-  absKnown(tgl) { const f = S.d.absFrom; return !f || String(tgl) >= f; },
-  absLabel() { return S.d.absFrom ? 'sejak ' + D.monthLabel(S.d.absFrom.slice(0, 7)) : 'keseluruhan'; },
-  /** Muat absensi sejak tanggal `dari` (bila belum termuat). Mengembalikan Promise<boolean>. */
-  ensureAbs(dari) {
-    if (Store.absKnown(dari)) return Promise.resolve(true);
-    if (S.absLoad) return S.absLoad.then(() => Store.ensureAbs(dari));
-    const sampai = S.d.absFrom, user = S.user && S.user.Email;
-    S.absLoad = API.run('apiAbsensiLama', dari, sampai).then(res => {
-      if (!S.d || S.d.absFrom !== sampai || (S.user && S.user.Email) !== user) return false; // data sudah diganti (refresh/logout)
-      const ada = new Set(S.d.absensi.map(a => a[0] + '|' + a[1]));
-      S.d.absensi = (res.absensi || []).filter(a => !ada.has(a[0] + '|' + a[1])).concat(S.d.absensi);
-      S.d.absFrom = dari <= '0000-00-00' ? '' : dari;
-      Store.index();
-      return true;
-    }).finally(() => { S.absLoad = null; });
-    return S.absLoad;
-  },
-  /** Gerbang halaman: true bila data siap; jika belum, mulai memuat lalu panggil `rerender` saat selesai. */
-  absGate(dari, rerender, el) {
-    if (Store.absKnown(dari)) return true;
-    if (el) el.innerHTML = `<div class="card"><div class="empty"><i class="bi bi-arrow-repeat spin-icon"></i>Memuat riwayat absensi lama dari server…<div class="tiny muted mt-1">Saat login hanya absensi 12 bulan terakhir yang dimuat agar aplikasi tetap ringan.</div></div></div>`;
-    Store.ensureAbs(dari).then(ok => { if (ok) rerender(); }).catch(e => {
-      UI.toast('Gagal memuat riwayat absensi lama: ' + e.message, 'bad');
-      if (el) el.innerHTML = `<div class="card"><div class="empty"><i class="bi bi-wifi-off"></i>Riwayat absensi lama belum bisa dimuat.<div class="mt-2"><button class="btn btn-primary btn-sm" onclick="Router.go(S.page)"><i class="bi bi-arrow-clockwise"></i> Coba Lagi</button></div></div></div>`;
-    });
-    return false;
-  },
-
-  /** Upsert ke array (mengembalikan array baru agar rollback mudah). */
-  upsert(arrName, rec, key) {
-    const arr = S.d[arrName].slice();
-    const i = arr.findIndex(x => x[key] === rec[key]);
-    if (i >= 0) arr[i] = Object.assign({}, arr[i], rec); else arr.push(rec);
-    S.d[arrName] = arr;
-  },
-
-  // Turunan umum
-  /** Jamaah dalam cakupan. Guru: hanya jenjang ajarnya, kecuali `semuaJJ` (absensi/rekap kehadiran). */
-  jamaahScope(all, semuaJJ) { const g = Store.isGuru() && !semuaJJ ? Store.guruJJ() : null; return S.d.jamaah.filter(j => Store.inScope(j) && (all || j.Status_Aktif === 'Aktif') && (!g || g.includes(j.Jenjang))); },
-  kegScope() { return S.d.kegiatan.filter(Store.inScope); },
-  infScope() { return S.d.infaq.filter(Store.inScope); },
-  kegiatanLabel(k) { return k ? `${D.short(k.Tanggal)} · ${k.Waktu_Mulai} — ${k.Nama_Kegiatan}` : '–'; }
-};
-
-// ── Statistik (semua di klien) ─────────────────────────────
-const Stats = {
-  att(kegList) {
-    const c = { H: 0, I: 0, S: 0, A: 0 };
-    kegList.forEach(k => { const m = S.idx.abs.get(k.ID_Kegiatan); if (m) m.forEach(v => { if (c[v.s] !== undefined) c[v.s]++; }); });
-    const n = c.H + c.I + c.S + c.A;
-    return Object.assign(c, { n, pct: pct(c.H, n) });
-  },
-  kegMonth(ym, list) { return (list || Store.kegScope()).filter(k => String(k.Tanggal).slice(0, 7) === ym); },
-  held(list) { const t = D.today(); return list.filter(k => k.Tanggal <= t); },
-  infMonth(ym) { return Store.infScope().filter(i => String(i.Tanggal).slice(0, 7) === ym); },
-  /** Target yang berlaku bagi jamaah: materi Caberawit khusus kelas hanya untuk kelas itu. */
-  targetsOf(j) {
-    return (S.idx.tgtByJenjang[j.Jenjang] || []).filter(t => { const m = S.idx.mat.get(t.ID_Materi); return !m || !m.Kelas || m.Kelas === j.Kelas; });
-  },
-  jamProgress(j) {
-    const tg = Stats.targetsOf(j);
-    const m = S.idx.cap.get(j.ID_Jamaah) || new Map();
-    let done = 0, proc = 0, last = '';
-    tg.forEach(t => { const c = m.get(t.ID_Target); if (c) { if (c.s === 'Tercapai') done++; else if (c.s === 'Proses') proc++; if (c.u > last) last = c.u; } });
-    return { total: tg.length, done, proc, pct: tg.length ? Math.round(done / tg.length * 100) : 0, last };
-  },
-  jamAttendance(idJam, lastN) {
-    let rows = (S.idx.absJam.get(idJam) || []).map(r => ({ s: r.s, k: S.idx.keg.get(r.keg) })).filter(r => r.k);
-    rows.sort((a, b) => (b.k.Tanggal + b.k.Waktu_Mulai).localeCompare(a.k.Tanggal + a.k.Waktu_Mulai));
-    if (lastN) rows = rows.slice(0, lastN);
-    const h = rows.filter(r => r.s === 'H').length;
-    let alpaStreak = 0;
-    for (const r of rows) { if (r.s === 'A') alpaStreak++; else break; }
-    return { total: rows.length, h, pct: rows.length ? Math.round(h / rows.length * 100) : 0, alpaStreak, lastAlpa: rows.filter(r => r.s === 'A').length };
-  },
-  jenjangCapaian(jj) {
-    const jams = Store.jamaahScope().filter(j => j.Jenjang === jj);
-    const tg = S.idx.tgtByJenjang[jj] || [];
-    let done = 0, total = 0;
-    jams.forEach(j => { const m = S.idx.cap.get(j.ID_Jamaah) || new Map(); const tj = Stats.targetsOf(j); total += tj.length; tj.forEach(t => { const c = m.get(t.ID_Target); if (c && c.s === 'Tercapai') done++; }); });
-    return { pct: total ? Math.round(done / total * 1000) / 10 : 0, done, total, jamaah: jams.length, materi: new Set(tg.map(t => t.ID_Materi)).size };
-  }
-};
-
-// ── UI helpers ─────────────────────────────────────────────
-const UI = {
-  toast(msg, type = 'ok', action) {
-    const icon = { ok: 'bi-check-circle-fill', bad: 'bi-exclamation-octagon-fill', warn: 'bi-exclamation-triangle-fill', info: 'bi-info-circle-fill' }[type] || 'bi-info-circle-fill';
-    const el = document.createElement('div');
-    el.className = 'toast ' + type;
-    el.setAttribute('role', type === 'bad' ? 'alert' : 'status');
-    el.innerHTML = `<i class="bi ${icon}"></i><span>${esc(msg)}</span>${action ? `<button class="t-action">${esc(action.label)}</button>` : ''}`;
-    if (action) el.querySelector('.t-action').onclick = () => { action.fn(); el.remove(); };
-    $('#toastRoot').appendChild(el);
-    setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 250); }, type === 'bad' ? 6000 : 3200);
-  },
-
-  modal({ title, body, foot, size = '', onOpen, onClose, dismissable = true }) {
-    const root = $('#modalRoot');
-    const wrap = document.createElement('div');
-    wrap.className = 'modal-backdrop';
-    wrap.innerHTML = `<div class="modal ${size}" role="dialog" aria-modal="true" aria-label="${attr(title)}">
-      <div class="modal-head"><h3>${esc(title)}</h3><button class="icon-btn sm" data-close aria-label="Tutup"><i class="bi bi-x-lg"></i></button></div>
-      <div class="modal-body">${body || ''}</div>${foot ? `<div class="modal-foot">${foot}</div>` : ''}</div>`;
-    const prevFocus = document.activeElement;
-    const close = () => {
-      wrap.remove();
-      document.removeEventListener('keydown', onKey);
-      if (onClose) onClose();
-      if (prevFocus && prevFocus.focus) prevFocus.focus();
-    };
-    const onKey = e => { if (e.key === 'Escape' && dismissable) close(); };
-    wrap.addEventListener('click', e => { if ((e.target === wrap && dismissable) || e.target.closest('[data-close]')) close(); });
-    document.addEventListener('keydown', onKey);
-    root.appendChild(wrap);
-    const m = { el: wrap.querySelector('.modal'), close };
-    const f = m.el.querySelector('input:not([type=hidden]):not([readonly]), select, textarea, button.btn-primary');
-    if (f && window.innerWidth > 768) setTimeout(() => f.focus(), 30);
-    if (onOpen) onOpen(m);
-    return m;
-  },
-
-  confirm(message, { title = 'Konfirmasi', ok = 'Ya, lanjutkan', danger = false } = {}) {
-    return new Promise(resolve => {
-      let done = false;
-      const m = UI.modal({
-        title, size: 'sm',
-        body: `<p>${message}</p>`,
-        foot: `<button class="btn btn-light" data-close>Batal</button><button class="btn ${danger ? 'btn-danger' : 'btn-primary'}" data-ok>${esc(ok)}</button>`,
-        onClose: () => { if (!done) resolve(false); }
-      });
-      m.el.querySelector('[data-ok]').onclick = () => { done = true; m.close(); resolve(true); };
-    });
-  },
-
-  busy(btn, on, label) {
-    if (!btn) return;
-    if (on) { btn.dataset.html = btn.innerHTML; btn.disabled = true; btn.innerHTML = `<span class="spin"></span> ${esc(label || 'Memproses…')}`; }
-    else { btn.disabled = false; if (btn.dataset.html) btn.innerHTML = btn.dataset.html; }
-  },
-
-  sync() {
-    const pill = $('#syncText'), dot = $('#syncPill .dot'), card = $('#syncCardText'), sd = $('#syncDot');
-    if (!pill) return;
-    let text, cls;
-    if (S.pending > 0) { text = `Menyimpan ${S.pending} perubahan…`; cls = 'dot dot-warn dot-pulse'; }
-    else if (S.syncError) { text = 'Sebagian perubahan gagal disimpan'; cls = 'dot dot-bad'; }
-    else if (!S.lastSync) { text = 'Memakai data tersimpan · menyinkronkan…'; cls = 'dot dot-warn dot-pulse'; }
-    else { text = 'Tersambung ke Google Sheets · ' + D.rel(new Date(S.lastSync).toISOString()); cls = 'dot dot-ok'; }
-    pill.textContent = text; dot.className = cls; sd.className = cls;
-    card.textContent = S.pending > 0 ? 'Sinkronisasi berjalan…' : 'Sinkron Google Workspace';
-  },
-
-  theme(t) {
-    document.documentElement.setAttribute('data-theme', t);
-    const b = $('#themeBtn i'); if (b) b.className = 'bi ' + (t === 'dark' ? 'bi-sun' : 'bi-moon-stars');
-    const meta = $('meta[name=theme-color]'); if (meta) meta.content = t === 'dark' ? '#0F1412' : '#0F6B4F';
-  },
-  toggleTheme() {
-    const t = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
-    UI.theme(t); LS.set('an_theme', t);
-    if (S.d) Router.render(); // gambar ulang grafik dengan warna tema
-  },
-  openSidebar() { $('#sidebar').classList.add('open'); $('#sidebarBackdrop').classList.add('show'); },
-  closeSidebar() { $('#sidebar').classList.remove('open'); $('#sidebarBackdrop').classList.remove('show'); },
-
-  pdf(res) {
-    const bin = atob(res.base64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
-    UI.modal({
-      title: res.name, size: 'xl pdf',
-      body: `<iframe src="${url}" title="Pratinjau ${attr(res.name)}"></iframe>`,
-      foot: `${res.url ? `<a class="btn btn-light" href="${attr(res.url)}" target="_blank" rel="noopener"><i class="bi bi-google"></i> Buka di Drive</a>` : ''}
-             <a class="btn btn-primary" href="${url}" download="${attr(res.name)}"><i class="bi bi-download"></i> Unduh PDF</a>
-             <button class="btn btn-light" data-close>Tutup</button>`,
-      onClose: () => setTimeout(() => URL.revokeObjectURL(url), 1000)
-    });
-  },
-
-  pager(total, page, per, onPage) {
-    const pages = Math.max(1, Math.ceil(total / per));
-    const p = clamp(page, 1, pages);
-    const nums = [];
-    for (let i = 1; i <= pages; i++) { if (i === 1 || i === pages || Math.abs(i - p) <= 1) nums.push(i); else if (nums[nums.length - 1] !== '…') nums.push('…'); }
-    return `<div class="pager">
-      <button ${p <= 1 ? 'disabled' : ''} onclick="${onPage}(${p - 1})" aria-label="Sebelumnya"><i class="bi bi-chevron-left"></i></button>
-      ${nums.map(n => n === '…' ? '<span class="faint">…</span>' : `<button class="${n === p ? 'active' : ''}" onclick="${onPage}(${n})">${n}</button>`).join('')}
-      <button ${p >= pages ? 'disabled' : ''} onclick="${onPage}(${p + 1})" aria-label="Berikutnya"><i class="bi bi-chevron-right"></i></button></div>`;
-  },
-
-  /** Kompres gambar di klien (maks 480px, JPEG) sebelum diunggah. */
-  compressImage(file, max = 480) {
-    return new Promise((resolve, reject) => {
-      if (!/^image\//.test(file.type)) return reject(new Error('File harus berupa gambar.'));
-      const r = new FileReader();
-      r.onload = () => {
-        const img = new Image();
-        img.onload = () => {
-          const s = Math.min(1, max / Math.max(img.width, img.height));
-          const c = document.createElement('canvas');
-          c.width = Math.round(img.width * s); c.height = Math.round(img.height * s);
-          c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-          resolve(c.toDataURL('image/jpeg', 0.82));
-        };
-        img.onerror = () => reject(new Error('Gambar tidak dapat dibaca.'));
-        img.src = r.result;
-      };
-      r.onerror = () => reject(new Error('Gagal membaca file.'));
-      r.readAsDataURL(file);
-    });
-  }
-};
-
-// ── Grafik (Chart.js) ──────────────────────────────────────
-const Charts = {
-  /** Muat Chart.js di latar belakang (tidak menunda aplikasi); setelah siap, halaman aktif digambar ulang. */
-  load() {
-    if (window.Chart || Charts._p) return;
-    Charts._p = true;
-    const s = document.createElement('script');
-    s.src = 'https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js';
-    s.async = true;
-    s.onload = () => { try { if (S.d && !$('#appView').hidden) Router.render(); } catch (e) { console.warn(e); } };
-    s.onerror = () => { Charts._p = false; console.warn('Chart.js gagal dimuat (CDN tidak terjangkau). Grafik dilewati.'); };
-    document.head.appendChild(s);
-  },
-  css(v) { return getComputedStyle(document.documentElement).getPropertyValue(v).trim(); },
-  make(id, cfg) {
-    if (!window.Chart) return;
-    const el = document.getElementById(id);
-    if (!el) return;
-    if (S.charts[id]) S.charts[id].destroy();
-    const text = Charts.css('--muted'), grid = Charts.css('--border');
-    Chart.defaults.font.family = "Inter, system-ui, sans-serif";
-    Chart.defaults.font.size = 12;
-    Chart.defaults.color = text;
-    cfg.options = Object.assign({ responsive: true, maintainAspectRatio: false, animation: { duration: 350 } }, cfg.options || {});
-    const sc = cfg.options.scales;
-    if (sc) Object.values(sc).forEach(a => { a.grid = Object.assign({ color: grid, drawTicks: false }, a.grid || {}); a.border = { display: false }; a.ticks = Object.assign({ padding: 8 }, a.ticks || {}); });
-    cfg.options.plugins = Object.assign({ legend: { display: false }, tooltip: { backgroundColor: '#1F2933', padding: 10, cornerRadius: 8, titleFont: { weight: '600' } } }, cfg.options.plugins || {});
-    S.charts[id] = new Chart(el, cfg);
-  },
-  destroyAll() { Object.keys(S.charts).forEach(k => { try { S.charts[k].destroy(); } catch (e) { /* abaikan */ } delete S.charts[k]; }); }
-};
-
-// ── Ekspor Excel (SheetJS dimuat saat pertama dibutuhkan) ──
-const Excel = {
-  _p: null,
-  load() {
-    if (window.XLSX) return Promise.resolve();
-    if (Excel._p) return Excel._p;
-    Excel._p = new Promise((res, rej) => {
-      const s = document.createElement('script');
-      s.src = 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js';
-      s.onload = res; s.onerror = () => { Excel._p = null; rej(new Error('Gagal memuat modul Excel. Periksa koneksi.')); };
-      document.head.appendChild(s);
-    });
-    return Excel._p;
-  },
-  async export(filename, sheets) {
-    try {
-      UI.toast('Menyiapkan file Excel…', 'info');
-      await Excel.load();
-      const wb = XLSX.utils.book_new();
-      sheets.forEach(sh => {
-        const ws = XLSX.utils.json_to_sheet(sh.rows.length ? sh.rows : [{ Keterangan: 'Tidak ada data' }]);
-        const keys = Object.keys(sh.rows[0] || { Keterangan: '' });
-        ws['!cols'] = keys.map(k => ({ wch: Math.min(40, Math.max(k.length, ...sh.rows.slice(0, 200).map(r => String(r[k] === undefined ? '' : r[k]).length)) + 2) }));
-        XLSX.utils.book_append_sheet(wb, ws, sh.name.slice(0, 31));
-      });
-      XLSX.writeFile(wb, filename + '.xlsx');
-      UI.toast('File Excel diunduh.', 'ok');
-    } catch (e) { UI.toast(e.message, 'bad'); }
-  }
-};
-
-// ── Router SPA (tanpa URL, tanpa server) ───────────────────
-const NAV = [
-  { g: 'Utama' },
-  { id: 'dashboard', icon: 'bi-grid-1x2', label: 'Dashboard' },
-  { id: 'jamaah', icon: 'bi-people', label: 'Data Jamaah' },
-  { g: 'Pembinaan & Kegiatan' },
-  { id: 'kurikulum', icon: 'bi-journal-bookmark', label: 'Kurikulum & Materi' },
-  { id: 'kegiatan', icon: 'bi-calendar3', label: 'Kegiatan & Jadwal' },
-  { id: 'absensi', icon: 'bi-check2-square', label: 'Absensi Cepat' },
-  { id: 'jurnal', icon: 'bi-journal-text', label: 'Jurnal KBM' },
-  { id: 'jumat', icon: 'bi-moon-stars', label: "Jadwal Jum'at", jumat: true },
-  { id: 'capaian', icon: 'bi-award', label: 'Capaian Jamaah' },
-  { id: 'buku', icon: 'bi-journal-richtext', label: 'Buku Penghubung' },
-  { g: 'Keuangan & Laporan' },
-  { id: 'infaq', icon: 'bi-cash-coin', label: 'Infaq Pengajian' },
-  { id: 'kehadiran', icon: 'bi-percent', label: 'Persentase Kehadiran' },
-  { id: 'laporan', icon: 'bi-file-earmark-bar-graph', label: 'Laporan & Rekap', noGuru: true },
-  { g: 'Sistem', adm: true },
-  { id: 'pengguna', icon: 'bi-person-gear', label: 'Kelola Pengguna', master: true },
-  { id: 'pengaturan', icon: 'bi-gear', label: 'Pengaturan', adm: true }
-];
-const BOTTOM = [['dashboard', 'bi-grid-1x2', 'Beranda'], ['jamaah', 'bi-people', 'Jamaah'], ['absensi', 'bi-check2-square', 'Absensi'], ['capaian', 'bi-award', 'Capaian'], ['__menu', 'bi-list', 'Menu']];
-
-const Router = {
-  allowed(id) { const n = NAV.find(x => x.id === id); return n && (!n.master || Store.isMaster()) && (!n.adm || Store.isAdm()) && (!n.noGuru || !Store.isGuru()) && (!n.jumat || Store.canJumat()) && (!Store.isPenerobos() || PNR_NAV.includes(id)) && (!Store.isPnrKel() || PNRK_NAV.includes(id)) && (!Store.absJK() || ABSJK_NAV.includes(id)); },
-  go(page, params) {
-    if (!Router.allowed(page)) page = Store.absJK() ? 'absensi' : 'dashboard';
-    S.page = page;
-    LS.set('an_page', page);
-    if (Date.now() - (S.lastCheck || 0) > 5000) setTimeout(App.checkVer, 0); // pindah menu → cek data baru di latar
-    $$('.page').forEach(p => p.classList.toggle('active', p.id === 'page-' + page));
-    $$('[data-nav]').forEach(b => { const on = b.dataset.nav === page; b.classList.toggle('active', on); if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); });
-    UI.closeSidebar();
-    Router.render(params);
-    const main = $('#main'); if (main) { window.scrollTo({ top: 0 }); main.focus({ preventScroll: true }); }
-  },
-  render(params) {
-    if (!S.d) return;
-    const P = Pages[S.page];
-    if (!P) return;
-    try { P.render(params); } catch (e) { console.error(e); $('#page-' + S.page).innerHTML = `<div class="card">${emptyState('bi-bug', 'Halaman gagal ditampilkan: ' + e.message)}</div>`; }
-  },
-  buildNav() {
-    $('#sideNav').innerHTML = NAV.filter(n => Router.allowed(n.id)).map(n => n.g
-      ? `<div class="nav-group">${esc(n.g)}</div>`
-      : `<button class="nav-item" data-nav="${n.id}" onclick="Router.go('${n.id}')"><i class="bi ${n.icon}"></i><span>${esc(n.label)}</span></button>`).join('');
-    $('#bottomNav').innerHTML = BOTTOM.filter(([id]) => id === '__menu' || Router.allowed(id)).map(([id, ic, l]) => id === '__menu'
-      ? `<button onclick="UI.openSidebar()"><i class="bi ${ic}"></i>${l}</button>`
-      : `<button data-nav="${id}" onclick="Router.go('${id}')"><i class="bi ${ic}"></i>${l}</button>`).join('');
-  },
-  buildKelSwitch() {
-    const el = $('#kelSwitch');
-    if (Store.allKel()) {
-      el.innerHTML = `<i class="bi bi-people-fill lead"></i><div class="grow"><small>Kelompok Aktif</small>
-        <select id="kelSelect" aria-label="Pilih kelompok aktif">${opt('ALL', 'Semua Kelompok (Pusat)', S.ui.kel)}${S.d.kelompok.filter(k => k.Status_Aktif !== 'Nonaktif').map(k => opt(k.ID_Kelompok, k.Nama_Kelompok, S.ui.kel)).join('')}</select></div>
-        ${Store.isSuper() ? '<span class="badge b-primary">PPG</span>' : Store.isGuru() ? '<span class="badge b-mint">Guru</span>' : '<span class="badge b-gold">Pusat</span>'}`;
-      $('#kelSelect').onchange = e => { S.ui.kel = e.target.value; LS.set('an_kel', S.ui.kel); S.ui.jm.page = 1; S.ui.cap.page = 1; Router.render(); };
-    } else {
-      el.innerHTML = `<i class="bi bi-people-fill lead"></i><div class="grow"><small>Kelompok Aktif</small><b>${esc(Store.kelName(Store.myKel()))}</b></div>${Store.isGuru() ? '<span class="badge b-mint">Guru</span>' : Store.isPnrKel() ? '<span class="badge b-gold">Penerobos</span>' : Store.absJK() ? `<span class="badge b-outline">${Store.absJK() === 'Ikhwan' ? 'Putra' : 'Putri'}</span>` : '<span class="badge b-ok">Admin</span>'}`;
-    }
-  }
-};
-
-// ── App lifecycle ──────────────────────────────────────────
-const App = {
-  boot() {
-    try { App._boot(); } catch (e) { console.error(e); App.splashFail('Aplikasi gagal dibuka: ' + e.message); }
-  },
-  _boot() {
-    window.__booted = true;
-    Charts.load();
-    UI.theme(LS.get('an_theme') || (window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
-    App.bindStatic();
-    Logo.apply();
-    if (!LS.get('an_token')) Logo.sync();
-    const wtok = LS.get('an_wali'), jtok = LS.get('an_jm');
-    if (wtok && !LS.get('an_token')) { Wali.init(wtok); return; }
-    if (jtok && !LS.get('an_token')) { JamaahApp.init(jtok); return; }
-    const token = LS.get('an_token');
-    const user = LS.json('an_user');
-    if (token && user) {
-      S.token = token; S.user = user;
-      const snap = LS.json('an_snap_' + user.Email);
-      let opened = false;
-      if (snap && snap.d) {
-        // Buka instan dari snapshot, lalu sinkron di latar belakang
-        try { Store.load(snap.d); App.start(); opened = true; App.refresh(true); }
-        catch (e) { console.warn('Snapshot lama tidak bisa dipakai:', e); LS.del('an_snap_' + user.Email); }
-      }
-      if (!opened) {
-        $('#splashMsg').textContent = 'Memuat data dari Google Sheets…';
-        const slow = setTimeout(() => { if ($('#appView').hidden) App.splashFail('Pemuatan data lebih lama dari biasanya. Periksa koneksi internet Anda.'); }, 25000);
-        App.refresh(true).then(ok => { clearTimeout(slow); if (ok) App.start(); else if ($('#appView').hidden && S.token && !$('#splash').classList.contains('failed')) App.splashFail('Data gagal dimuat. Periksa koneksi lalu coba lagi.'); })
-          .catch(e => { clearTimeout(slow); App.splashFail(e.message); });
-      }
-    } else {
-      App.showLogin();
-    }
-  },
-
-  bindStatic() {
-    $('#loginForm').addEventListener('submit', App.login);
-    $('#waliLoginForm').addEventListener('submit', Wali.login);
-    $('#jmLoginForm').addEventListener('submit', JamaahApp.login);
-    $$('#loginMode button').forEach(b => { b.onclick = () => App.loginMode(b.dataset.mode); });
-    $('#togglePw').onclick = () => { const i = $('#loginPassword'); const show = i.type === 'password'; i.type = show ? 'text' : 'password'; $('#togglePw i').className = 'bi ' + (show ? 'bi-eye-slash' : 'bi-eye'); };
-    const ub = $('#userBtn'), dd = $('#userDropdown');
-    ub.onclick = e => { e.stopPropagation(); dd.hidden = !dd.hidden; ub.setAttribute('aria-expanded', String(!dd.hidden)); };
-    document.addEventListener('click', e => { if (!e.target.closest('.user-menu')) dd.hidden = true; if (!e.target.closest('.global-search')) $('#searchPop').hidden = true; });
-    document.addEventListener('keydown', e => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#globalSearch').focus(); }
-    });
-    GlobalSearch.bind();
-    setInterval(UI.sync, 30000);
-    // Sinkron otomatis: cek perubahan dari admin lain tiap 20 detik & saat tab/aplikasi kembali dibuka
-    setInterval(App.checkVer, 20000);
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') App.checkVer(); });
-    window.addEventListener('focus', () => { if (Date.now() - (S.lastCheck || 0) > 5000) App.checkVer(); });
-    // Cadangan: muat ulang penuh tiap 5 menit saat tab terlihat
-    setInterval(() => { if (S.token && document.visibilityState === 'visible' && !S.pending) App.refresh(true); }, 300000);
-    window.addEventListener('beforeunload', e => { if (S.pending > 0) { e.preventDefault(); e.returnValue = ''; } });
-  },
-
-  /** Layar loading gagal: tampilkan pesan + jalan keluar (coba lagi / masuk ulang), jangan berhenti di loading. */
-  splashFail(msg) {
-    const sp = $('#splash');
-    if (!sp || sp.classList.contains('hide') || sp.classList.contains('failed')) return;
-    $('#splashMsg').innerHTML = `<div class="splash-err">${esc(msg || 'Data gagal dimuat.')}</div>
+        <button type="button" class="btn btn-primary" id="dpkTxtBtn"><i class="bi bi-plus-lg"></i> Tambah</button><button type="button" class="btn btn-light" id="dpkTxtX">Batal</button></div></div>`},chips(e){return e.length?e.map(a=>`<span class="dpk-chip"><input type="checkbox" name="DPK" value="${attr(a)}" checked hidden><i class="bi bi-award"></i>${esc(a)}<button type="button" aria-label="Hapus dapukan ${attr(a)}" data-dpk-x="${attr(a)}"><i class="bi bi-x"></i></button></span>`).join(""):'<span class="muted small">Belum ada dapukan.</span>'},options(e){const a=i=>`<option value="${attr(i)}" ${e.includes(i)?"disabled":""}>${esc(i)}${e.includes(i)?" ✓":""}</option>`;return`<option value="">+ Pilih dapukan…</option><optgroup label="Pengurus">${DAPUKAN_PENGURUS.map(a).join("")}</optgroup><optgroup label="Lainnya">${DAPUKAN_LAIN.map(a).join("")}</optgroup><option value="__manual">✎ Tulis manual…</option>`},init(e){const a=$("#dpkAdd",e),i=$("#dpkManual",e),t=$("#dpkTxt",e);if(!a)return;const s=()=>$$("[name=DPK]",e).map(d=>d.value),l=d=>{$("#dpkChosen",e).innerHTML=DpkPick.chips(d),a.innerHTML=DpkPick.options(d),a.value=""},n=d=>{if(d=String(d||"").replace(/[,;<>]/g," ").replace(/\s+/g," ").trim(),!d)return;const c=DAPUKAN.find(p=>p.toLowerCase()===d.toLowerCase())||d,r=s();if(r.some(p=>p.toLowerCase()===c.toLowerCase())){UI.toast('Dapukan "'+c+'" sudah dipilih.',"warn");return}if(r.length>=10){UI.toast("Maksimal 10 dapukan.","warn");return}l(r.concat([c]))};a.addEventListener("change",()=>{if(a.value==="__manual"){i.hidden=!1,a.value="",t.focus();return}n(a.value)});const o=()=>{n(t.value),t.value="",i.hidden=!0};$("#dpkTxtBtn",e).addEventListener("click",o),$("#dpkTxtX",e).addEventListener("click",()=>{t.value="",i.hidden=!0}),t.addEventListener("keydown",d=>{d.key==="Enter"&&(d.preventDefault(),o())}),$("#dpkChosen",e).addEventListener("click",d=>{const c=d.target.closest("[data-dpk-x]");c&&l(s().filter(r=>r!==c.dataset.dpkX))})}},dpkBadges=e=>dpkList(e).map(a=>`<span class="badge b-gold"><i class="bi bi-award"></i> ${esc(a)}</span>`).join(" "),GAB_JENIS=[["UMUM","Pengajian Gabungan","Semua jamaah aktif semua kelompok & jenjang","bi-people-fill"],["MUDAMUDI","Pengajian Muda-mudi Desa","Jenjang Pra Remaja, Remaja & Usia Nikah","bi-person-arms-up"],["MTMS","Pengajian MT/MS","Jamaah yang punya dapukan MT atau MS","bi-mortarboard"],["IBU","Pengajian Ibu-ibu dan Keputrian","Wanita jenjang Pra Remaja sampai Dewasa","bi-gender-female"],["PENGURUS","Pengajian Pengurus","Dapukan 994, 995, KU, Penerobos, Agnia', Mubalegh (desa & kelompok)","bi-briefcase"],["AGHNIA","Pengajian Aghnia","Dapukan Agnia' (desa & kelompok) + peserta tambahan","bi-gem"]],DAPUKAN_AGHNIA=["Agnia' Desa","Agnia' Kelompok"],tambahan=e=>String(e&&e.Peserta_Tambahan||"").split(",").map(a=>a.trim()).filter(Boolean),gabPeserta=(e,a)=>gabCocok(e.Jenis_Gabungan||"UMUM",a)||tambahan(e).includes(a.ID_Jamaah),JK_LABEL={Ikhwan:"Laki-laki",Akhwat:"Wanita"},jkLabel=e=>JK_LABEL[e]||e||"",gabJenis=e=>GAB_JENIS.find(a=>a[0]===(e&&e.Jenis_Gabungan||"UMUM"))||GAB_JENIS[0],gabCocok=(e,a)=>{const i=dpkList(a.Dapukan);switch(e){case"MUDAMUDI":return["Pra Remaja","Remaja","Usia Nikah"].includes(a.Jenjang);case"MTMS":return i.includes("MT")||i.includes("MS");case"IBU":return a.Jenis_Kelamin==="Akhwat"&&["Pra Remaja","Remaja","Usia Nikah","Dewasa"].includes(a.Jenjang);case"PENGURUS":return i.some(t=>DAPUKAN_PENGURUS.includes(t));case"AGHNIA":return i.some(t=>DAPUKAN_AGHNIA.includes(t));default:return!0}},susunan=e=>{if(!e||!e.Susunan_Materi)return[];try{const a=typeof e.Susunan_Materi=="string"?JSON.parse(e.Susunan_Materi):e.Susunan_Materi;return Array.isArray(a)?a:[]}catch{return[]}},menit=e=>{e=Number(e)||0;const a=Math.floor(e/60),i=e%60;return a?a+" jam"+(i?" "+i+" mnt":""):i+" mnt"},durasiSesi=e=>{const a=i=>{const[t,s]=String(i||"0:0").split(":").map(Number);return t*60+s};return Math.max(0,a(e.Waktu_Selesai)-a(e.Waktu_Mulai))},kegMateri=e=>e?susunan(e).length?susunan(e).map(a=>({mat:{Nama_Materi:a.m},guru:a.p||"",durasi:a.d})):[[e.ID_Materi,e.Pengajar],[e.ID_Materi_2,e.Pengajar_2],[e.ID_Materi_3,e.Pengajar_3]].filter(a=>a[0]||a[1]).map(a=>({mat:S.idx.mat.get(a[0]),guru:a[1]||""})):[],JJ_SUB={Balita:"Usia 0–3","PAUD/TK":"PAUD/TK",Caberawit:"Anak-anak (SD)","Pra Remaja":"SMP",Remaja:"SMA/SMK","Usia Nikah":"Dewasa Muda",Dewasa:"Bapak/Ibu"},ST_LABEL={H:"Hadir",I:"Izin",S:"Sakit",A:"Alpa"},BULAN=["Januari","Februari","Maret","April","Mei","Juni","Juli","Agustus","September","Oktober","November","Desember"],BULAN_S=["Jan","Feb","Mar","Apr","Mei","Jun","Jul","Agu","Sep","Okt","Nov","Des"],HARI=["Minggu","Senin","Selasa","Rabu","Kamis","Jumat","Sabtu"],D={pad:e=>String(e).padStart(2,"0"),iso(e){return e.getFullYear()+"-"+D.pad(e.getMonth()+1)+"-"+D.pad(e.getDate())},today(){return D.iso(new Date)},ym(e){return(typeof e=="string"?e:D.iso(e)).slice(0,7)},parse(e){return new Date(String(e).slice(0,10)+"T00:00:00")},addMonths(e,a){const[i,t]=e.split("-").map(Number),s=new Date(i,t-1+a,1);return D.ym(s)},months(e,a){const i=[];for(let t=a-1;t>=0;t--)i.push(D.addMonths(e,-t));return i},monthLabel(e){const[a,i]=e.split("-").map(Number);return BULAN[i-1]+" "+a},monthShort(e){const[,a]=e.split("-").map(Number);return BULAN_S[a-1]},addDays(e,a){const i=D.parse(e);return i.setDate(i.getDate()+a),D.iso(i)},dayLong(e){const a=D.parse(e);return isNaN(a)?String(e):HARI[a.getDay()]+", "+a.getDate()+" "+BULAN[a.getMonth()]+" "+a.getFullYear()},long(e){if(!e)return"–";const a=D.parse(e);return isNaN(a)?esc(e):a.getDate()+" "+BULAN[a.getMonth()]+" "+a.getFullYear()},short(e){if(!e)return"–";const a=D.parse(e);return isNaN(a)?esc(e):D.pad(a.getDate())+" "+BULAN_S[a.getMonth()]+" "+a.getFullYear()},day(e){const a=D.parse(e);return HARI[a.getDay()]},rel(e){if(!e)return"";const a=new Date(String(e).replace(" ","T")).getTime();if(isNaN(a))return e;const i=Math.round((Date.now()-a)/6e4);if(i<1)return"baru saja";if(i<60)return i+" menit lalu";const t=Math.round(i/60);if(t<24)return t+" jam lalu";const s=Math.round(t/24);return s<30?s+" hari lalu":D.short(e)},age(e){if(!e)return null;const a=D.parse(e),i=new Date;let t=i.getFullYear()-a.getFullYear();const s=i.getMonth()-a.getMonth();return(s<0||s===0&&i.getDate()<a.getDate())&&t--,t}},F={rp:e=>"Rp "+Math.round(Number(e)||0).toLocaleString("id-ID"),rpShort(e){return e=Number(e)||0,e>=1e9?"Rp "+(e/1e9).toFixed(1).replace(".",",")+" M":e>=1e6?"Rp "+(e/1e6).toFixed(2).replace(".",",")+" jt":e>=1e3?"Rp "+Math.round(e/1e3)+" rb":F.rp(e)},num:e=>(Number(e)||0).toLocaleString("id-ID"),pct:(e,a=1)=>(Number(e)||0).toFixed(a).replace(".",",")+"%",initials:e=>String(e||"?").replace(/^(Bpk\.|Ibu|Ust\.|Ustzh\.|H\.)\s*/i,"").split(/\s+/).filter(Boolean).slice(0,2).map(a=>a[0]).join("").toUpperCase()},uid=e=>e+"-"+(crypto.getRandomValues?Array.from(crypto.getRandomValues(new Uint8Array(4))).map(a=>a.toString(16).padStart(2,"0")).join(""):Math.random().toString(16).slice(2,10)).toUpperCase(),jjKey=e=>String(e||"").replace(/[^A-Za-z0-9]/g,""),jjBadge=e=>e?e===PK?'<span class="badge b-primary"><i class="bi bi-house-door"></i> Pengajian Kelompok</span>':`<span class="jj jj-${jjKey(e)}">${esc(e)}</span>`:"",jkBadge=e=>e?`<span class="badge ${e==="Akhwat"?"b-akhwat":"b-ikhwan"}">${esc(jkLabel(e))}</span>`:"",avatar=(e,a="")=>{const i=esc(F.initials(e.Nama_Lengkap||e.Nama));return e.Foto_URL?`<span class="avatar ${a}"><img src="${attr(e.Foto_URL)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.parentNode.textContent='${i}'"></span>`:`<span class="avatar ${a}">${i}</span>`},emptyState=(e,a)=>`<div class="empty"><i class="bi ${e}"></i>${esc(a)}</div>`,opt=(e,a,i)=>`<option value="${attr(e)}" ${String(e)===String(i)?"selected":""}>${esc(a)}</option>`;function computeJenjang(e,a){const i=D.age(e);if(i===null||isNaN(i))return"";for(const t of JENJANG){const s=a[t];if(i>=Number(s[0])&&(s[1]===""||s[1]===null||i<=Number(s[1])))return t}return i<Number(a[JENJANG[0]][0])?JENJANG[0]:JENJANG[JENJANG.length-1]}const GAS_URL=String(window.APP_CONFIG&&window.APP_CONFIG.GAS_URL||"").trim(),API={async call(e,...a){if(!/^https:\/\/script\.google\.com\/macros\/s\/[^/]+\/exec$/.test(GAS_URL)||/GANTI/.test(GAS_URL))throw new Error("Alamat backend belum diisi. Isi GAS_URL di file js/config.js dengan URL /exec dari Apps Script.");const i=typeof AbortController<"u"?new AbortController:null,t=i?setTimeout(()=>i.abort(),/^apiUpload/.test(e)?3e5:9e4):null;let s;try{const n=await fetch(GAS_URL,{method:"POST",redirect:"follow",signal:i?i.signal:void 0,headers:{"Content-Type":"text/plain;charset=utf-8"},body:JSON.stringify({fn:e,args:a,app:location.protocol==="https:"?location.href:""})});if(!n.ok)throw new Error("HTTP "+n.status);const o=await n.text();try{s=JSON.parse(o)}catch{throw new Error(/<html/i.test(o)?'Backend membalas halaman, bukan JSON. Pastikan deployment Apps Script: Execute as "Me" dan akses "Anyone".':"Balasan server tidak valid.")}}catch(n){throw n&&n.name==="AbortError"?new Error("Server terlalu lama merespons. Coba lagi."):new Error(n&&/^Backend|^Balasan|^HTTP/.test(n.message)?n.message:"Koneksi ke server gagal. Periksa internet Anda.")}finally{t&&clearTimeout(t)}if(s&&s.ok)return s.data;const l=new Error(s&&s.message||"Terjadi kesalahan di server.");throw l.code=s&&s.code,l.code==="AUTH"&&App.sessionExpired(l.message),l},run(e,...a){return API.call(e,S.token,...a)}},Logo={ICON:'<i class="bi bi-book-half"></i>',url:"",ok(e){return typeof e=="string"&&/^data:image\/(png|jpeg|webp);base64,/.test(e)},get(){if(Logo.url)return Logo.url;const e=LS.get("an_logo");return Logo.ok(e)?Logo.url=e:""},html(){const e=Logo.get();return e?`<img src="${e}" alt="Logo">`:Logo.ICON},set(e){e=Logo.ok(e)?e:"",e!==Logo.get()&&(Logo.url=e,e?LS.set("an_logo",e):LS.del("an_logo"),Logo.apply())},apply(){const e=!!Logo.get();$$(".app-logo").forEach(a=>{a.innerHTML=Logo.html(),a.classList.toggle("has-img",e)})},sync(){API.call("apiPublicInfo").then(e=>{e&&Logo.set(e.logo||"")}).catch(()=>{})},compress(e){return new Promise((a,i)=>{if(!e||!/^image\//.test(e.type))return i(new Error("Pilih berkas gambar (PNG, JPG, atau WEBP)."));if(e.size>5*1024*1024)return i(new Error("Ukuran gambar maksimal 5 MB."));const t=new FileReader;t.onerror=()=>i(new Error("Gambar tidak bisa dibaca.")),t.onload=()=>{const s=new Image;s.onerror=()=>i(new Error("Format gambar tidak didukung.")),s.onload=()=>{const l=[];[256,200,160,128,96].forEach(n=>{l.push([n,"image/webp",.9],[n,"image/png"],[n,"image/webp",.7])}),[160,128,96].forEach(n=>l.push([n,"image/jpeg",.85]));for(const[n,o,d]of l){const c=Math.min(1,n/Math.max(s.width,s.height)),r=Math.max(1,Math.round(s.width*c)),p=Math.max(1,Math.round(s.height*c)),m=document.createElement("canvas");m.width=r,m.height=p;const k=m.getContext("2d");o==="image/jpeg"&&(k.fillStyle="#fff",k.fillRect(0,0,r,p)),k.imageSmoothingQuality="high",k.drawImage(s,0,0,r,p);const u=m.toDataURL(o,d);if(u.indexOf("data:"+o)===0&&u.length<=45e3)return a(u)}i(new Error("Gambar terlalu rumit untuk dijadikan logo. Coba gambar yang lebih sederhana."))},s.src=t.result},t.readAsDataURL(e)})}},S={token:null,user:null,d:null,idx:{},pending:0,lastSync:0,charts:{},page:"dashboard",ui:{kel:"ALL",dashMonth:D.ym(new Date),jm:{q:"",jenjang:"ALL",kelas:"ALL",dapukan:"ALL",status:"Aktif",jk:"ALL",page:1,per:10,view:"list"},kur:{jenjang:"Caberawit",kelas:"ALL"},keg:{jenjang:"ALL",bulan:D.ym(new Date),status:"ALL",q:""},abs:{kegId:null,filter:"ALL",q:""},cap:{jenjang:"Caberawit",kelas:"ALL",q:"",filter:"ALL",page:1},buku:{jenjang:"ALL",kelas:"ALL",q:"",sel:null},khd:{per:"3",status:"Aktif",jenjang:"ALL",kelas:"ALL",q:"",only:"ALL",sort:"jenjang",page:1,mode:"jenjang"},khdg:{jenis:"ALL",kel:"ALL",q:"",page:1,sort:"pct_asc",only:"ALL"},jmt:{per:"next",kel:"ALL"},jur:{bulan:"",jenjang:"ALL",status:"ALL",q:""},inf:{bulan:D.ym(new Date),q:""},lap:{bulan:D.ym(new Date),jenjang:"",jamaah:""},usr:{q:""}},absDraft:{}},Store={isMaster(){return S.user&&S.user.Peran==="Master Admin"},isSuper(){return!!S.user&&(S.user.Peran==="Admin PPG"||S.user.Peran==="Super Admin")},isAdm(){return Store.isMaster()||Store.isSuper()},isGuru(){return!!S.user&&S.user.Peran==="Guru"},guruJJ(){return String(S.user&&S.user.Jenjang_Ajar||"").split(",").map(e=>e.trim()).filter(e=>JENJANG_TARGET.includes(e))},guruSemua(){return Store.isGuru()&&String(S.user.ID_Kelompok)===KEL_SEMUA},isPenerobos(){return!!S.user&&S.user.Peran==="Penerobos Desa"},canGab(){return Store.isMaster()||Store.isPenerobos()},isPnrKel(){return!!S.user&&S.user.Peran==="Penerobos Kelompok"},absJK(){return S.user?S.user.Peran==="Admin Putra"?"Ikhwan":S.user.Peran==="Admin Putri"?"Akhwat":"":""},canPK(){return Store.isMaster()||!!S.user&&S.user.Peran==="Admin Kelompok"},canJumat(){return Store.isMaster()||!!S.user&&S.user.Peran==="Admin Kelompok"||Store.isPnrKel()},canInfaqJumat(){return!!S.user&&S.user.Peran==="Admin Kelompok"||Store.isPnrKel()},readOnly(){return Store.isGuru()||Store.isPenerobos()||Store.isPnrKel()||!!Store.absJK()},allKel(){return Store.isMaster()||Store.isSuper()||Store.guruSemua()||Store.isPenerobos()},jj(){return Store.isGuru()?Store.guruJJ():Store.isSuper()?JENJANG_TARGET:JENJANG},jjAbs(){return Store.isGuru()?JENJANG:Store.jj()},infOk(e){return!!e&&!isGab(e)&&(!Store.isGuru()||JENJANG_TARGET.includes(e.Jenjang))},canInfaq(){return!Store.isMaster()&&!Store.isSuper()&&!Store.isPenerobos()&&!Store.isPnrKel()&&!Store.absJK()},myKel(){return S.user?String(S.user.ID_Kelompok||""):""},scopeKel(){return Store.allKel()?S.ui.kel:Store.myKel()},inScope(e){const a=Store.scopeKel();return a==="ALL"||String(e.ID_Kelompok)===a||e.ID_Kelompok===KEL_SEMUA},kelName(e){if(e===KEL_SEMUA)return"Semua Kelompok";const a=S.idx.kel.get(String(e));return a?a.Nama_Kelompok:e||"–"},scopeLabel(){const e=Store.scopeKel();return e==="ALL"?"Semua Kelompok":Store.kelName(e)},load(e){S.d=e,S.d.jumat=S.d.jumat||[],S.d.dokumen=S.d.dokumen||[],S.d.jurnal=S.d.jurnal||[],["jamaah","kelompok","materi","target","kegiatan","infaq","log","pengguna","absensi","capaian","buku"].forEach(a=>{Array.isArray(S.d[a])||(S.d[a]=[])}),S.d.settings||(S.d.settings={usia:{Caberawit:[4,11],"Pra Remaja":[12,14],Remaja:[15,18],"Usia Nikah":[19,30],Dewasa:[31,""]}}),S.d.infaq.forEach(a=>{a.Jumlah=Number(a.Jumlah)||0}),S.d.absFrom=S.d.absFrom||"",S.d.absFrom0===void 0&&(S.d.absFrom0=S.d.absFrom),S.d.settings.logo!==void 0&&Logo.set(S.d.settings.logo),Store.index()},index(){const e=S.d,a=S.idx={};a.kel=new Map(e.kelompok.map(i=>[String(i.ID_Kelompok),i])),a.jam=new Map(e.jamaah.map(i=>[i.ID_Jamaah,i])),a.bukuJam=new Map,e.buku.forEach(i=>{a.bukuJam.has(i.ID_Jamaah)||a.bukuJam.set(i.ID_Jamaah,[]),a.bukuJam.get(i.ID_Jamaah).push(i)}),a.mat=new Map(e.materi.map(i=>[i.ID_Materi,i])),a.tgt=new Map(e.target.map(i=>[i.ID_Target,i])),a.keg=new Map(e.kegiatan.map(i=>[i.ID_Kegiatan,i])),a.tgtByJenjang={},JENJANG_TARGET.forEach(i=>{a.tgtByJenjang[i]=e.target.filter(t=>t.Jenjang===i&&t.Status_Aktif!=="Nonaktif")}),a.jur=new Map((e.jurnal||[]).map(i=>[i.ID_Kegiatan,i])),a.abs=new Map,a.absJam=new Map,e.absensi.forEach(i=>{let t=a.abs.get(i[0]);t||a.abs.set(i[0],t=new Map),t.set(i[1],{s:i[2],c:i[3],m:i[4]?1:0});let s=a.absJam.get(i[1]);s||a.absJam.set(i[1],s=[]),s.push({keg:i[0],s:i[2]})}),a.cap=new Map,e.capaian.forEach(i=>{let t=a.cap.get(i[0]);t||a.cap.set(i[0],t=new Map),t.set(i[1],{s:i[2],t:i[3],c:i[4],u:i[5]})}),a.infKeg=new Map(e.infaq.map(i=>[i.ID_Kegiatan,i]))},persist:debounce(()=>{if(!S.user||!S.d)return;let e=S.d;if(e.absFrom0&&e.absFrom!==e.absFrom0){const i=e.absFrom0;e=Object.assign({},e,{absFrom:i,absensi:e.absensi.filter(t=>{const s=S.idx.keg.get(t[0]);return!s||String(s.Tanggal)>=i})})}LS.setJson("an_snap_"+S.user.Email,{v:1,at:Date.now(),d:e})||LS.del("an_snap_"+S.user.Email)},600),absKnown(e){const a=S.d.absFrom;return!a||String(e)>=a},absLabel(){return S.d.absFrom?"sejak "+D.monthLabel(S.d.absFrom.slice(0,7)):"keseluruhan"},ensureAbs(e){if(Store.absKnown(e))return Promise.resolve(!0);if(S.absLoad)return S.absLoad.then(()=>Store.ensureAbs(e));const a=S.d.absFrom,i=S.user&&S.user.Email;return S.absLoad=API.run("apiAbsensiLama",e,a).then(t=>{if(!S.d||S.d.absFrom!==a||(S.user&&S.user.Email)!==i)return!1;const s=new Set(S.d.absensi.map(l=>l[0]+"|"+l[1]));return S.d.absensi=(t.absensi||[]).filter(l=>!s.has(l[0]+"|"+l[1])).concat(S.d.absensi),S.d.absFrom=e<="0000-00-00"?"":e,Store.index(),!0}).finally(()=>{S.absLoad=null}),S.absLoad},absGate(e,a,i){return Store.absKnown(e)?!0:(i&&(i.innerHTML='<div class="card"><div class="empty"><i class="bi bi-arrow-repeat spin-icon"></i>Memuat riwayat absensi lama dari server…<div class="tiny muted mt-1">Saat login hanya absensi 12 bulan terakhir yang dimuat agar aplikasi tetap ringan.</div></div></div>'),Store.ensureAbs(e).then(t=>{t&&a()}).catch(t=>{UI.toast("Gagal memuat riwayat absensi lama: "+t.message,"bad"),i&&(i.innerHTML='<div class="card"><div class="empty"><i class="bi bi-wifi-off"></i>Riwayat absensi lama belum bisa dimuat.<div class="mt-2"><button class="btn btn-primary btn-sm" onclick="Router.go(S.page)"><i class="bi bi-arrow-clockwise"></i> Coba Lagi</button></div></div></div>')}),!1)},upsert(e,a,i){const t=S.d[e].slice(),s=t.findIndex(l=>l[i]===a[i]);s>=0?t[s]=Object.assign({},t[s],a):t.push(a),S.d[e]=t},jamaahScope(e,a){const i=Store.isGuru()&&!a?Store.guruJJ():null;return S.d.jamaah.filter(t=>Store.inScope(t)&&(e||t.Status_Aktif==="Aktif")&&(!i||i.includes(t.Jenjang)))},kegScope(){return S.d.kegiatan.filter(Store.inScope)},infScope(){return S.d.infaq.filter(Store.inScope)},kegiatanLabel(e){return e?`${D.short(e.Tanggal)} · ${e.Waktu_Mulai} — ${e.Nama_Kegiatan}`:"–"}},Stats={att(e){const a={H:0,I:0,S:0,A:0};e.forEach(t=>{const s=S.idx.abs.get(t.ID_Kegiatan);s&&s.forEach(l=>{a[l.s]!==void 0&&a[l.s]++})});const i=a.H+a.I+a.S+a.A;return Object.assign(a,{n:i,pct:pct(a.H,i)})},kegMonth(e,a){return(a||Store.kegScope()).filter(i=>String(i.Tanggal).slice(0,7)===e)},held(e){const a=D.today();return e.filter(i=>i.Tanggal<=a)},infMonth(e){return Store.infScope().filter(a=>String(a.Tanggal).slice(0,7)===e)},targetsOf(e){return(S.idx.tgtByJenjang[e.Jenjang]||[]).filter(a=>{const i=S.idx.mat.get(a.ID_Materi);return!i||!i.Kelas||i.Kelas===e.Kelas})},jamProgress(e){const a=Stats.targetsOf(e),i=S.idx.cap.get(e.ID_Jamaah)||new Map;let t=0,s=0,l="";return a.forEach(n=>{const o=i.get(n.ID_Target);o&&(o.s==="Tercapai"?t++:o.s==="Proses"&&s++,o.u>l&&(l=o.u))}),{total:a.length,done:t,proc:s,pct:a.length?Math.round(t/a.length*100):0,last:l}},jamAttendance(e,a){let i=(S.idx.absJam.get(e)||[]).map(l=>({s:l.s,k:S.idx.keg.get(l.keg)})).filter(l=>l.k);i.sort((l,n)=>(n.k.Tanggal+n.k.Waktu_Mulai).localeCompare(l.k.Tanggal+l.k.Waktu_Mulai)),a&&(i=i.slice(0,a));const t=i.filter(l=>l.s==="H").length;let s=0;for(const l of i)if(l.s==="A")s++;else break;return{total:i.length,h:t,pct:i.length?Math.round(t/i.length*100):0,alpaStreak:s,lastAlpa:i.filter(l=>l.s==="A").length}},jenjangCapaian(e){const a=Store.jamaahScope().filter(l=>l.Jenjang===e),i=S.idx.tgtByJenjang[e]||[];let t=0,s=0;return a.forEach(l=>{const n=S.idx.cap.get(l.ID_Jamaah)||new Map,o=Stats.targetsOf(l);s+=o.length,o.forEach(d=>{const c=n.get(d.ID_Target);c&&c.s==="Tercapai"&&t++})}),{pct:s?Math.round(t/s*1e3)/10:0,done:t,total:s,jamaah:a.length,materi:new Set(i.map(l=>l.ID_Materi)).size}}},UI={toast(e,a="ok",i){const t={ok:"bi-check-circle-fill",bad:"bi-exclamation-octagon-fill",warn:"bi-exclamation-triangle-fill",info:"bi-info-circle-fill"}[a]||"bi-info-circle-fill",s=document.createElement("div");s.className="toast "+a,s.setAttribute("role",a==="bad"?"alert":"status"),s.innerHTML=`<i class="bi ${t}"></i><span>${esc(e)}</span>${i?`<button class="t-action">${esc(i.label)}</button>`:""}`,i&&(s.querySelector(".t-action").onclick=()=>{i.fn(),s.remove()}),$("#toastRoot").appendChild(s),setTimeout(()=>{s.classList.add("out"),setTimeout(()=>s.remove(),250)},a==="bad"?6e3:3200)},modal({title:e,body:a,foot:i,size:t="",onOpen:s,onClose:l,dismissable:n=!0}){const o=$("#modalRoot"),d=document.createElement("div");d.className="modal-backdrop",d.innerHTML=`<div class="modal ${t}" role="dialog" aria-modal="true" aria-label="${attr(e)}">
+      <div class="modal-head"><h3>${esc(e)}</h3><button class="icon-btn sm" data-close aria-label="Tutup"><i class="bi bi-x-lg"></i></button></div>
+      <div class="modal-body">${a||""}</div>${i?`<div class="modal-foot">${i}</div>`:""}</div>`;const c=document.activeElement,r=()=>{d.remove(),document.removeEventListener("keydown",p),l&&l(),c&&c.focus&&c.focus()},p=u=>{u.key==="Escape"&&n&&r()};d.addEventListener("click",u=>{(u.target===d&&n||u.target.closest("[data-close]"))&&r()}),document.addEventListener("keydown",p),o.appendChild(d);const m={el:d.querySelector(".modal"),close:r},k=m.el.querySelector("input:not([type=hidden]):not([readonly]), select, textarea, button.btn-primary");return k&&window.innerWidth>768&&setTimeout(()=>k.focus(),30),s&&s(m),m},confirm(e,{title:a="Konfirmasi",ok:i="Ya, lanjutkan",danger:t=!1}={}){return new Promise(s=>{let l=!1;const n=UI.modal({title:a,size:"sm",body:`<p>${e}</p>`,foot:`<button class="btn btn-light" data-close>Batal</button><button class="btn ${t?"btn-danger":"btn-primary"}" data-ok>${esc(i)}</button>`,onClose:()=>{l||s(!1)}});n.el.querySelector("[data-ok]").onclick=()=>{l=!0,n.close(),s(!0)}})},busy(e,a,i){e&&(a?(e.dataset.html=e.innerHTML,e.disabled=!0,e.innerHTML=`<span class="spin"></span> ${esc(i||"Memproses…")}`):(e.disabled=!1,e.dataset.html&&(e.innerHTML=e.dataset.html)))},sync(){const e=$("#syncText"),a=$("#syncPill .dot"),i=$("#syncCardText"),t=$("#syncDot");if(!e)return;let s,l;S.pending>0?(s=`Menyimpan ${S.pending} perubahan…`,l="dot dot-warn dot-pulse"):S.syncError?(s="Sebagian perubahan gagal disimpan",l="dot dot-bad"):S.lastSync?(s="Tersambung ke Google Sheets · "+D.rel(new Date(S.lastSync).toISOString()),l="dot dot-ok"):(s="Memakai data tersimpan · menyinkronkan…",l="dot dot-warn dot-pulse"),e.textContent=s,a.className=l,t.className=l,i.textContent=S.pending>0?"Sinkronisasi berjalan…":"Sinkron Google Workspace"},theme(e){document.documentElement.setAttribute("data-theme",e);const a=$("#themeBtn i");a&&(a.className="bi "+(e==="dark"?"bi-sun":"bi-moon-stars"));const i=$("meta[name=theme-color]");i&&(i.content=e==="dark"?"#0F1412":"#0F6B4F")},toggleTheme(){const e=document.documentElement.getAttribute("data-theme")==="dark"?"light":"dark";UI.theme(e),LS.set("an_theme",e),S.d&&Router.render()},openSidebar(){$("#sidebar").classList.add("open"),$("#sidebarBackdrop").classList.add("show")},closeSidebar(){$("#sidebar").classList.remove("open"),$("#sidebarBackdrop").classList.remove("show")},pdf(e){const a=atob(e.base64),i=new Uint8Array(a.length);for(let s=0;s<a.length;s++)i[s]=a.charCodeAt(s);const t=URL.createObjectURL(new Blob([i],{type:"application/pdf"}));UI.modal({title:e.name,size:"xl pdf",body:`<iframe src="${t}" title="Pratinjau ${attr(e.name)}"></iframe>`,foot:`${e.url?`<a class="btn btn-light" href="${attr(e.url)}" target="_blank" rel="noopener"><i class="bi bi-google"></i> Buka di Drive</a>`:""}
+             <a class="btn btn-primary" href="${t}" download="${attr(e.name)}"><i class="bi bi-download"></i> Unduh PDF</a>
+             <button class="btn btn-light" data-close>Tutup</button>`,onClose:()=>setTimeout(()=>URL.revokeObjectURL(t),1e3)})},pager(e,a,i,t){const s=Math.max(1,Math.ceil(e/i)),l=clamp(a,1,s),n=[];for(let o=1;o<=s;o++)o===1||o===s||Math.abs(o-l)<=1?n.push(o):n[n.length-1]!=="…"&&n.push("…");return`<div class="pager">
+      <button ${l<=1?"disabled":""} onclick="${t}(${l-1})" aria-label="Sebelumnya"><i class="bi bi-chevron-left"></i></button>
+      ${n.map(o=>o==="…"?'<span class="faint">…</span>':`<button class="${o===l?"active":""}" onclick="${t}(${o})">${o}</button>`).join("")}
+      <button ${l>=s?"disabled":""} onclick="${t}(${l+1})" aria-label="Berikutnya"><i class="bi bi-chevron-right"></i></button></div>`},compressImage(e,a=480){return new Promise((i,t)=>{if(!/^image\//.test(e.type))return t(new Error("File harus berupa gambar."));const s=new FileReader;s.onload=()=>{const l=new Image;l.onload=()=>{const n=Math.min(1,a/Math.max(l.width,l.height)),o=document.createElement("canvas");o.width=Math.round(l.width*n),o.height=Math.round(l.height*n),o.getContext("2d").drawImage(l,0,0,o.width,o.height),i(o.toDataURL("image/jpeg",.82))},l.onerror=()=>t(new Error("Gambar tidak dapat dibaca.")),l.src=s.result},s.onerror=()=>t(new Error("Gagal membaca file.")),s.readAsDataURL(e)})}},Charts={load(){if(window.Chart||Charts._p)return;Charts._p=!0;const e=document.createElement("script");e.src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js",e.async=!0,e.onload=()=>{try{S.d&&!$("#appView").hidden&&Router.render()}catch(a){console.warn(a)}},e.onerror=()=>{Charts._p=!1,console.warn("Chart.js gagal dimuat (CDN tidak terjangkau). Grafik dilewati.")},document.head.appendChild(e)},css(e){return getComputedStyle(document.documentElement).getPropertyValue(e).trim()},make(e,a){if(!window.Chart){Charts.load();return}const i=document.getElementById(e);if(!i)return;S.charts[e]&&S.charts[e].destroy();const t=Charts.css("--muted"),s=Charts.css("--border");Chart.defaults.font.family="Inter, system-ui, sans-serif",Chart.defaults.font.size=12,Chart.defaults.color=t,a.options=Object.assign({responsive:!0,maintainAspectRatio:!1,animation:{duration:350}},a.options||{});const l=a.options.scales;l&&Object.values(l).forEach(n=>{n.grid=Object.assign({color:s,drawTicks:!1},n.grid||{}),n.border={display:!1},n.ticks=Object.assign({padding:8},n.ticks||{})}),a.options.plugins=Object.assign({legend:{display:!1},tooltip:{backgroundColor:"#1F2933",padding:10,cornerRadius:8,titleFont:{weight:"600"}}},a.options.plugins||{}),S.charts[e]=new Chart(i,a)},destroyAll(){Object.keys(S.charts).forEach(e=>{try{S.charts[e].destroy()}catch{}delete S.charts[e]})}},Excel={_p:null,load(){return window.XLSX?Promise.resolve():(Excel._p||(Excel._p=new Promise((e,a)=>{const i=document.createElement("script");i.src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js",i.onload=e,i.onerror=()=>{Excel._p=null,a(new Error("Gagal memuat modul Excel. Periksa koneksi."))},document.head.appendChild(i)})),Excel._p)},async export(e,a){try{UI.toast("Menyiapkan file Excel…","info"),await Excel.load();const i=XLSX.utils.book_new();a.forEach(t=>{const s=XLSX.utils.json_to_sheet(t.rows.length?t.rows:[{Keterangan:"Tidak ada data"}]),l=Object.keys(t.rows[0]||{Keterangan:""});s["!cols"]=l.map(n=>({wch:Math.min(40,Math.max(n.length,...t.rows.slice(0,200).map(o=>String(o[n]===void 0?"":o[n]).length))+2)})),XLSX.utils.book_append_sheet(i,s,t.name.slice(0,31))}),XLSX.writeFile(i,e+".xlsx"),UI.toast("File Excel diunduh.","ok")}catch(i){UI.toast(i.message,"bad")}}},NAV=[{g:"Utama"},{id:"dashboard",icon:"bi-grid-1x2",label:"Dashboard"},{id:"jamaah",icon:"bi-people",label:"Data Jamaah"},{g:"Pembinaan & Kegiatan"},{id:"kurikulum",icon:"bi-journal-bookmark",label:"Kurikulum & Materi"},{id:"kegiatan",icon:"bi-calendar3",label:"Kegiatan & Jadwal"},{id:"absensi",icon:"bi-check2-square",label:"Absensi Cepat"},{id:"jurnal",icon:"bi-journal-text",label:"Jurnal KBM"},{id:"jumat",icon:"bi-moon-stars",label:"Jadwal Jum'at",jumat:!0},{id:"capaian",icon:"bi-award",label:"Capaian Jamaah"},{id:"buku",icon:"bi-journal-richtext",label:"Buku Penghubung"},{g:"Keuangan & Laporan"},{id:"infaq",icon:"bi-cash-coin",label:"Infaq Pengajian"},{id:"kehadiran",icon:"bi-percent",label:"Persentase Kehadiran"},{id:"laporan",icon:"bi-file-earmark-bar-graph",label:"Laporan & Rekap",noGuru:!0},{g:"Sistem",adm:!0},{id:"pengguna",icon:"bi-person-gear",label:"Kelola Pengguna",master:!0},{id:"pengaturan",icon:"bi-gear",label:"Pengaturan",adm:!0}],BOTTOM=[["dashboard","bi-grid-1x2","Beranda"],["jamaah","bi-people","Jamaah"],["absensi","bi-check2-square","Absensi"],["capaian","bi-award","Capaian"],["__menu","bi-list","Menu"]],Router={allowed(e){const a=NAV.find(i=>i.id===e);return a&&(!a.master||Store.isMaster())&&(!a.adm||Store.isAdm())&&(!a.noGuru||!Store.isGuru())&&(!a.jumat||Store.canJumat())&&(!Store.isPenerobos()||PNR_NAV.includes(e))&&(!Store.isPnrKel()||PNRK_NAV.includes(e))&&(!Store.absJK()||ABSJK_NAV.includes(e))},go(e,a){Router.allowed(e)||(e=Store.absJK()?"absensi":"dashboard"),S.page=e,LS.set("an_page",e),Date.now()-(S.lastCheck||0)>5e3&&setTimeout(App.checkVer,0),$$(".page").forEach(t=>t.classList.toggle("active",t.id==="page-"+e)),$$("[data-nav]").forEach(t=>{const s=t.dataset.nav===e;t.classList.toggle("active",s),s?t.setAttribute("aria-current","page"):t.removeAttribute("aria-current")}),UI.closeSidebar(),Router.render(a);const i=$("#main");i&&(window.scrollTo({top:0}),i.focus({preventScroll:!0}))},render(e){if(!S.d)return;const a=Pages[S.page];if(a)try{a.render(e)}catch(i){console.error(i),$("#page-"+S.page).innerHTML=`<div class="card">${emptyState("bi-bug","Halaman gagal ditampilkan: "+i.message)}</div>`}},buildNav(){$("#sideNav").innerHTML=NAV.filter(e=>Router.allowed(e.id)).map(e=>e.g?`<div class="nav-group">${esc(e.g)}</div>`:`<button class="nav-item" data-nav="${e.id}" onclick="Router.go('${e.id}')"><i class="bi ${e.icon}"></i><span>${esc(e.label)}</span></button>`).join(""),$("#bottomNav").innerHTML=BOTTOM.filter(([e])=>e==="__menu"||Router.allowed(e)).map(([e,a,i])=>e==="__menu"?`<button onclick="UI.openSidebar()"><i class="bi ${a}"></i>${i}</button>`:`<button data-nav="${e}" onclick="Router.go('${e}')"><i class="bi ${a}"></i>${i}</button>`).join("")},buildKelSwitch(){const e=$("#kelSwitch");Store.allKel()?(e.innerHTML=`<i class="bi bi-people-fill lead"></i><div class="grow"><small>Kelompok Aktif</small>
+        <select id="kelSelect" aria-label="Pilih kelompok aktif">${opt("ALL","Semua Kelompok (Pusat)",S.ui.kel)}${S.d.kelompok.filter(a=>a.Status_Aktif!=="Nonaktif").map(a=>opt(a.ID_Kelompok,a.Nama_Kelompok,S.ui.kel)).join("")}</select></div>
+        ${Store.isSuper()?'<span class="badge b-primary">PPG</span>':Store.isGuru()?'<span class="badge b-mint">Guru</span>':'<span class="badge b-gold">Pusat</span>'}`,$("#kelSelect").onchange=a=>{S.ui.kel=a.target.value,LS.set("an_kel",S.ui.kel),S.ui.jm.page=1,S.ui.cap.page=1,Router.render()}):e.innerHTML=`<i class="bi bi-people-fill lead"></i><div class="grow"><small>Kelompok Aktif</small><b>${esc(Store.kelName(Store.myKel()))}</b></div>${Store.isGuru()?'<span class="badge b-mint">Guru</span>':Store.isPnrKel()?'<span class="badge b-gold">Penerobos</span>':Store.absJK()?`<span class="badge b-outline">${Store.absJK()==="Ikhwan"?"Putra":"Putri"}</span>`:'<span class="badge b-ok">Admin</span>'}`}},App={boot(){try{App._boot()}catch(e){console.error(e),App.splashFail("Aplikasi gagal dibuka: "+e.message)}},_boot(){window.__booted=!0,UI.theme(LS.get("an_theme")||(window.matchMedia&&matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light")),App.bindStatic(),Logo.apply(),LS.get("an_token")||Logo.sync();const e=LS.get("an_wali"),a=LS.get("an_jm");if(e&&!LS.get("an_token")){Wali.init(e);return}if(a&&!LS.get("an_token")){JamaahApp.init(a);return}const i=LS.get("an_token"),t=LS.json("an_user");if(i&&t){S.token=i,S.user=t;const s=LS.json("an_snap_"+t.Email);let l=!1;if(s&&s.d)try{Store.load(s.d),S.ver=s.d.ver||null,App.start(),l=!0;const n=S.ver&&Date.now()-(s.at||0)<30*6e4;setTimeout(()=>{n?App.checkVer(!0):App.refresh(!0)},60)}catch(n){console.warn("Snapshot lama tidak bisa dipakai:",n),LS.del("an_snap_"+t.Email)}if(!l){$("#splashMsg").textContent="Memuat data dari Google Sheets…";const n=setTimeout(()=>{$("#appView").hidden&&App.splashFail("Pemuatan data lebih lama dari biasanya. Periksa koneksi internet Anda.")},25e3);App.refresh(!0).then(o=>{clearTimeout(n),o?App.start():$("#appView").hidden&&S.token&&!$("#splash").classList.contains("failed")&&App.splashFail("Data gagal dimuat. Periksa koneksi lalu coba lagi.")}).catch(o=>{clearTimeout(n),App.splashFail(o.message)})}}else App.showLogin()},bindStatic(){$("#loginForm").addEventListener("submit",App.login),$("#waliLoginForm").addEventListener("submit",Wali.login),$("#jmLoginForm").addEventListener("submit",JamaahApp.login),$$("#loginMode button").forEach(i=>{i.onclick=()=>App.loginMode(i.dataset.mode)}),$("#togglePw").onclick=()=>{const i=$("#loginPassword"),t=i.type==="password";i.type=t?"text":"password",$("#togglePw i").className="bi "+(t?"bi-eye-slash":"bi-eye")};const e=$("#userBtn"),a=$("#userDropdown");e.onclick=i=>{i.stopPropagation(),a.hidden=!a.hidden,e.setAttribute("aria-expanded",String(!a.hidden))},document.addEventListener("click",i=>{i.target.closest(".user-menu")||(a.hidden=!0),i.target.closest(".global-search")||($("#searchPop").hidden=!0)}),document.addEventListener("keydown",i=>{(i.ctrlKey||i.metaKey)&&i.key.toLowerCase()==="k"&&(i.preventDefault(),$("#globalSearch").focus())}),GlobalSearch.bind(),setInterval(UI.sync,3e4),setInterval(App.checkVer,2e4),document.addEventListener("visibilitychange",()=>{document.visibilityState==="visible"&&App.checkVer()}),window.addEventListener("focus",()=>{Date.now()-(S.lastCheck||0)>5e3&&App.checkVer()}),setInterval(()=>{S.token&&document.visibilityState==="visible"&&!S.pending&&App.refresh(!0)},3e5),window.addEventListener("beforeunload",i=>{S.pending>0&&(i.preventDefault(),i.returnValue="")})},splashFail(e){const a=$("#splash");!a||a.classList.contains("hide")||a.classList.contains("failed")||($("#splashMsg").innerHTML=`<div class="splash-err">${esc(e||"Data gagal dimuat.")}</div>
       <div class="row-wrap mt-3" style="justify-content:center"><button class="btn btn-primary btn-sm" onclick="location.reload()"><i class="bi bi-arrow-clockwise"></i> Coba lagi</button>
-      <button class="btn btn-light btn-sm" onclick="App.resetLogin()"><i class="bi bi-box-arrow-in-right"></i> Masuk ulang</button></div>`;
-    sp.classList.add('failed');
-  },
-  /** Hapus sesi & salinan data di perangkat, lalu kembali ke layar masuk. */
-  resetLogin() {
-    const u = LS.json('an_user');
-    if (u) LS.del('an_snap_' + u.Email);
-    LS.del('an_token'); LS.del('an_wali'); LS.del('an_wali_snap'); LS.del('an_jm'); LS.del('an_jm_snap');
-    S.token = null; S.user = null; S.d = null;
-    $('#splash').classList.remove('failed');
-    App.showLogin();
-  },
-  /** Ganti mode layar masuk: pengurus (email) atau orang tua/wali (ID + PIN). */
-  loginMode(mode) {
-    if (!['admin', 'jamaah', 'wali'].includes(mode)) mode = 'admin';
-    $$('#loginMode button').forEach(b => { const on = b.dataset.mode === mode; b.classList.toggle('active', on); b.setAttribute('aria-selected', String(on)); });
-    $('#loginForm').hidden = mode !== 'admin'; $('#waliLoginForm').hidden = mode !== 'wali'; $('#jmLoginForm').hidden = mode !== 'jamaah';
-    LS.set('an_login_mode', mode);
-    const pick = (a, b) => ($(a).value ? $(b) : $(a));
-    setTimeout(() => { const el = mode === 'wali' ? pick('#waliId', '#waliPin') : mode === 'jamaah' ? pick('#jmId', '#jmPin') : pick('#loginEmail', '#loginPassword'); if (el) el.focus(); }, 30);
-  },
-  showLogin() {
-    $('#splash').classList.add('hide');
-    $('#waliView').hidden = true;
-    $('#appView').hidden = true;
-    $('#loginView').hidden = false;
-    const last = LS.get('an_last_email'); if (last) $('#loginEmail').value = last;
-    const lw = LS.get('an_wali_id'); if (lw) $('#waliId').value = lw;
-    const lj = LS.get('an_jm_id'); if (lj) $('#jmId').value = lj;
-    App.loginMode(LS.get('an_login_mode') || 'admin');
-  },
-
-  async login(e) {
-    e.preventDefault();
-    const email = $('#loginEmail').value.trim(), pw = $('#loginPassword').value;
-    const err = $('#loginError');
-    err.hidden = true;
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { err.textContent = 'Masukkan email yang valid.'; err.hidden = false; $('#loginEmail').focus(); return; }
-    if (!pw) { err.textContent = 'Masukkan kata sandi.'; err.hidden = false; $('#loginPassword').focus(); return; }
-    const btn = $('#loginBtn');
-    UI.busy(btn, true, 'Memeriksa…');
-    try {
-      const res = await API.call('apiLogin', email, pw);
-      S.token = res.token; S.user = res.user;
-      LS.set('an_token', res.token); LS.setJson('an_user', res.user); LS.set('an_last_email', email);
-      Store.load(res.data);
-      S.lastSync = Date.now();
-      Store.persist();
-      $('#loginPassword').value = '';
-      App.start();
-      UI.toast(`Ahlan wa sahlan, ${res.user.Nama}!`, 'ok');
-    } catch (ex) {
-      err.textContent = ex.message; err.hidden = false;
-    } finally { UI.busy(btn, false); }
-  },
-
-  start() {
-    $('#splash').classList.add('hide');
-    $('#loginView').hidden = true;
-    $('#appView').hidden = false;
-    if (Store.allKel()) { const k = LS.get('an_kel'); S.ui.kel = k && (k === 'ALL' || S.idx.kel.has(k)) ? k : 'ALL'; }
-    $('#userName').textContent = S.user.Nama;
-    $('#userRole').textContent = S.user.Peran + (Store.isGuru() ? ' · ' + Store.guruJJ().join(', ') : Store.allKel() ? '' : ' · ' + Store.kelName(Store.myKel()));
-    document.body.classList.toggle('is-guru', Store.readOnly());
-    $('#userAvatar').textContent = F.initials(S.user.Nama);
-    $('#rolePill span').textContent = Store.isMaster() ? 'Master Admin · Pusat' : Store.isSuper() ? 'Admin PPG · Generus' : Store.isPenerobos() ? 'Penerobos Desa · Gabungan' : Store.isPnrKel() ? 'Penerobos · ' + Store.kelName(Store.myKel()) : Store.absJK() ? S.user.Peran + ' · ' + Store.kelName(Store.myKel()) : Store.isGuru() ? 'Guru · ' + (Store.guruSemua() ? 'Semua Kelompok' : Store.kelName(Store.myKel())) : 'Admin · ' + Store.kelName(Store.myKel());
-    Router.buildNav();
-    Router.buildKelSwitch();
-    UI.sync();
-    Router.go(LS.get('an_page') || 'dashboard');
-  },
-
-  /** Ambil data terbaru (1 panggilan). silent=true → tanpa mengganggu UI. */
-  async refresh(silent) {
-    if (!S.token) return false;
-    const btn = $('#refreshBtn i');
-    if (btn) btn.classList.add('spin-icon');
-    if (!silent) UI.toast('Memuat ulang data…', 'info');
-    try {
-      const res = await API.run('apiBootstrap');
-      if (S.pending > 0) { setTimeout(() => App.refresh(true), 2500); return true; } // jangan timpa perubahan yang sedang dikirim
-      S.user = res.user; LS.setJson('an_user', res.user);
-      // Pertahankan riwayat absensi lama yang sudah dimuat (tidak ikut dikirim ulang saat sinkron)
-      let lama = null;
-      if (S.d && S.d.absFrom0 && S.d.absFrom !== S.d.absFrom0 && res.data.absFrom) {
-        const batas = res.data.absFrom;
-        lama = { from: S.d.absFrom, rows: S.d.absensi.filter(r => { const k = S.idx.keg.get(r[0]); return k && String(k.Tanggal) < batas; }) };
-      }
-      Store.load(res.data);
-      if (lama) { S.d.absensi = lama.rows.concat(S.d.absensi); S.d.absFrom = lama.from; Store.index(); }
-      S.ver = res.data.ver || S.ver; S.lastCheck = Date.now();
-      S.lastSync = Date.now(); S.syncError = false;
-      Store.persist();
-      if (!$('#appView').hidden) { Router.buildNav(); Router.buildKelSwitch(); Router.go(S.page); }
-      if (!silent) UI.toast('Data terbaru dimuat.', 'ok');
-      UI.sync();
-      return true;
-    } catch (e) {
-      if (e.code === 'AUTH') return false;
-      if ($('#appView').hidden && !S.d) App.splashFail(e.message);
-      else UI.toast('Gagal sinkron: ' + e.message, 'bad');
-      return false;
-    } finally { if (btn) btn.classList.remove('spin-icon'); }
-  },
-
-  /** Sinkron otomatis: cek versi data di server (ringan); muat ulang hanya bila ada perubahan dari admin lain. */
-  async checkVer() {
-    if (!S.token || !S.d || S.pending > 0 || S.checking || document.visibilityState !== 'visible' || $('#appView').hidden) return;
-    const ae = document.activeElement;
-    if ($('#modalRoot').children.length || (ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) && ae.id !== 'globalSearch')) return; // jangan ganggu yang sedang mengetik
-    S.checking = true; S.lastCheck = Date.now();
-    try {
-      const v = await API.run('apiVersion');
-      if (S.ver && v !== S.ver && !S.pending) await App.refresh(true);
-      else S.ver = v;
-    } catch (e) { /* diam: dicoba lagi pada siklus berikutnya */ } finally { S.checking = false; }
-  },
-
-  sessionExpired(msg) {
-    if (!S.token) return;
-    S.token = null;
-    LS.del('an_token');
-    Charts.destroyAll();
-    $('#modalRoot').innerHTML = '';
-    UI.toast(msg || 'Sesi berakhir. Silakan masuk kembali.', 'warn');
-    App.showLogin();
-  },
-
-  async logout() {
-    if (S.pending > 0 && !(await UI.confirm('Masih ada perubahan yang sedang disimpan. Tetap keluar?', { danger: true, ok: 'Keluar' }))) return;
-    const t = S.token;
-    S.token = null;
-    LS.del('an_token');
-    if (S.user) LS.del('an_snap_' + S.user.Email); // jangan tinggalkan data di perangkat bersama
-    S.user = null; S.d = null;
-    Charts.destroyAll();
-    API.call('apiLogout', t).catch(() => {});
-    App.showLogin();
-  },
-
-  /**
-   * Optimistic mutation: apply() mengubah state lokal → UI langsung berubah,
-   * call() dikirim ke server di latar belakang. Gagal → rollback() + toast.
-   */
-  mutate({ apply, rollback, call, okMsg, onSaved, after }) {
-    apply();
-    Store.index();
-    Router.render();
-    if (okMsg) UI.toast(okMsg, 'ok');
-    S.pending++; UI.sync();
-    return call().then(res => {
-      if (onSaved) onSaved(res);
-      Store.index();
-      S.lastSync = Date.now(); S.syncError = false;
-      Store.persist();
-      if (after) after(res);
-      return res;
-    }).catch(e => {
-      rollback();
-      Store.index();
-      Router.render();
-      S.syncError = true;
-      UI.toast('Gagal disimpan, perubahan dibatalkan: ' + e.message, 'bad');
-      throw e;
-    }).finally(() => { S.pending--; UI.sync(); if (!S.pending) setTimeout(UI.sync, 50); });
-  }
-};
-
-// ── Pencarian global ───────────────────────────────────────
-const GlobalSearch = {
-  bind() {
-    const inp = $('#globalSearch'), pop = $('#searchPop');
-    inp.addEventListener('input', debounce(() => GlobalSearch.run(inp.value), 120));
-    inp.addEventListener('focus', () => { if (inp.value) GlobalSearch.run(inp.value); });
-    inp.addEventListener('keydown', e => {
-      const items = $$('button', pop);
-      if (!items.length) return;
-      let i = items.findIndex(b => b.classList.contains('focus'));
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); items.forEach(b => b.classList.remove('focus')); i = e.key === 'ArrowDown' ? (i + 1) % items.length : (i - 1 + items.length) % items.length; items[i].classList.add('focus'); items[i].scrollIntoView({ block: 'nearest' }); }
-      if (e.key === 'Enter') { e.preventDefault(); (items[i] || items[0]).click(); }
-      if (e.key === 'Escape') { pop.hidden = true; inp.blur(); }
-    });
-  },
-  run(q) {
-    const pop = $('#searchPop');
-    q = q.trim().toLowerCase();
-    if (!q || !S.d) { pop.hidden = true; return; }
-    const jam = Store.jamaahScope(true).filter(j => (j.Nama_Lengkap + ' ' + j.ID_Jamaah).toLowerCase().includes(q)).slice(0, 6);
-    const keg = Store.kegScope().filter(k => (k.Nama_Kegiatan + ' ' + k.Tempat + ' ' + k.Pengajar).toLowerCase().includes(q)).sort((a, b) => b.Tanggal.localeCompare(a.Tanggal)).slice(0, 4);
-    if (!jam.length && !keg.length) { pop.innerHTML = '<div class="empty small">Tidak ada hasil</div>'; pop.hidden = false; return; }
-    pop.innerHTML = (jam.length ? '<div class="grp">Jamaah</div>' + jam.map(j => `<button onclick="GlobalSearch.pick('j','${j.ID_Jamaah}')">${avatar(j)}<span class="grow"><b>${esc(j.Nama_Lengkap)}</b><br><span class="tiny muted">${esc(j.ID_Jamaah)} · ${esc(j.Jenjang)} · ${esc(Store.kelName(j.ID_Kelompok))}</span></span></button>`).join('') : '') +
-      (keg.length ? '<div class="grp">Kegiatan</div>' + keg.map(k => `<button onclick="GlobalSearch.pick('k','${k.ID_Kegiatan}')"><span class="avatar"><i class="bi bi-calendar3"></i></span><span class="grow"><b>${esc(k.Nama_Kegiatan)}</b><br><span class="tiny muted">${D.short(k.Tanggal)} · ${esc(k.Jenjang)}</span></span></button>`).join('') : '');
-    pop.hidden = false;
-  },
-  pick(type, id) {
-    $('#searchPop').hidden = true;
-    $('#globalSearch').value = '';
-    if (type === 'j') Pages.jamaah.profile(id);
-    else { S.ui.abs.kegId = id; Router.go('absensi'); }
-  }
-};
-
-
-// ============================================================
-// HALAMAN (render dari state lokal — instan)
-// ============================================================
-const Pages = {};
-const pageHead = (crumb, title, desc, actions, extra) => `
+      <button class="btn btn-light btn-sm" onclick="App.resetLogin()"><i class="bi bi-box-arrow-in-right"></i> Masuk ulang</button></div>`,a.classList.add("failed"))},resetLogin(){const e=LS.json("an_user");e&&LS.del("an_snap_"+e.Email),LS.del("an_token"),LS.del("an_wali"),LS.del("an_wali_snap"),LS.del("an_jm"),LS.del("an_jm_snap"),S.token=null,S.user=null,S.d=null,$("#splash").classList.remove("failed"),App.showLogin()},loginMode(e){["admin","jamaah","wali"].includes(e)||(e="admin"),$$("#loginMode button").forEach(i=>{const t=i.dataset.mode===e;i.classList.toggle("active",t),i.setAttribute("aria-selected",String(t))}),$("#loginForm").hidden=e!=="admin",$("#waliLoginForm").hidden=e!=="wali",$("#jmLoginForm").hidden=e!=="jamaah",LS.set("an_login_mode",e);const a=(i,t)=>$(i).value?$(t):$(i);setTimeout(()=>{const i=e==="wali"?a("#waliId","#waliPin"):e==="jamaah"?a("#jmId","#jmPin"):a("#loginEmail","#loginPassword");i&&i.focus()},30)},showLogin(){$("#splash").classList.add("hide"),$("#waliView").hidden=!0,$("#appView").hidden=!0,$("#loginView").hidden=!1;const e=LS.get("an_last_email");e&&($("#loginEmail").value=e);const a=LS.get("an_wali_id");a&&($("#waliId").value=a);const i=LS.get("an_jm_id");i&&($("#jmId").value=i),App.loginMode(LS.get("an_login_mode")||"admin")},async login(e){e.preventDefault();const a=$("#loginEmail").value.trim(),i=$("#loginPassword").value,t=$("#loginError");if(t.hidden=!0,!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(a)){t.textContent="Masukkan email yang valid.",t.hidden=!1,$("#loginEmail").focus();return}if(!i){t.textContent="Masukkan kata sandi.",t.hidden=!1,$("#loginPassword").focus();return}const s=$("#loginBtn");UI.busy(s,!0,"Memeriksa…");try{const l=await API.call("apiLogin",a,i);S.token=l.token,S.user=l.user,LS.set("an_token",l.token),LS.setJson("an_user",l.user),LS.set("an_last_email",a),Store.load(l.data),S.lastSync=Date.now(),S.ver=l.data.ver||null,Store.persist(),$("#loginPassword").value="",App.start(),UI.toast(`Ahlan wa sahlan, ${l.user.Nama}!`,"ok")}catch(l){t.textContent=l.message,t.hidden=!1}finally{UI.busy(s,!1)}},start(){if($("#splash").classList.add("hide"),$("#loginView").hidden=!0,$("#appView").hidden=!1,Store.allKel()){const e=LS.get("an_kel");S.ui.kel=e&&(e==="ALL"||S.idx.kel.has(e))?e:"ALL"}$("#userName").textContent=S.user.Nama,$("#userRole").textContent=S.user.Peran+(Store.isGuru()?" · "+Store.guruJJ().join(", "):Store.allKel()?"":" · "+Store.kelName(Store.myKel())),document.body.classList.toggle("is-guru",Store.readOnly()),$("#userAvatar").textContent=F.initials(S.user.Nama),$("#rolePill span").textContent=Store.isMaster()?"Master Admin · Pusat":Store.isSuper()?"Admin PPG · Generus":Store.isPenerobos()?"Penerobos Desa · Gabungan":Store.isPnrKel()?"Penerobos · "+Store.kelName(Store.myKel()):Store.absJK()?S.user.Peran+" · "+Store.kelName(Store.myKel()):Store.isGuru()?"Guru · "+(Store.guruSemua()?"Semua Kelompok":Store.kelName(Store.myKel())):"Admin · "+Store.kelName(Store.myKel()),Router.buildNav(),Router.buildKelSwitch(),UI.sync(),Router.go(LS.get("an_page")||"dashboard")},async refresh(e){if(!S.token)return!1;const a=$("#refreshBtn i");a&&a.classList.add("spin-icon"),e||UI.toast("Memuat ulang data…","info");try{const i=await API.run("apiBootstrap");if(S.pending>0)return setTimeout(()=>App.refresh(!0),2500),!0;S.user=i.user,LS.setJson("an_user",i.user);let t=null;if(S.d&&S.d.absFrom0&&S.d.absFrom!==S.d.absFrom0&&i.data.absFrom){const s=i.data.absFrom;t={from:S.d.absFrom,rows:S.d.absensi.filter(l=>{const n=S.idx.keg.get(l[0]);return n&&String(n.Tanggal)<s})}}return Store.load(i.data),t&&(S.d.absensi=t.rows.concat(S.d.absensi),S.d.absFrom=t.from,Store.index()),S.ver=i.data.ver||S.ver,S.lastCheck=Date.now(),S.lastSync=Date.now(),S.syncError=!1,Store.persist(),$("#appView").hidden||(Router.buildNav(),Router.buildKelSwitch(),Router.go(S.page)),e||UI.toast("Data terbaru dimuat.","ok"),UI.sync(),!0}catch(i){return i.code==="AUTH"||($("#appView").hidden&&!S.d?App.splashFail(i.message):UI.toast("Gagal sinkron: "+i.message,"bad")),!1}finally{a&&a.classList.remove("spin-icon")}},async checkVer(e){if(!(!S.token||!S.d||S.pending>0||S.checking||$("#appView").hidden)){if(!e){if(document.visibilityState!=="visible")return;const a=document.activeElement;if($("#modalRoot").children.length||a&&/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)&&a.id!=="globalSearch")return}S.checking=!0,S.lastCheck=Date.now();try{const a=await API.run("apiVersion");if(a!==S.ver&&!S.pending){S.checking=!1,await App.refresh(!0);return}S.ver=a,S.lastSync||(S.lastSync=Date.now(),UI.sync())}catch(a){e&&a.code!=="AUTH"&&App.refresh(!0)}finally{S.checking=!1}}},sessionExpired(e){S.token&&(S.token=null,LS.del("an_token"),Charts.destroyAll(),$("#modalRoot").innerHTML="",UI.toast(e||"Sesi berakhir. Silakan masuk kembali.","warn"),App.showLogin())},async logout(){if(S.pending>0&&!await UI.confirm("Masih ada perubahan yang sedang disimpan. Tetap keluar?",{danger:!0,ok:"Keluar"}))return;const e=S.token;S.token=null,LS.del("an_token"),S.user&&LS.del("an_snap_"+S.user.Email),S.user=null,S.d=null,Charts.destroyAll(),API.call("apiLogout",e).catch(()=>{}),App.showLogin()},mutate({apply:e,rollback:a,call:i,okMsg:t,onSaved:s,after:l}){return e(),Store.index(),Router.render(),t&&UI.toast(t,"ok"),S.pending++,UI.sync(),i().then(n=>(s&&s(n),Store.index(),S.lastSync=Date.now(),S.syncError=!1,Store.persist(),l&&l(n),n)).catch(n=>{throw a(),Store.index(),Router.render(),S.syncError=!0,UI.toast("Gagal disimpan, perubahan dibatalkan: "+n.message,"bad"),n}).finally(()=>{S.pending--,UI.sync(),S.pending||setTimeout(UI.sync,50)})}},GlobalSearch={bind(){const e=$("#globalSearch"),a=$("#searchPop");e.addEventListener("input",debounce(()=>GlobalSearch.run(e.value),120)),e.addEventListener("focus",()=>{e.value&&GlobalSearch.run(e.value)}),e.addEventListener("keydown",i=>{const t=$$("button",a);if(!t.length)return;let s=t.findIndex(l=>l.classList.contains("focus"));(i.key==="ArrowDown"||i.key==="ArrowUp")&&(i.preventDefault(),t.forEach(l=>l.classList.remove("focus")),s=i.key==="ArrowDown"?(s+1)%t.length:(s-1+t.length)%t.length,t[s].classList.add("focus"),t[s].scrollIntoView({block:"nearest"})),i.key==="Enter"&&(i.preventDefault(),(t[s]||t[0]).click()),i.key==="Escape"&&(a.hidden=!0,e.blur())})},run(e){const a=$("#searchPop");if(e=e.trim().toLowerCase(),!e||!S.d){a.hidden=!0;return}const i=Store.jamaahScope(!0).filter(s=>(s.Nama_Lengkap+" "+s.ID_Jamaah).toLowerCase().includes(e)).slice(0,6),t=Store.kegScope().filter(s=>(s.Nama_Kegiatan+" "+s.Tempat+" "+s.Pengajar).toLowerCase().includes(e)).sort((s,l)=>l.Tanggal.localeCompare(s.Tanggal)).slice(0,4);if(!i.length&&!t.length){a.innerHTML='<div class="empty small">Tidak ada hasil</div>',a.hidden=!1;return}a.innerHTML=(i.length?'<div class="grp">Jamaah</div>'+i.map(s=>`<button onclick="GlobalSearch.pick('j','${s.ID_Jamaah}')">${avatar(s)}<span class="grow"><b>${esc(s.Nama_Lengkap)}</b><br><span class="tiny muted">${esc(s.ID_Jamaah)} · ${esc(s.Jenjang)} · ${esc(Store.kelName(s.ID_Kelompok))}</span></span></button>`).join(""):"")+(t.length?'<div class="grp">Kegiatan</div>'+t.map(s=>`<button onclick="GlobalSearch.pick('k','${s.ID_Kegiatan}')"><span class="avatar"><i class="bi bi-calendar3"></i></span><span class="grow"><b>${esc(s.Nama_Kegiatan)}</b><br><span class="tiny muted">${D.short(s.Tanggal)} · ${esc(s.Jenjang)}</span></span></button>`).join(""):""),a.hidden=!1},pick(e,a){$("#searchPop").hidden=!0,$("#globalSearch").value="",e==="j"?Pages.jamaah.profile(a):(S.ui.abs.kegId=a,Router.go("absensi"))}},Pages={},pageHead=(e,a,i,t,s)=>`
   <div class="page-head">
     <div class="grow">
-      <div class="crumbs">${crumb}</div>
-      <div class="row-wrap"><h1 class="page-title">${title}</h1>${extra || ''}</div>
-      ${desc ? `<p class="page-desc">${desc}</p>` : ''}
+      <div class="crumbs">${e}</div>
+      <div class="row-wrap"><h1 class="page-title">${a}</h1>${s||""}</div>
+      ${i?`<p class="page-desc">${i}</p>`:""}
     </div>
-    ${actions ? `<div class="page-actions">${actions}</div>` : ''}
-  </div>`;
-const monthOptions = (sel, n = 12) => D.months(D.addMonths(D.ym(new Date()), 1), n + 1).reverse().map(m => opt(m, D.monthLabel(m), sel)).join('');
-const kelOptions = (sel, withAll) => (withAll ? opt('', 'Semua Kelompok', sel) : '') + S.d.kelompok.filter(k => k.Status_Aktif !== 'Nonaktif' || k.ID_Kelompok === sel).map(k => opt(k.ID_Kelompok, k.Nama_Kelompok, sel)).join('');
-const trend = (cur, prev, unit = '%', invert) => {
-  if (!prev) return '<span class="faint">–</span>';
-  const d = unit === '%' ? cur - prev : pct(cur - prev, prev);
-  const up = d >= 0;
-  return `<span class="${(up !== !!invert) ? 'trend-up' : 'trend-down'}"><i class="bi bi-graph-${up ? 'up' : 'down'}-arrow"></i> ${up ? '+' : ''}${F.pct(d)}${unit === '%' ? '' : ''}</span>`;
-};
-
-/* ───────────────────────── DASHBOARD ───────────────────────── */
-Pages.dashboard = {
-  render() {
-    const ym = S.ui.dashMonth, prev = D.addMonths(ym, -1);
-    const jam = Store.jamaahScope();
-    const allJam = Store.jamaahScope(true);
-    const ikh = jam.filter(j => j.Jenis_Kelamin === 'Ikhwan').length;
-    const baru = allJam.filter(j => String(j.Tanggal_Dibuat).slice(0, 7) === ym).length;
-    const kegM = Stats.kegMonth(ym), heldM = Stats.held(kegM);
-    const att = Stats.att(heldM), attPrev = Stats.att(Stats.held(Stats.kegMonth(prev)));
-    const infM = sum(Stats.infMonth(ym), i => i.Jumlah), infPrev = sum(Stats.infMonth(prev), i => i.Jumlah);
-    const kelCount = Store.scopeKel() === 'ALL' ? S.d.kelompok.filter(k => k.Status_Aktif !== 'Nonaktif').length : 1;
-    const hour = new Date().getHours();
-    const sapa = hour < 11 ? 'Selamat pagi' : hour < 15 ? 'Selamat siang' : hour < 18 ? 'Selamat sore' : 'Selamat malam';
-
-    const byJ = Store.jj().map(j => ({ j, n: jam.filter(x => x.Jenjang === j).length }));
-    const today = D.today();
-    const agenda = Store.kegScope().filter(k => k.Tanggal >= today).sort((a, b) => (a.Tanggal + a.Waktu_Mulai).localeCompare(b.Tanggal + b.Waktu_Mulai)).slice(0, 3);
-
-    $('#page-dashboard').innerHTML = `
+    ${t?`<div class="page-actions">${t}</div>`:""}
+  </div>`,monthOptions=(e,a=12)=>D.months(D.addMonths(D.ym(new Date),1),a+1).reverse().map(i=>opt(i,D.monthLabel(i),e)).join(""),kelOptions=(e,a)=>(a?opt("","Semua Kelompok",e):"")+S.d.kelompok.filter(i=>i.Status_Aktif!=="Nonaktif"||i.ID_Kelompok===e).map(i=>opt(i.ID_Kelompok,i.Nama_Kelompok,e)).join(""),trend=(e,a,i="%",t)=>{if(!a)return'<span class="faint">–</span>';const s=i==="%"?e-a:pct(e-a,a),l=s>=0;return`<span class="${l!==!!t?"trend-up":"trend-down"}"><i class="bi bi-graph-${l?"up":"down"}-arrow"></i> ${l?"+":""}${F.pct(s)}</span>`};Pages.dashboard={render(){const e=S.ui.dashMonth,a=D.addMonths(e,-1),i=Store.jamaahScope(),t=Store.jamaahScope(!0),s=i.filter(g=>g.Jenis_Kelamin==="Ikhwan").length,l=t.filter(g=>String(g.Tanggal_Dibuat).slice(0,7)===e).length,n=Stats.kegMonth(e),o=Stats.held(n),d=Stats.att(o),c=Stats.att(Stats.held(Stats.kegMonth(a))),r=sum(Stats.infMonth(e),g=>g.Jumlah),p=sum(Stats.infMonth(a),g=>g.Jumlah),m=Store.scopeKel()==="ALL"?S.d.kelompok.filter(g=>g.Status_Aktif!=="Nonaktif").length:1,k=new Date().getHours(),u=k<11?"Selamat pagi":k<15?"Selamat siang":k<18?"Selamat sore":"Selamat malam",b=Store.jj().map(g=>({j:g,n:i.filter(v=>v.Jenjang===g).length})),h=D.today(),_=Store.kegScope().filter(g=>g.Tanggal>=h).sort((g,v)=>(g.Tanggal+g.Waktu_Mulai).localeCompare(v.Tanggal+v.Waktu_Mulai)).slice(0,3);$("#page-dashboard").innerHTML=`
       <div class="card hero">
         <div class="row-wrap" style="justify-content:space-between;align-items:flex-start;gap:16px">
           <div class="grow" style="min-width:260px">
-            <span class="badge b-ok"><span class="dot"></span>Google Sheets terhubung · ${S.lastSync ? 'sinkron ' + D.rel(new Date(S.lastSync).toISOString()) : 'memakai data tersimpan'}</span>
+            <span class="badge b-ok"><span class="dot"></span>Google Sheets terhubung · ${S.lastSync?"sinkron "+D.rel(new Date(S.lastSync).toISOString()):"memakai data tersimpan"}</span>
             <h1 class="hero-title">Assalamu'alaikum, ${esc(S.user.Nama)}</h1>
-            <p class="muted">${sapa}. Ringkasan pembinaan jamaah <b>${esc(Store.scopeLabel())}</b> untuk ${esc(D.monthLabel(ym))}.</p>
+            <p class="muted">${u}. Ringkasan pembinaan jamaah <b>${esc(Store.scopeLabel())}</b> untuk ${esc(D.monthLabel(e))}.</p>
           </div>
           <div class="row-wrap">
-            <select class="select" style="width:auto" aria-label="Pilih bulan" onchange="S.ui.dashMonth=this.value;Pages.dashboard.render()">${monthOptions(ym)}</select>
+            <select class="select" style="width:auto" aria-label="Pilih bulan" onchange="S.ui.dashMonth=this.value;Pages.dashboard.render()">${monthOptions(e)}</select>
             <button class="btn btn-primary" onclick="Router.go('kegiatan');setTimeout(()=>Pages.kegiatan.form(),0)"><i class="bi bi-plus-lg"></i> Buat Sesi Pengajian</button>
           </div>
         </div>
@@ -1082,36 +37,31 @@ Pages.dashboard = {
 
       <div class="grid-4 section-gap">
         <div class="card kpi"><div class="kpi-label">Total Jamaah Aktif</div><div class="kpi-icon"><i class="bi bi-people-fill"></i></div>
-          <div class="kpi-value">${F.num(jam.length)}</div>
-          <div class="kpi-foot"><span class="trend-up"><i class="bi bi-graph-up-arrow"></i> +${baru} baru</span><span>${ikh} Laki-laki · ${jam.length - ikh} Wanita</span></div></div>
+          <div class="kpi-value">${F.num(i.length)}</div>
+          <div class="kpi-foot"><span class="trend-up"><i class="bi bi-graph-up-arrow"></i> +${l} baru</span><span>${s} Laki-laki · ${i.length-s} Wanita</span></div></div>
         <div class="card kpi"><div class="kpi-label">Sesi Pengajian Bulan Ini</div><div class="kpi-icon"><i class="bi bi-journal-richtext"></i></div>
-          <div class="kpi-value">${kegM.length}<small>Sesi</small></div>
-          <div class="kpi-foot" style="align-items:center"><div class="progress dark grow"><span style="width:${pct(heldM.length, kegM.length)}%"></span></div><span>${heldM.length} terlaksana</span></div></div>
+          <div class="kpi-value">${n.length}<small>Sesi</small></div>
+          <div class="kpi-foot" style="align-items:center"><div class="progress dark grow"><span style="width:${pct(o.length,n.length)}%"></span></div><span>${o.length} terlaksana</span></div></div>
         <div class="card kpi"><div class="kpi-label">Rata-rata Kehadiran</div><div class="kpi-icon gold"><i class="bi bi-check2-circle"></i></div>
-          <div class="kpi-value">${F.pct(att.pct)}</div>
-          <div class="kpi-foot">${trend(att.pct, attPrev.pct)}<span>${F.num(att.H)} dari ${F.num(att.n)} kehadiran</span></div></div>
+          <div class="kpi-value">${F.pct(d.pct)}</div>
+          <div class="kpi-foot">${trend(d.pct,c.pct)}<span>${F.num(d.H)} dari ${F.num(d.n)} kehadiran</span></div></div>
         <div class="card kpi no-guru"><div class="kpi-label">Infaq Pengajian</div><div class="kpi-icon gold"><i class="bi bi-cash-coin"></i></div>
-          <div class="kpi-value">${F.rp(infM)}</div>
-          <div class="kpi-foot">${trend(infM, infPrev, 'rp')}<span>${kelCount} kelompok · vs ${D.monthShort(prev)}</span></div></div>
+          <div class="kpi-value">${F.rp(r)}</div>
+          <div class="kpi-foot">${trend(r,p,"rp")}<span>${m} kelompok · vs ${D.monthShort(a)}</span></div></div>
       </div>
 
       <div class="grid-2 section-gap dash-row-1">
         <div class="card">
           <div class="card-head"><div><div class="card-title">Distribusi Jamaah per Jenjang</div><div class="card-sub">${JENJANG.length} jenjang pembinaan · ${esc(Store.scopeLabel())}</div></div><i class="bi bi-pie-chart muted" style="font-size:18px"></i></div>
-          <div class="chart-box donut"><canvas id="chDonut" aria-label="Diagram donat distribusi jenjang" role="img"></canvas><div class="donut-center"><div><b>${F.num(jam.length)}</b><small>JAMAAH AKTIF</small></div></div></div>
-          <div class="legend">${byJ.map(x => `<div class="legend-row"><span class="sw" style="background:${JJ_COLOR[x.j]}"></span><span>${esc(x.j)} <span class="faint">(${JJ_SUB[x.j]})</span></span><span class="n">${F.num(x.n)} jamaah</span><span class="p">${F.pct(pct(x.n, jam.length))}</span></div>`).join('')}</div>
+          <div class="chart-box donut"><canvas id="chDonut" aria-label="Diagram donat distribusi jenjang" role="img"></canvas><div class="donut-center"><div><b>${F.num(i.length)}</b><small>JAMAAH AKTIF</small></div></div></div>
+          <div class="legend">${b.map(g=>`<div class="legend-row"><span class="sw" style="background:${JJ_COLOR[g.j]}"></span><span>${esc(g.j)} <span class="faint">(${JJ_SUB[g.j]})</span></span><span class="n">${F.num(g.n)} jamaah</span><span class="p">${F.pct(pct(g.n,i.length))}</span></div>`).join("")}</div>
           <div class="center mt-2"><button class="btn btn-light btn-sm" onclick="Router.go('jamaah')">Lihat Detail Data Jamaah <i class="bi bi-arrow-right"></i></button></div>
         </div>
         <div class="card">
-          <div class="card-head"><div><div class="card-title">Capaian Target Kurikulum & Kehadiran</div><div class="card-sub">Persentase target tercapai per jenjang · kehadiran ${esc(D.monthLabel(ym))}</div></div><span class="badge b-outline"><i class="bi bi-bullseye"></i> Target 75%</span></div>
-          ${JENJANG_TARGET.filter(j => Store.jj().includes(j)).map(j => {
-            const c = Stats.jenjangCapaian(j);
-            const a = Stats.att(heldM.filter(k => k.Jenjang === j));
-            const low = c.pct < 75;
-            return `<div class="tbar"><div class="tbar-head"><span>${esc(j)}</span><span class="pct">${F.pct(c.pct, 0)} <small>(${c.done}/${c.total} target)</small></span></div>
-              <div class="progress lg ${low ? 'gold' : 'dark'}"><span style="width:${c.pct}%"></span></div>
-              <div class="tbar-foot"><span>Kehadiran rata-rata: ${a.n ? F.pct(a.pct) : '–'}</span><span>${c.jamaah} jamaah · ${c.materi} materi</span></div></div>`;
-          }).join('')}
+          <div class="card-head"><div><div class="card-title">Capaian Target Kurikulum & Kehadiran</div><div class="card-sub">Persentase target tercapai per jenjang · kehadiran ${esc(D.monthLabel(e))}</div></div><span class="badge b-outline"><i class="bi bi-bullseye"></i> Target 75%</span></div>
+          ${JENJANG_TARGET.filter(g=>Store.jj().includes(g)).map(g=>{const v=Stats.jenjangCapaian(g),j=Stats.att(o.filter(K=>K.Jenjang===g)),f=v.pct<75;return`<div class="tbar"><div class="tbar-head"><span>${esc(g)}</span><span class="pct">${F.pct(v.pct,0)} <small>(${v.done}/${v.total} target)</small></span></div>
+              <div class="progress lg ${f?"gold":"dark"}"><span style="width:${v.pct}%"></span></div>
+              <div class="tbar-foot"><span>Kehadiran rata-rata: ${j.n?F.pct(j.pct):"–"}</span><span>${v.jamaah} jamaah · ${v.materi} materi</span></div></div>`}).join("")}
           <div class="note mt-3"><i class="bi bi-info-circle"></i><div><b>Catatan Kurikulum Dewasa:</b> jenjang Dewasa memakai kajian tematik yang disusun masing-masing kelompok, dinilai melalui kehadiran tanpa target pencapaian.</div></div>
         </div>
       </div>
@@ -1123,1197 +73,255 @@ Pages.dashboard = {
 
       <div class="grid-2 section-gap">
         <div class="card">
-          <div class="card-head"><div class="card-title"><span class="dot dot-ok"></span> Agenda Pengajian Terdekat</div>${agenda.length ? '<span class="tiny muted mono">JADWAL AKTIF</span>' : ''}</div>
-          ${agenda.length ? agenda.map(k => {
-            const isToday = k.Tanggal === today;
-            const n = Store.jamaahScope().filter(j => j.ID_Kelompok === k.ID_Kelompok && j.Jenjang === k.Jenjang).length;
-            const mat = S.idx.mat.get(k.ID_Materi);
-            return `<div class="agenda"><div class="row-wrap"><span class="badge ${isToday ? 'b-primary' : 'b-outline'}">${isToday ? 'Hari Ini' : esc(D.day(k.Tanggal) + ', ' + D.short(k.Tanggal))}</span><span class="mono">${esc(k.Waktu_Mulai)} – ${esc(k.Waktu_Selesai)} WIB</span><span class="spacer"></span><span class="tiny muted"><i class="bi bi-people"></i> ${n} jamaah</span></div>
-              <h4>${esc(k.Nama_Kegiatan)}</h4>
-              <div class="meta-row"><span><i class="bi bi-geo-alt"></i> ${esc(k.Tempat || '–')}</span><span><i class="bi bi-person"></i> ${esc(k.Pengajar || '–')}</span>${mat ? `<span><i class="bi bi-book"></i> ${esc(mat.Nama_Materi)}</span>` : ''}</div>
-              <div class="row">${jjBadge(k.Jenjang)}<span class="tiny muted">${esc(Store.kelName(k.ID_Kelompok))}</span><span class="spacer"></span><button class="btn btn-primary btn-sm" onclick="S.ui.abs.kegId='${k.ID_Kegiatan}';Router.go('absensi')"><i class="bi bi-clipboard-check"></i> Mulai Absensi</button></div></div>`;
-          }).join('') + `<div class="card-foot"><span class="muted">${Store.kegScope().filter(k => k.Tanggal >= today).length} jadwal mendatang</span><button class="btn btn-light btn-sm" onclick="Router.go('kegiatan')">Lihat Semua Jadwal <i class="bi bi-chevron-right"></i></button></div>` : `<div class="empty" style="padding:40px 16px"><i class="bi bi-calendar-x"></i><div class="muted">Belum ada jadwal mendatang.</div><button class="btn btn-primary btn-sm mt-3" onclick="Router.go('kegiatan')"><i class="bi bi-plus-lg"></i> Buat Jadwal</button></div>`}
+          <div class="card-head"><div class="card-title"><span class="dot dot-ok"></span> Agenda Pengajian Terdekat</div>${_.length?'<span class="tiny muted mono">JADWAL AKTIF</span>':""}</div>
+          ${_.length?_.map(g=>{const v=g.Tanggal===h,j=Store.jamaahScope().filter(K=>K.ID_Kelompok===g.ID_Kelompok&&K.Jenjang===g.Jenjang).length,f=S.idx.mat.get(g.ID_Materi);return`<div class="agenda"><div class="row-wrap"><span class="badge ${v?"b-primary":"b-outline"}">${v?"Hari Ini":esc(D.day(g.Tanggal)+", "+D.short(g.Tanggal))}</span><span class="mono">${esc(g.Waktu_Mulai)} – ${esc(g.Waktu_Selesai)} WIB</span><span class="spacer"></span><span class="tiny muted"><i class="bi bi-people"></i> ${j} jamaah</span></div>
+              <h4>${esc(g.Nama_Kegiatan)}</h4>
+              <div class="meta-row"><span><i class="bi bi-geo-alt"></i> ${esc(g.Tempat||"–")}</span><span><i class="bi bi-person"></i> ${esc(g.Pengajar||"–")}</span>${f?`<span><i class="bi bi-book"></i> ${esc(f.Nama_Materi)}</span>`:""}</div>
+              <div class="row">${jjBadge(g.Jenjang)}<span class="tiny muted">${esc(Store.kelName(g.ID_Kelompok))}</span><span class="spacer"></span><button class="btn btn-primary btn-sm" onclick="S.ui.abs.kegId='${g.ID_Kegiatan}';Router.go('absensi')"><i class="bi bi-clipboard-check"></i> Mulai Absensi</button></div></div>`}).join("")+`<div class="card-foot"><span class="muted">${Store.kegScope().filter(g=>g.Tanggal>=h).length} jadwal mendatang</span><button class="btn btn-light btn-sm" onclick="Router.go('kegiatan')">Lihat Semua Jadwal <i class="bi bi-chevron-right"></i></button></div>`:`<div class="empty" style="padding:40px 16px"><i class="bi bi-calendar-x"></i><div class="muted">Belum ada jadwal mendatang.</div><button class="btn btn-primary btn-sm mt-3" onclick="Router.go('kegiatan')"><i class="bi bi-plus-lg"></i> Buat Jadwal</button></div>`}
         </div>
         <div class="grid" style="align-content:start">
-          <div class="card insight"><div class="card-head"><div class="card-title"><i class="bi bi-stars" style="color:var(--gold)"></i> Insight Otomatis</div><span class="badge b-outline">Analisis data</span></div><ul>${Pages.dashboard.insights(ym, heldM, att, attPrev, infM, infPrev).map(t => `<li><i class="bi bi-arrow-right-circle"></i><span>${t}</span></li>`).join('')}</ul></div>
+          <div class="card insight"><div class="card-head"><div class="card-title"><i class="bi bi-stars" style="color:var(--gold)"></i> Insight Otomatis</div><span class="badge b-outline">Analisis data</span></div><ul>${Pages.dashboard.insights(e,o,d,c,r,p).map(g=>`<li><i class="bi bi-arrow-right-circle"></i><span>${g}</span></li>`).join("")}</ul></div>
           <div class="card"><div class="card-head"><div class="card-title"><i class="bi bi-clock-history"></i> Aktivitas Terkini</div><span class="badge b-ok">Live</span></div>
-            ${S.d.log.length ? `<ul class="timeline">${S.d.log.slice(0, 6).map(l => {
-              const cls = /INFAQ/.test(l.Aksi) ? 'gold' : /TAMBAH|FOTO/.test(l.Aksi) ? 'mint' : /NONAKTIF|HAPUS/.test(l.Aksi) ? 'bad' : '';
-              const u = S.d.pengguna.find(p => p.Email === l.Pengguna);
-              return `<li class="${cls}"><b>${esc(u ? u.Nama : l.Pengguna)}</b> · ${esc(Pages.dashboard.aksi(l.Aksi))}<br><span>${esc(l.Keterangan)}</span><div class="t">${esc(D.rel(l.Waktu))}</div></li>`;
-            }).join('')}</ul>` : emptyState('bi-activity', 'Belum ada aktivitas.')}
+            ${S.d.log.length?`<ul class="timeline">${S.d.log.slice(0,6).map(g=>{const v=/INFAQ/.test(g.Aksi)?"gold":/TAMBAH|FOTO/.test(g.Aksi)?"mint":/NONAKTIF|HAPUS/.test(g.Aksi)?"bad":"",j=S.d.pengguna.find(f=>f.Email===g.Pengguna);return`<li class="${v}"><b>${esc(j?j.Nama:g.Pengguna)}</b> · ${esc(Pages.dashboard.aksi(g.Aksi))}<br><span>${esc(g.Keterangan)}</span><div class="t">${esc(D.rel(g.Waktu))}</div></li>`}).join("")}</ul>`:emptyState("bi-activity","Belum ada aktivitas.")}
           </div>
         </div>
-      </div>`;
-    Pages.dashboard.charts(ym, byJ);
-  },
-
-  aksi(a) {
-    return ({ LOGIN: 'masuk aplikasi', TAMBAH_JAMAAH: 'menambah jamaah', UBAH_JAMAAH: 'memperbarui jamaah', NONAKTIFKAN_JAMAAH: 'menonaktifkan jamaah', AKTIFKAN_JAMAAH: 'mengaktifkan jamaah', SIMPAN_ABSENSI: 'menyimpan absensi', KUNCI_ABSENSI: 'mengunci absensi', BUKA_KUNCI_ABSENSI: 'membuka kunci absensi', CATAT_INFAQ: 'mencatat infaq', UBAH_INFAQ: 'mengubah infaq', HAPUS_INFAQ: 'menghapus infaq', UPDATE_CAPAIAN: 'memperbarui capaian', TAMBAH_KEGIATAN: 'membuat sesi', UBAH_KEGIATAN: 'mengubah sesi', TAMBAH_MATERI: 'menambah materi', UBAH_MATERI: 'mengubah materi', TAMBAH_TARGET: 'menambah target', UBAH_TARGET: 'mengubah target', CETAK_LAPORAN: 'mencetak laporan', SETUP: 'setup sistem' })[a] || String(a).toLowerCase().replace(/_/g, ' ');
-  },
-
-  insights(ym, heldM, att, attPrev, infM, infPrev) {
-    const out = [];
-    const perJ = Store.jj().map(j => ({ j, a: Stats.att(heldM.filter(k => k.Jenjang === j)) })).filter(x => x.a.n);
-    if (perJ.length) {
-      const lo = perJ.reduce((a, b) => (b.a.pct < a.a.pct ? b : a));
-      const hi = perJ.reduce((a, b) => (b.a.pct > a.a.pct ? b : a));
-      out.push(`Kehadiran tertinggi di <b>${esc(hi.j)}</b> (${F.pct(hi.a.pct)}), terendah di <b>${esc(lo.j)}</b> (${F.pct(lo.a.pct)})${lo.a.pct < 80 ? ' — perlu penguatan, misalnya pengingat ke wali sebelum sesi.' : '.'}`);
-    } else out.push('Belum ada data absensi untuk bulan ini.');
-    if (attPrev.n) out.push(`Rata-rata kehadiran ${att.pct >= attPrev.pct ? 'naik' : 'turun'} <b>${F.pct(Math.abs(att.pct - attPrev.pct))}</b> dibanding bulan lalu.`);
-    if (infPrev && !Store.isGuru()) out.push(`Infaq ${infM >= infPrev ? 'naik' : 'turun'} <b>${F.pct(Math.abs(pct(infM - infPrev, infPrev)))}</b> menjadi ${F.rp(infM)}.`);
-    const butuh = Store.jamaahScope().filter(j => j.Jenjang !== 'Dewasa' && Stats.jamAttendance(j.ID_Jamaah, 3).alpaStreak >= 2).length;
-    if (butuh) out.push(`<b>${butuh} jamaah</b> alpa 2 sesi berturut-turut atau lebih. Cek di halaman Capaian → filter "Perlu Pendampingan".`);
-    const noInf = Stats.held(Stats.kegMonth(ym)).filter(k => !S.idx.infKeg.has(k.ID_Kegiatan)).length;
-    if (noInf && !Store.isGuru()) out.push(`${noInf} sesi bulan ini belum memiliki catatan infaq.`);
-    return out.slice(0, 4);
-  },
-
-  charts(ym, byJ) {
-    const months = D.months(ym, 6);
-    Charts.make('chDonut', {
-      type: 'doughnut',
-      data: { labels: byJ.map(x => x.j), datasets: [{ data: byJ.map(x => x.n), backgroundColor: byJ.map(x => JJ_COLOR[x.j]), borderWidth: 3, borderColor: Charts.css('--surface'), hoverOffset: 6 }] },
-      options: { cutout: '70%' }
-    });
-    const kegAll = Store.kegScope();
-    const ds = Store.jj().map(j => ({
-      label: j, data: months.map(m => { const a = Stats.att(Stats.held(Stats.kegMonth(m, kegAll)).filter(k => k.Jenjang === j)); return a.n ? a.pct : null; }),
-      borderColor: JJ_COLOR[j], backgroundColor: JJ_COLOR[j], tension: .35, pointRadius: 3, pointHoverRadius: 5, borderWidth: 2.5, spanGaps: true
-    }));
-    Charts.make('chAtt', {
-      type: 'line', data: { labels: months.map(D.monthShort), datasets: ds },
-      options: { interaction: { mode: 'index', intersect: false }, scales: { y: { suggestedMin: 50, max: 100, ticks: { callback: v => v + '%' } }, x: { grid: { display: false } } },
-        plugins: { legend: { display: true, position: 'bottom', labels: { boxWidth: 10, boxHeight: 10, usePointStyle: true } }, tooltip: { callbacks: { label: c => ` ${c.dataset.label}: ${c.parsed.y === null ? '–' : F.pct(c.parsed.y)}` } } } }
-    });
-    const inf = months.map(m => sum(Stats.infMonth(m), i => i.Jumlah));
-    Charts.make('chInf', {
-      type: 'bar',
-      data: { labels: months.map(D.monthShort), datasets: [{ data: inf, backgroundColor: months.map(m => m === ym ? Charts.css('--primary') : Charts.css('--tint-2')), borderRadius: 8, maxBarThickness: 46 }] },
-      options: { scales: { y: { ticks: { callback: v => F.rpShort(v) } }, x: { grid: { display: false } } }, plugins: { tooltip: { callbacks: { label: c => ' ' + F.rp(c.parsed.y) } } } }
-    });
-  }
-};
-
-/* ───────────────────────── DATA JAMAAH ───────────────────────── */
-Pages.jamaah = {
-  filtered() {
-    const f = S.ui.jm, q = f.q.trim().toLowerCase();
-    return Store.jamaahScope(true).filter(j =>
-      (f.jenjang === 'ALL' || j.Jenjang === f.jenjang) &&
-      (f.jenjang !== 'Caberawit' || f.kelas === 'ALL' || (f.kelas === '-' ? !j.Kelas : j.Kelas === f.kelas)) &&
-      (f.dapukan === 'ALL' || (f.dapukan === '-' ? !j.Dapukan : f.dapukan === '*PENGURUS' ? dpkList(j.Dapukan).some(x => DAPUKAN_PENGURUS.includes(x)) : dpkList(j.Dapukan).includes(f.dapukan))) &&
-      (f.status === 'ALL' || j.Status_Aktif === f.status) &&
-      (f.jk === 'ALL' || j.Jenis_Kelamin === f.jk) &&
-      (!q || (j.Nama_Lengkap + ' ' + j.ID_Jamaah + ' ' + (j.No_KK || '') + ' ' + j.Nama_Wali + ' ' + j.No_HP + ' ' + (j.No_HP_Jamaah || '') + ' ' + (j.Kelas || '') + ' ' + (j.Dapukan || '')).toLowerCase().includes(q))
-    ).sort((a, b) => JENJANG.indexOf(a.Jenjang) - JENJANG.indexOf(b.Jenjang) || String(a.Kelas || 'Z').localeCompare(String(b.Kelas || 'Z')) || a.Nama_Lengkap.localeCompare(b.Nama_Lengkap));
-  },
-  render() {
-    const all = Store.jamaahScope(true), f = S.ui.jm;
-    const aktif = all.filter(j => j.Status_Aktif === 'Aktif');
-    const ikh = all.filter(j => j.Jenis_Kelamin === 'Ikhwan').length;
-    const lengkap = all.filter(j => j.No_HP && j.Nama_Wali && j.Alamat).length;
-    const foto = all.filter(j => j.Foto_URL).length;
-    const base = all.filter(j => (f.status === 'ALL' || j.Status_Aktif === f.status) && (f.jk === 'ALL' || j.Jenis_Kelamin === f.jk));
-    const cnt = j => base.filter(x => x.Jenjang === j).length;
-    const cntKelas = k => base.filter(x => x.Jenjang === 'Caberawit' && (k === '-' ? !x.Kelas : x.Kelas === k)).length;
-    const top = JENJANG.reduce((a, b) => (cnt(b) > cnt(a) ? b : a));
-
-    if (!all.length) { // belum ada jamaah sama sekali: halaman dikosongkan (tanpa statistik & filter)
-      $('#page-jamaah').innerHTML = pageHead('<i class="bi bi-database"></i> Master Data <i class="bi bi-chevron-right"></i> <b>Database Data Jamaah</b>',
-        'Database Data Jamaah', `Kelola data jamaah terpusat dari ${JENJANG.length} jenjang pembinaan — ${esc(Store.scopeLabel())}.`,
-        `<button class="btn btn-light no-guru" onclick="JamImpor.open()"><i class="bi bi-file-earmark-arrow-up"></i> Impor Excel</button><button class="btn btn-primary no-guru" onclick="Pages.jamaah.form()"><i class="bi bi-person-plus"></i> Tambah Jamaah</button>`) +
-        `<div class="card section-gap"><div class="empty" style="padding:56px 16px"><i class="bi bi-people"></i><div class="cell-strong mb-1">Belum ada data jamaah</div><div class="muted small mb-3">Data jamaah akan tampil di sini setelah ditambahkan.</div><button class="btn btn-primary no-guru" onclick="Pages.jamaah.form()"><i class="bi bi-person-plus"></i> Tambah Jamaah</button></div></div>`;
-      return;
-    }
-
-    $('#page-jamaah').innerHTML = pageHead('<i class="bi bi-database"></i> Master Data <i class="bi bi-chevron-right"></i> <b>Database Data Jamaah</b>',
-      'Database Data Jamaah', `Kelola data jamaah terpusat dari ${JENJANG.length} jenjang pembinaan — ${esc(Store.scopeLabel())}.`,
-      `<button class="btn btn-light" onclick="Pages.jamaah.idcards()"><i class="bi bi-person-vcard"></i> Cetak ID Card</button>
+      </div>`,Pages.dashboard.charts(e,b)},aksi(e){return{LOGIN:"masuk aplikasi",TAMBAH_JAMAAH:"menambah jamaah",UBAH_JAMAAH:"memperbarui jamaah",NONAKTIFKAN_JAMAAH:"menonaktifkan jamaah",AKTIFKAN_JAMAAH:"mengaktifkan jamaah",SIMPAN_ABSENSI:"menyimpan absensi",KUNCI_ABSENSI:"mengunci absensi",BUKA_KUNCI_ABSENSI:"membuka kunci absensi",CATAT_INFAQ:"mencatat infaq",UBAH_INFAQ:"mengubah infaq",HAPUS_INFAQ:"menghapus infaq",UPDATE_CAPAIAN:"memperbarui capaian",TAMBAH_KEGIATAN:"membuat sesi",UBAH_KEGIATAN:"mengubah sesi",TAMBAH_MATERI:"menambah materi",UBAH_MATERI:"mengubah materi",TAMBAH_TARGET:"menambah target",UBAH_TARGET:"mengubah target",CETAK_LAPORAN:"mencetak laporan",SETUP:"setup sistem"}[e]||String(e).toLowerCase().replace(/_/g," ")},insights(e,a,i,t,s,l){const n=[],o=Store.jj().map(r=>({j:r,a:Stats.att(a.filter(p=>p.Jenjang===r))})).filter(r=>r.a.n);if(o.length){const r=o.reduce((m,k)=>k.a.pct<m.a.pct?k:m),p=o.reduce((m,k)=>k.a.pct>m.a.pct?k:m);n.push(`Kehadiran tertinggi di <b>${esc(p.j)}</b> (${F.pct(p.a.pct)}), terendah di <b>${esc(r.j)}</b> (${F.pct(r.a.pct)})${r.a.pct<80?" — perlu penguatan, misalnya pengingat ke wali sebelum sesi.":"."}`)}else n.push("Belum ada data absensi untuk bulan ini.");t.n&&n.push(`Rata-rata kehadiran ${i.pct>=t.pct?"naik":"turun"} <b>${F.pct(Math.abs(i.pct-t.pct))}</b> dibanding bulan lalu.`),l&&!Store.isGuru()&&n.push(`Infaq ${s>=l?"naik":"turun"} <b>${F.pct(Math.abs(pct(s-l,l)))}</b> menjadi ${F.rp(s)}.`);const d=Store.jamaahScope().filter(r=>r.Jenjang!=="Dewasa"&&Stats.jamAttendance(r.ID_Jamaah,3).alpaStreak>=2).length;d&&n.push(`<b>${d} jamaah</b> alpa 2 sesi berturut-turut atau lebih. Cek di halaman Capaian → filter "Perlu Pendampingan".`);const c=Stats.held(Stats.kegMonth(e)).filter(r=>!S.idx.infKeg.has(r.ID_Kegiatan)).length;return c&&!Store.isGuru()&&n.push(`${c} sesi bulan ini belum memiliki catatan infaq.`),n.slice(0,4)},charts(e,a){const i=D.months(e,6);Charts.make("chDonut",{type:"doughnut",data:{labels:a.map(n=>n.j),datasets:[{data:a.map(n=>n.n),backgroundColor:a.map(n=>JJ_COLOR[n.j]),borderWidth:3,borderColor:Charts.css("--surface"),hoverOffset:6}]},options:{cutout:"70%"}});const t=Store.kegScope(),s=Store.jj().map(n=>({label:n,data:i.map(o=>{const d=Stats.att(Stats.held(Stats.kegMonth(o,t)).filter(c=>c.Jenjang===n));return d.n?d.pct:null}),borderColor:JJ_COLOR[n],backgroundColor:JJ_COLOR[n],tension:.35,pointRadius:3,pointHoverRadius:5,borderWidth:2.5,spanGaps:!0}));Charts.make("chAtt",{type:"line",data:{labels:i.map(D.monthShort),datasets:s},options:{interaction:{mode:"index",intersect:!1},scales:{y:{suggestedMin:50,max:100,ticks:{callback:n=>n+"%"}},x:{grid:{display:!1}}},plugins:{legend:{display:!0,position:"bottom",labels:{boxWidth:10,boxHeight:10,usePointStyle:!0}},tooltip:{callbacks:{label:n=>` ${n.dataset.label}: ${n.parsed.y===null?"–":F.pct(n.parsed.y)}`}}}}});const l=i.map(n=>sum(Stats.infMonth(n),o=>o.Jumlah));Charts.make("chInf",{type:"bar",data:{labels:i.map(D.monthShort),datasets:[{data:l,backgroundColor:i.map(n=>n===e?Charts.css("--primary"):Charts.css("--tint-2")),borderRadius:8,maxBarThickness:46}]},options:{scales:{y:{ticks:{callback:n=>F.rpShort(n)}},x:{grid:{display:!1}}},plugins:{tooltip:{callbacks:{label:n=>" "+F.rp(n.parsed.y)}}}}})}},Pages.jamaah={filtered(){const e=S.ui.jm,a=e.q.trim().toLowerCase();return Store.jamaahScope(!0).filter(i=>(e.jenjang==="ALL"||i.Jenjang===e.jenjang)&&(e.jenjang!=="Caberawit"||e.kelas==="ALL"||(e.kelas==="-"?!i.Kelas:i.Kelas===e.kelas))&&(e.dapukan==="ALL"||(e.dapukan==="-"?!i.Dapukan:e.dapukan==="*PENGURUS"?dpkList(i.Dapukan).some(t=>DAPUKAN_PENGURUS.includes(t)):dpkList(i.Dapukan).includes(e.dapukan)))&&(e.status==="ALL"||i.Status_Aktif===e.status)&&(e.jk==="ALL"||i.Jenis_Kelamin===e.jk)&&(!a||(i.Nama_Lengkap+" "+i.ID_Jamaah+" "+(i.No_KK||"")+" "+i.Nama_Wali+" "+i.No_HP+" "+(i.No_HP_Jamaah||"")+" "+(i.Kelas||"")+" "+(i.Dapukan||"")).toLowerCase().includes(a))).sort((i,t)=>JENJANG.indexOf(i.Jenjang)-JENJANG.indexOf(t.Jenjang)||String(i.Kelas||"Z").localeCompare(String(t.Kelas||"Z"))||i.Nama_Lengkap.localeCompare(t.Nama_Lengkap))},render(){const e=Store.jamaahScope(!0),a=S.ui.jm,i=e.filter(r=>r.Status_Aktif==="Aktif"),t=e.filter(r=>r.Jenis_Kelamin==="Ikhwan").length,s=e.filter(r=>r.No_HP&&r.Nama_Wali&&r.Alamat).length,l=e.filter(r=>r.Foto_URL).length,n=e.filter(r=>(a.status==="ALL"||r.Status_Aktif===a.status)&&(a.jk==="ALL"||r.Jenis_Kelamin===a.jk)),o=r=>n.filter(p=>p.Jenjang===r).length,d=r=>n.filter(p=>p.Jenjang==="Caberawit"&&(r==="-"?!p.Kelas:p.Kelas===r)).length,c=JENJANG.reduce((r,p)=>o(p)>o(r)?p:r);if(!e.length){$("#page-jamaah").innerHTML=pageHead('<i class="bi bi-database"></i> Master Data <i class="bi bi-chevron-right"></i> <b>Database Data Jamaah</b>',"Database Data Jamaah",`Kelola data jamaah terpusat dari ${JENJANG.length} jenjang pembinaan — ${esc(Store.scopeLabel())}.`,'<button class="btn btn-light no-guru" onclick="JamImpor.open()"><i class="bi bi-file-earmark-arrow-up"></i> Impor Excel</button><button class="btn btn-primary no-guru" onclick="Pages.jamaah.form()"><i class="bi bi-person-plus"></i> Tambah Jamaah</button>')+'<div class="card section-gap"><div class="empty" style="padding:56px 16px"><i class="bi bi-people"></i><div class="cell-strong mb-1">Belum ada data jamaah</div><div class="muted small mb-3">Data jamaah akan tampil di sini setelah ditambahkan.</div><button class="btn btn-primary no-guru" onclick="Pages.jamaah.form()"><i class="bi bi-person-plus"></i> Tambah Jamaah</button></div></div>';return}$("#page-jamaah").innerHTML=pageHead('<i class="bi bi-database"></i> Master Data <i class="bi bi-chevron-right"></i> <b>Database Data Jamaah</b>',"Database Data Jamaah",`Kelola data jamaah terpusat dari ${JENJANG.length} jenjang pembinaan — ${esc(Store.scopeLabel())}.`,`<button class="btn btn-light" onclick="Pages.jamaah.idcards()"><i class="bi bi-person-vcard"></i> Cetak ID Card</button>
        <button class="btn btn-light" onclick="Pages.jamaah.exportXlsx()"><i class="bi bi-download"></i> Ekspor Excel</button>
        <button class="btn btn-light no-guru" onclick="JamImpor.open()"><i class="bi bi-file-earmark-arrow-up"></i> Impor Excel</button>
-       <button class="btn btn-primary no-guru" onclick="Pages.jamaah.form()"><i class="bi bi-person-plus"></i> Tambah Jamaah</button>`,
-      '<span class="badge b-mint"><i class="bi bi-patch-check"></i> Terverifikasi Terpusat</span>') + `
+       <button class="btn btn-primary no-guru" onclick="Pages.jamaah.form()"><i class="bi bi-person-plus"></i> Tambah Jamaah</button>`,'<span class="badge b-mint"><i class="bi bi-patch-check"></i> Terverifikasi Terpusat</span>')+`
       <div class="grid-4">
-        <div class="card kpi compact"><div class="kpi-label">Total Terdaftar</div><div class="kpi-icon"><i class="bi bi-people"></i></div><div class="kpi-value">${F.num(all.length)}</div>
-          <div class="kpi-foot"><span><span class="dot dot-ok"></span> ${ikh} Laki-laki</span><span><span class="dot" style="background:var(--mint-dim)"></span> ${all.length - ikh} Wanita</span></div></div>
-        <div class="card kpi compact"><div class="kpi-label">Status Keaktifan</div><div class="kpi-icon"><i class="bi bi-person-check"></i></div><div class="kpi-value">${F.num(aktif.length)}<small class="trend-up">${F.pct(pct(aktif.length, all.length))} aktif</small></div>
-          <div class="kpi-foot" style="align-items:center"><div class="progress dark grow"><span style="width:${pct(aktif.length, all.length)}%"></span></div><span>${all.length - aktif.length} nonaktif</span></div></div>
-        <div class="card kpi compact"><div class="kpi-label">Kelengkapan Data</div><div class="kpi-icon"><i class="bi bi-ui-checks"></i></div><div class="kpi-value">${F.pct(pct(lengkap, all.length))}</div>
-          <div class="kpi-foot"><span><i class="bi bi-image"></i> Foto: ${foto}</span><span><i class="bi bi-person-vcard"></i> Lengkap: ${lengkap}</span></div></div>
-        <div class="card kpi compact"><div class="kpi-label">Distribusi ${JENJANG.length} Jenjang</div><div class="kpi-icon"><i class="bi bi-pie-chart"></i></div><div class="cell-strong" style="font-size:14px">${esc(top)} terbesar</div>
-          <div class="row" style="height:8px;border-radius:99px;overflow:hidden;gap:0;margin-top:6px">${Store.jj().map(j => `<span style="height:8px;background:${JJ_COLOR[j]};width:${pct(cnt(j), base.length)}%"></span>`).join('')}</div>
-          <div class="row tiny muted" style="justify-content:space-between;margin-top:6px">${JENJANG.map(j => `<span title="${attr(j)}">${['Blt', 'TK', 'SD', 'SMP', 'SMA', 'Nkh', 'Dws'][JENJANG.indexOf(j)]}<br><b class="mono">${cnt(j)}</b></span>`).join('')}</div></div>
+        <div class="card kpi compact"><div class="kpi-label">Total Terdaftar</div><div class="kpi-icon"><i class="bi bi-people"></i></div><div class="kpi-value">${F.num(e.length)}</div>
+          <div class="kpi-foot"><span><span class="dot dot-ok"></span> ${t} Laki-laki</span><span><span class="dot" style="background:var(--mint-dim)"></span> ${e.length-t} Wanita</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Status Keaktifan</div><div class="kpi-icon"><i class="bi bi-person-check"></i></div><div class="kpi-value">${F.num(i.length)}<small class="trend-up">${F.pct(pct(i.length,e.length))} aktif</small></div>
+          <div class="kpi-foot" style="align-items:center"><div class="progress dark grow"><span style="width:${pct(i.length,e.length)}%"></span></div><span>${e.length-i.length} nonaktif</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Kelengkapan Data</div><div class="kpi-icon"><i class="bi bi-ui-checks"></i></div><div class="kpi-value">${F.pct(pct(s,e.length))}</div>
+          <div class="kpi-foot"><span><i class="bi bi-image"></i> Foto: ${l}</span><span><i class="bi bi-person-vcard"></i> Lengkap: ${s}</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Distribusi ${JENJANG.length} Jenjang</div><div class="kpi-icon"><i class="bi bi-pie-chart"></i></div><div class="cell-strong" style="font-size:14px">${esc(c)} terbesar</div>
+          <div class="row" style="height:8px;border-radius:99px;overflow:hidden;gap:0;margin-top:6px">${Store.jj().map(r=>`<span style="height:8px;background:${JJ_COLOR[r]};width:${pct(o(r),n.length)}%"></span>`).join("")}</div>
+          <div class="row tiny muted" style="justify-content:space-between;margin-top:6px">${JENJANG.map(r=>`<span title="${attr(r)}">${["Blt","TK","SD","SMP","SMA","Nkh","Dws"][JENJANG.indexOf(r)]}<br><b class="mono">${o(r)}</b></span>`).join("")}</div></div>
       </div>
 
       <div class="card section-gap">
         <div class="chips" role="tablist" aria-label="Filter jenjang">
-          <button class="chip ${f.jenjang === 'ALL' ? 'active' : ''}" onclick="Pages.jamaah.set('jenjang','ALL')">Semua Jenjang <span class="count">${base.length}</span></button>
-          ${Store.jj().map(j => `<button class="chip ${f.jenjang === j ? 'active' : ''}" onclick="Pages.jamaah.set('jenjang','${j}')"><span class="dot" style="background:${JJ_COLOR[j]}"></span>${esc(j)} <span class="count">${cnt(j)}</span></button>`).join('')}
+          <button class="chip ${a.jenjang==="ALL"?"active":""}" onclick="Pages.jamaah.set('jenjang','ALL')">Semua Jenjang <span class="count">${n.length}</span></button>
+          ${Store.jj().map(r=>`<button class="chip ${a.jenjang===r?"active":""}" onclick="Pages.jamaah.set('jenjang','${r}')"><span class="dot" style="background:${JJ_COLOR[r]}"></span>${esc(r)} <span class="count">${o(r)}</span></button>`).join("")}
         </div>
-        ${f.jenjang === 'Caberawit' ? `<div class="chips mt-3" role="tablist" aria-label="Filter kelas Caberawit">
-          <button class="chip ${f.kelas === 'ALL' ? 'active' : ''}" onclick="Pages.jamaah.set('kelas','ALL')"><i class="bi bi-mortarboard"></i> Semua Kelas <span class="count">${cnt('Caberawit')}</span></button>
-          ${KELAS.map(k => `<button class="chip ${f.kelas === k ? 'active' : ''}" onclick="Pages.jamaah.set('kelas','${k}')">Kelas ${k} <span class="count">${cntKelas(k)}</span></button>`).join('')}
-          ${cntKelas('-') ? `<button class="chip ${f.kelas === '-' ? 'active' : ''}" onclick="Pages.jamaah.set('kelas','-')"><i class="bi bi-question-circle"></i> Belum ada kelas <span class="count">${cntKelas('-')}</span></button>` : ''}
-        </div>` : ''}
+        ${a.jenjang==="Caberawit"?`<div class="chips mt-3" role="tablist" aria-label="Filter kelas Caberawit">
+          <button class="chip ${a.kelas==="ALL"?"active":""}" onclick="Pages.jamaah.set('kelas','ALL')"><i class="bi bi-mortarboard"></i> Semua Kelas <span class="count">${o("Caberawit")}</span></button>
+          ${KELAS.map(r=>`<button class="chip ${a.kelas===r?"active":""}" onclick="Pages.jamaah.set('kelas','${r}')">Kelas ${r} <span class="count">${d(r)}</span></button>`).join("")}
+          ${d("-")?`<button class="chip ${a.kelas==="-"?"active":""}" onclick="Pages.jamaah.set('kelas','-')"><i class="bi bi-question-circle"></i> Belum ada kelas <span class="count">${d("-")}</span></button>`:""}
+        </div>`:""}
         <div class="toolbar mt-3">
-          <label class="search-input"><i class="bi bi-search"></i><input class="input" id="jmSearch" placeholder="Cari nama, ID jamaah, nama wali, no. HP…" value="${attr(f.q)}" aria-label="Cari jamaah"></label>
-          <select class="select" onchange="Pages.jamaah.set('status',this.value)" aria-label="Status">${Object.keys(STATUS_JM).map(s => opt(s, 'Status: ' + STATUS_JM[s][0] + ' (' + all.filter(x => x.Status_Aktif === s).length + ')', f.status)).join('')}${opt('ALL', 'Semua Status', f.status)}</select>
-          <select class="select" onchange="Pages.jamaah.set('dapukan',this.value)" aria-label="Dapukan">${opt('ALL', 'Semua Dapukan', f.dapukan)}${opt('-', 'Tanpa dapukan', f.dapukan)}${opt('*PENGURUS', 'Semua pengurus (994 – Mubalegh)', f.dapukan)}${[...new Set(DAPUKAN.concat(all.flatMap(x => dpkList(x.Dapukan))))].map(d => opt(d, d, f.dapukan)).join('')}</select>
-          <select class="select" onchange="Pages.jamaah.set('jk',this.value)" aria-label="Jenis kelamin">${opt('ALL', 'Laki-laki & Wanita', f.jk)}${opt('Ikhwan', 'Laki-laki', f.jk)}${opt('Akhwat', 'Wanita', f.jk)}</select>
+          <label class="search-input"><i class="bi bi-search"></i><input class="input" id="jmSearch" placeholder="Cari nama, ID jamaah, nama wali, no. HP…" value="${attr(a.q)}" aria-label="Cari jamaah"></label>
+          <select class="select" onchange="Pages.jamaah.set('status',this.value)" aria-label="Status">${Object.keys(STATUS_JM).map(r=>opt(r,"Status: "+STATUS_JM[r][0]+" ("+e.filter(p=>p.Status_Aktif===r).length+")",a.status)).join("")}${opt("ALL","Semua Status",a.status)}</select>
+          <select class="select" onchange="Pages.jamaah.set('dapukan',this.value)" aria-label="Dapukan">${opt("ALL","Semua Dapukan",a.dapukan)}${opt("-","Tanpa dapukan",a.dapukan)}${opt("*PENGURUS","Semua pengurus (994 – Mubalegh)",a.dapukan)}${[...new Set(DAPUKAN.concat(e.flatMap(r=>dpkList(r.Dapukan))))].map(r=>opt(r,r,a.dapukan)).join("")}</select>
+          <select class="select" onchange="Pages.jamaah.set('jk',this.value)" aria-label="Jenis kelamin">${opt("ALL","Laki-laki & Wanita",a.jk)}${opt("Ikhwan","Laki-laki",a.jk)}${opt("Akhwat","Wanita",a.jk)}</select>
           <button class="btn btn-light btn-sm" onclick="S.ui.jm={q:'',jenjang:'ALL',kelas:'ALL',dapukan:'ALL',status:'Aktif',jk:'ALL',page:1,per:S.ui.jm.per,view:S.ui.jm.view};Pages.jamaah.render()"><i class="bi bi-arrow-counterclockwise"></i> Reset</button>
         </div>
       </div>
 
       <div class="seg-tabs section-gap" role="tablist" aria-label="Tampilan data jamaah" style="max-width:420px">
-        <button type="button" role="tab" class="${f.view !== 'kk' ? 'active' : ''}" aria-selected="${f.view !== 'kk'}" onclick="Pages.jamaah.set('view','list')"><i class="bi bi-list-ul"></i> Daftar Jamaah</button>
-        <button type="button" role="tab" class="${f.view === 'kk' ? 'active' : ''}" aria-selected="${f.view === 'kk'}" onclick="Pages.jamaah.set('view','kk')"><i class="bi bi-house-heart"></i> Jumlah KK <span class="count">${Kk.groups(all).size}</span></button>
+        <button type="button" role="tab" class="${a.view!=="kk"?"active":""}" aria-selected="${a.view!=="kk"}" onclick="Pages.jamaah.set('view','list')"><i class="bi bi-list-ul"></i> Daftar Jamaah</button>
+        <button type="button" role="tab" class="${a.view==="kk"?"active":""}" aria-selected="${a.view==="kk"}" onclick="Pages.jamaah.set('view','kk')"><i class="bi bi-house-heart"></i> Jumlah KK <span class="count">${Kk.groups(e).size}</span></button>
       </div>
-      <div class="${f.view === 'kk' ? '' : 'card flush '}section-gap" id="jmTable"></div>`;
-    $('#jmSearch').addEventListener('input', debounce(e => { S.ui.jm.q = e.target.value; S.ui.jm.page = 1; Pages.jamaah.table(); }, 180));
-    Pages.jamaah.table();
-  },
-  set(k, v) { S.ui.jm[k] = v; if (k === 'jenjang') S.ui.jm.kelas = 'ALL'; S.ui.jm.page = 1; Pages.jamaah.render(); },
-  page(p) { S.ui.jm.page = p; Pages.jamaah.table(); $('#jmTable').scrollIntoView({ behavior: 'smooth', block: 'start' }); },
-  table() {
-    if (S.ui.jm.view === 'kk') return Kk.render();
-    const rows = Pages.jamaah.filtered(), f = S.ui.jm;
-    const pages = Math.max(1, Math.ceil(rows.length / f.per));
-    f.page = clamp(f.page, 1, pages);
-    const slice = rows.slice((f.page - 1) * f.per, f.page * f.per);
-    $('#jmTable').innerHTML = rows.length ? `
+      <div class="${a.view==="kk"?"":"card flush "}section-gap" id="jmTable"></div>`,$("#jmSearch").addEventListener("input",debounce(r=>{S.ui.jm.q=r.target.value,S.ui.jm.page=1,Pages.jamaah.table()},180)),Pages.jamaah.table()},set(e,a){S.ui.jm[e]=a,e==="jenjang"&&(S.ui.jm.kelas="ALL"),S.ui.jm.page=1,Pages.jamaah.render()},page(e){S.ui.jm.page=e,Pages.jamaah.table(),$("#jmTable").scrollIntoView({behavior:"smooth",block:"start"})},table(){if(S.ui.jm.view==="kk")return Kk.render();const e=Pages.jamaah.filtered(),a=S.ui.jm,i=Math.max(1,Math.ceil(e.length/a.per));a.page=clamp(a.page,1,i);const t=e.slice((a.page-1)*a.per,a.page*a.per);$("#jmTable").innerHTML=e.length?`
       <div class="table-wrap"><table class="table stack">
         <thead><tr><th>Jamaah & ID</th><th>Jenjang</th><th>Kelompok</th><th>Umur & Tgl Lahir</th><th>Kontak & Wali</th><th>Status</th><th class="actions">Aksi</th></tr></thead>
-        <tbody>${slice.map(j => {
-          const age = D.age(j.Tanggal_Lahir);
-          return `<tr>
-            <td class="td-main"><div class="cell-person">${avatar(j)}<div class="grow"><div class="row"><span class="nm">${esc(j.Nama_Lengkap)}</span>${jkBadge(j.Jenis_Kelamin)}</div><div class="id">${esc(j.ID_Jamaah)}</div>${j.Dapukan ? `<div class="mt-1 row-wrap" style="gap:4px">${dpkBadges(j.Dapukan)}</div>` : ''}</div></div></td>
-            <td data-label="Jenjang">${jjBadge(j.Jenjang)}${j.Jenjang_Manual === 'Ya' ? ' <i class="bi bi-pin-angle faint" title="Jenjang diatur manual"></i>' : ''}${j.Jenjang === 'Caberawit' ? `<div class="mt-1">${j.Kelas ? kelasBadge(j.Kelas) : '<span class="tiny faint">Belum ada kelas</span>'}</div>` : ''}</td>
-            <td data-label="Kelompok"><div class="cell-strong">${esc(Store.kelName(j.ID_Kelompok))}</div><div class="cell-sub">${esc((S.idx.kel.get(j.ID_Kelompok) || {}).Desa_Daerah || '')}</div></td>
-            <td data-label="Umur"><div class="cell-strong">${age === null ? '–' : age + ' Tahun'}</div><div class="cell-sub">${D.short(j.Tanggal_Lahir)}</div></td>
-            <td data-label="Kontak">${j.No_HP_Jamaah ? `<div class="cell-sub mono" title="No. HP jamaah"><i class="bi bi-phone"></i> ${esc(j.No_HP_Jamaah)}</div>` : ''}<div class="cell-strong">${esc(j.Nama_Wali || '–')}</div><div class="cell-sub mono" title="No. HP wali">${esc(j.No_HP || '–')}</div></td>
-            <td data-label="Status">${statusBadge(j)}${j.Status_Aktif !== 'Aktif' && (j.Tanggal_Status || j.Keterangan_Status) ? `<div class="tiny muted mt-1">${j.Tanggal_Status ? esc(D.long(j.Tanggal_Status)) : ''}${j.Keterangan_Status ? (j.Tanggal_Status ? ' · ' : '') + esc(j.Keterangan_Status) : ''}</div>` : ''}</td>
+        <tbody>${t.map(s=>{const l=D.age(s.Tanggal_Lahir);return`<tr>
+            <td class="td-main"><div class="cell-person">${avatar(s)}<div class="grow"><div class="row"><span class="nm">${esc(s.Nama_Lengkap)}</span>${jkBadge(s.Jenis_Kelamin)}</div><div class="id">${esc(s.ID_Jamaah)}</div>${s.Dapukan?`<div class="mt-1 row-wrap" style="gap:4px">${dpkBadges(s.Dapukan)}</div>`:""}</div></div></td>
+            <td data-label="Jenjang">${jjBadge(s.Jenjang)}${s.Jenjang_Manual==="Ya"?' <i class="bi bi-pin-angle faint" title="Jenjang diatur manual"></i>':""}${s.Jenjang==="Caberawit"?`<div class="mt-1">${s.Kelas?kelasBadge(s.Kelas):'<span class="tiny faint">Belum ada kelas</span>'}</div>`:""}</td>
+            <td data-label="Kelompok"><div class="cell-strong">${esc(Store.kelName(s.ID_Kelompok))}</div><div class="cell-sub">${esc((S.idx.kel.get(s.ID_Kelompok)||{}).Desa_Daerah||"")}</div></td>
+            <td data-label="Umur"><div class="cell-strong">${l===null?"–":l+" Tahun"}</div><div class="cell-sub">${D.short(s.Tanggal_Lahir)}</div></td>
+            <td data-label="Kontak">${s.No_HP_Jamaah?`<div class="cell-sub mono" title="No. HP jamaah"><i class="bi bi-phone"></i> ${esc(s.No_HP_Jamaah)}</div>`:""}<div class="cell-strong">${esc(s.Nama_Wali||"–")}</div><div class="cell-sub mono" title="No. HP wali">${esc(s.No_HP||"–")}</div></td>
+            <td data-label="Status">${statusBadge(s)}${s.Status_Aktif!=="Aktif"&&(s.Tanggal_Status||s.Keterangan_Status)?`<div class="tiny muted mt-1">${s.Tanggal_Status?esc(D.long(s.Tanggal_Status)):""}${s.Keterangan_Status?(s.Tanggal_Status?" · ":"")+esc(s.Keterangan_Status):""}</div>`:""}</td>
             <td class="actions">
-              <button class="icon-btn sm" title="Profil & capaian" aria-label="Profil ${attr(j.Nama_Lengkap)}" onclick="Pages.jamaah.profile('${j.ID_Jamaah}')"><i class="bi bi-journal-text"></i></button>
-              <button class="icon-btn sm no-guru" title="Ubah" aria-label="Ubah ${attr(j.Nama_Lengkap)}" onclick="Pages.jamaah.form('${j.ID_Jamaah}')"><i class="bi bi-pencil"></i></button>
-              <button class="icon-btn sm no-guru" title="Ubah status (aktif, nonaktif, pindah, meninggal dunia)" aria-label="Ubah status ${attr(j.Nama_Lengkap)}" onclick="Pages.jamaah.toggle('${j.ID_Jamaah}')"><i class="bi bi-person-gear"></i></button>
-              ${JENJANG_MANDIRI.includes(j.Jenjang) ? `<button class="icon-btn sm no-guru" title="${j.Punya_PIN_Jamaah === 'Ya' ? 'Buat PIN absen mandiri baru' : 'Buat akses absen mandiri'}" aria-label="Akses absen mandiri ${attr(j.Nama_Lengkap)}" onclick="Pages.jamaah.pinMandiri('${j.ID_Jamaah}')"><i class="bi ${j.Punya_PIN_Jamaah === 'Ya' ? 'bi-phone-fill' : 'bi-phone'}" style="color:var(--primary)"></i></button>` : ''}
-              <button class="icon-btn sm" title="ID Card (barcode absen)" aria-label="ID Card ${attr(j.Nama_Lengkap)}" onclick="IdCard.preview(['${j.ID_Jamaah}'])"><i class="bi bi-person-vcard"></i></button>
-              <button class="icon-btn sm no-guru" title="Hapus permanen" aria-label="Hapus ${attr(j.Nama_Lengkap)}" onclick="Pages.jamaah.remove('${j.ID_Jamaah}')"><i class="bi bi-trash3" style="color:var(--bad)"></i></button>
-            </td></tr>`;
-        }).join('')}</tbody></table></div>
-      <div class="table-foot"><span>Menampilkan ${(f.page - 1) * f.per + 1}–${Math.min(f.page * f.per, rows.length)} dari ${F.num(rows.length)} data
-        · Baris per halaman <select class="select sm" style="width:auto;display:inline-block" onchange="S.ui.jm.per=+this.value;S.ui.jm.page=1;Pages.jamaah.table()">${[10, 25, 50, 100].map(n => opt(n, n, f.per)).join('')}</select></span>
-        ${UI.pager(rows.length, f.page, f.per, 'Pages.jamaah.page')}</div>`
-      : emptyState('bi-person-x', 'Tidak ada jamaah yang cocok dengan filter.');
-  },
-
-  form(id) {
-    const j = id ? S.idx.jam.get(id) : null;
-    const master = Store.allKel();
-    const defKel = j ? j.ID_Kelompok : (Store.scopeKel() !== 'ALL' ? Store.scopeKel() : (S.d.kelompok[0] || {}).ID_Kelompok);
-    const m = UI.modal({
-      title: j ? 'Ubah Data Jamaah' : 'Tambah Jamaah Baru', size: 'lg',
-      body: `<form id="jmForm" class="form-grid two" novalidate>
+              <button class="icon-btn sm" title="Profil & capaian" aria-label="Profil ${attr(s.Nama_Lengkap)}" onclick="Pages.jamaah.profile('${s.ID_Jamaah}')"><i class="bi bi-journal-text"></i></button>
+              <button class="icon-btn sm no-guru" title="Ubah" aria-label="Ubah ${attr(s.Nama_Lengkap)}" onclick="Pages.jamaah.form('${s.ID_Jamaah}')"><i class="bi bi-pencil"></i></button>
+              <button class="icon-btn sm no-guru" title="Ubah status (aktif, nonaktif, pindah, meninggal dunia)" aria-label="Ubah status ${attr(s.Nama_Lengkap)}" onclick="Pages.jamaah.toggle('${s.ID_Jamaah}')"><i class="bi bi-person-gear"></i></button>
+              ${JENJANG_MANDIRI.includes(s.Jenjang)?`<button class="icon-btn sm no-guru" title="${s.Punya_PIN_Jamaah==="Ya"?"Buat PIN absen mandiri baru":"Buat akses absen mandiri"}" aria-label="Akses absen mandiri ${attr(s.Nama_Lengkap)}" onclick="Pages.jamaah.pinMandiri('${s.ID_Jamaah}')"><i class="bi ${s.Punya_PIN_Jamaah==="Ya"?"bi-phone-fill":"bi-phone"}" style="color:var(--primary)"></i></button>`:""}
+              <button class="icon-btn sm" title="ID Card (barcode absen)" aria-label="ID Card ${attr(s.Nama_Lengkap)}" onclick="IdCard.preview(['${s.ID_Jamaah}'])"><i class="bi bi-person-vcard"></i></button>
+              <button class="icon-btn sm no-guru" title="Hapus permanen" aria-label="Hapus ${attr(s.Nama_Lengkap)}" onclick="Pages.jamaah.remove('${s.ID_Jamaah}')"><i class="bi bi-trash3" style="color:var(--bad)"></i></button>
+            </td></tr>`}).join("")}</tbody></table></div>
+      <div class="table-foot"><span>Menampilkan ${(a.page-1)*a.per+1}–${Math.min(a.page*a.per,e.length)} dari ${F.num(e.length)} data
+        · Baris per halaman <select class="select sm" style="width:auto;display:inline-block" onchange="S.ui.jm.per=+this.value;S.ui.jm.page=1;Pages.jamaah.table()">${[10,25,50,100].map(s=>opt(s,s,a.per)).join("")}</select></span>
+        ${UI.pager(e.length,a.page,a.per,"Pages.jamaah.page")}</div>`:emptyState("bi-person-x","Tidak ada jamaah yang cocok dengan filter.")},form(e){const a=e?S.idx.jam.get(e):null,i=Store.allKel(),t=a?a.ID_Kelompok:Store.scopeKel()!=="ALL"?Store.scopeKel():(S.d.kelompok[0]||{}).ID_Kelompok,s=UI.modal({title:a?"Ubah Data Jamaah":"Tambah Jamaah Baru",size:"lg",body:`<form id="jmForm" class="form-grid two" novalidate>
         <div class="span-2 row" style="gap:16px">
-          <span id="fotoPrev">${j ? avatar(j, 'lg') : '<span class="avatar lg"><i class="bi bi-person"></i></span>'}</span>
-          <label class="btn btn-light btn-sm"><i class="bi bi-camera"></i> ${j && j.Foto_URL ? 'Ganti foto' : 'Unggah foto'}<input type="file" id="fFoto" accept="image/*" hidden></label>
+          <span id="fotoPrev">${a?avatar(a,"lg"):'<span class="avatar lg"><i class="bi bi-person"></i></span>'}</span>
+          <label class="btn btn-light btn-sm"><i class="bi bi-camera"></i> ${a&&a.Foto_URL?"Ganti foto":"Unggah foto"}<input type="file" id="fFoto" accept="image/*" hidden></label>
           <span class="tiny muted">Opsional · JPG/PNG, dikompres otomatis</span>
         </div>
-        <label class="field span-2"><span class="field-label">Nama lengkap <span class="req">*</span></span><input class="input" name="Nama_Lengkap" maxlength="120" required value="${attr(j ? j.Nama_Lengkap : '')}"></label>
-        <label class="field"><span class="field-label">Jenis kelamin <span class="req">*</span></span><select class="select" name="Jenis_Kelamin" required>${opt('', 'Pilih…', j ? j.Jenis_Kelamin : '')}${opt('Ikhwan', 'Laki-laki', j && j.Jenis_Kelamin)}${opt('Akhwat', 'Wanita', j && j.Jenis_Kelamin)}</select></label>
-        <label class="field"><span class="field-label">Tempat lahir</span><input class="input" name="Tempat_Lahir" maxlength="60" placeholder="mis. Pontianak" value="${attr(j ? j.Tempat_Lahir || '' : '')}"></label>
-        <label class="field"><span class="field-label">Tanggal lahir <span class="req">*</span></span><input class="input" type="date" name="Tanggal_Lahir" required max="${D.today()}" value="${attr(j ? j.Tanggal_Lahir : '')}"></label>
+        <label class="field span-2"><span class="field-label">Nama lengkap <span class="req">*</span></span><input class="input" name="Nama_Lengkap" maxlength="120" required value="${attr(a?a.Nama_Lengkap:"")}"></label>
+        <label class="field"><span class="field-label">Jenis kelamin <span class="req">*</span></span><select class="select" name="Jenis_Kelamin" required>${opt("","Pilih…",a?a.Jenis_Kelamin:"")}${opt("Ikhwan","Laki-laki",a&&a.Jenis_Kelamin)}${opt("Akhwat","Wanita",a&&a.Jenis_Kelamin)}</select></label>
+        <label class="field"><span class="field-label">Tempat lahir</span><input class="input" name="Tempat_Lahir" maxlength="60" placeholder="mis. Pontianak" value="${attr(a&&a.Tempat_Lahir||"")}"></label>
+        <label class="field"><span class="field-label">Tanggal lahir <span class="req">*</span></span><input class="input" type="date" name="Tanggal_Lahir" required max="${D.today()}" value="${attr(a?a.Tanggal_Lahir:"")}"></label>
         <div class="field"><span class="field-label">Jenjang</span>
-          <div class="row"><span id="jjPreview">${j ? jjBadge(j.Jenjang) : '<span class="muted small">Otomatis dari tanggal lahir</span>'}</span></div>
-          <label class="check"><input type="checkbox" id="jjManual" ${j && j.Jenjang_Manual === 'Ya' ? 'checked' : ''}> Atur jenjang manual</label>
-          <select class="select" name="Jenjang" id="jjSelect" ${j && j.Jenjang_Manual === 'Ya' ? '' : 'hidden'}>${Store.jj().map(x => opt(x, x, j ? j.Jenjang : '')).join('')}</select></div>
-        <label class="field" id="kelasField" ${j && j.Jenjang === 'Caberawit' ? '' : 'hidden'}><span class="field-label">Kelas Caberawit</span><select class="select" name="Kelas">${opt('', '— Belum ditentukan —', j ? j.Kelas : '')}${KELAS.map(x => opt(x, 'Kelas ' + x, j ? j.Kelas : '')).join('')}</select><span class="field-help">Kelas A1–A6 khusus jenjang Caberawit.</span></label>
-        <label class="field"><span class="field-label">Kelompok <span class="req">*</span></span>${master ? `<select class="select" name="ID_Kelompok" required>${kelOptions(defKel)}</select>` : `<input class="input" readonly value="${attr(Store.kelName(Store.myKel()))}">`}</label>
+          <div class="row"><span id="jjPreview">${a?jjBadge(a.Jenjang):'<span class="muted small">Otomatis dari tanggal lahir</span>'}</span></div>
+          <label class="check"><input type="checkbox" id="jjManual" ${a&&a.Jenjang_Manual==="Ya"?"checked":""}> Atur jenjang manual</label>
+          <select class="select" name="Jenjang" id="jjSelect" ${a&&a.Jenjang_Manual==="Ya"?"":"hidden"}>${Store.jj().map(d=>opt(d,d,a?a.Jenjang:"")).join("")}</select></div>
+        <label class="field" id="kelasField" ${a&&a.Jenjang==="Caberawit"?"":"hidden"}><span class="field-label">Kelas Caberawit</span><select class="select" name="Kelas">${opt("","— Belum ditentukan —",a?a.Kelas:"")}${KELAS.map(d=>opt(d,"Kelas "+d,a?a.Kelas:"")).join("")}</select><span class="field-help">Kelas A1–A6 khusus jenjang Caberawit.</span></label>
+        <label class="field"><span class="field-label">Kelompok <span class="req">*</span></span>${i?`<select class="select" name="ID_Kelompok" required>${kelOptions(t)}</select>`:`<input class="input" readonly value="${attr(Store.kelName(Store.myKel()))}">`}</label>
         <div class="field span-2"><span class="field-label">Dapukan <span class="tiny muted">(boleh lebih dari satu)</span></span>
-          ${DpkPick.html(j ? j.Dapukan : '')}
+          ${DpkPick.html(a?a.Dapukan:"")}
           <span class="field-help">Pilih dari daftar atau "Tulis manual". Dapukan Pengurus menentukan daftar absen Pengajian Pengurus; MT/MS untuk Pengajian MT/MS.</span></div>
         <div class="field span-2 kk-field"><span class="field-label"><i class="bi bi-house-heart"></i> Kartu Keluarga</span>
-          <div class="grid-2" style="gap:10px"><select class="select" name="No_KK" aria-label="Keluarga (KK)">${Kk.options(j)}</select>
-          <select class="select" name="Hubungan_KK" aria-label="Hubungan dalam keluarga">${opt('', '— Hubungan dalam keluarga —', j ? j.Hubungan_KK || '' : '')}${HUBUNGAN_KK.map(h => opt(h, h, j ? j.Hubungan_KK || '' : '')).join('')}</select></div>
+          <div class="grid-2" style="gap:10px"><select class="select" name="No_KK" aria-label="Keluarga (KK)">${Kk.options(a)}</select>
+          <select class="select" name="Hubungan_KK" aria-label="Hubungan dalam keluarga">${opt("","— Hubungan dalam keluarga —",a&&a.Hubungan_KK||"")}${HUBUNGAN_KK.map(d=>opt(d,d,a&&a.Hubungan_KK||"")).join("")}</select></div>
           <span class="field-help">Pilih keluarga yang sudah ada, atau "KK baru". No. KK & anggota lain bisa diatur di Data Jamaah → Jumlah KK.</span></div>
-        <label class="field"><span class="field-label">Nama wali / orang tua</span><input class="input" name="Nama_Wali" maxlength="120" placeholder="mis. Bpk. Suryanto, atau 'Mandiri'" value="${attr(j ? j.Nama_Wali : '')}"></label>
-        <label class="field"><span class="field-label">No. HP wali / orang tua</span><input class="input" name="No_HP" inputmode="tel" maxlength="16" placeholder="08xxxxxxxxxx" value="${attr(j ? j.No_HP : '')}"></label>
-        <label class="field span-2" id="hpJmField" ${j && JENJANG_HP.includes(j.Jenjang) ? '' : 'hidden'}><span class="field-label"><i class="bi bi-phone"></i> No. HP / WhatsApp jamaah</span><input class="input" name="No_HP_Jamaah" inputmode="tel" maxlength="16" placeholder="08xxxxxxxxxx" value="${attr(j ? (j.No_HP_Jamaah || '') : '')}"><span class="field-help">Untuk jenjang Pra Remaja, Remaja, Usia Nikah & Dewasa (nomor pribadi jamaah).</span></label>
-        <label class="field span-2"><span class="field-label">Alamat</span><textarea class="textarea" name="Alamat" maxlength="300" rows="2">${esc(j ? j.Alamat : '')}</textarea></label>
+        <label class="field"><span class="field-label">Nama wali / orang tua</span><input class="input" name="Nama_Wali" maxlength="120" placeholder="mis. Bpk. Suryanto, atau 'Mandiri'" value="${attr(a?a.Nama_Wali:"")}"></label>
+        <label class="field"><span class="field-label">No. HP wali / orang tua</span><input class="input" name="No_HP" inputmode="tel" maxlength="16" placeholder="08xxxxxxxxxx" value="${attr(a?a.No_HP:"")}"></label>
+        <label class="field span-2" id="hpJmField" ${a&&JENJANG_HP.includes(a.Jenjang)?"":"hidden"}><span class="field-label"><i class="bi bi-phone"></i> No. HP / WhatsApp jamaah</span><input class="input" name="No_HP_Jamaah" inputmode="tel" maxlength="16" placeholder="08xxxxxxxxxx" value="${attr(a&&a.No_HP_Jamaah||"")}"><span class="field-help">Untuk jenjang Pra Remaja, Remaja, Usia Nikah & Dewasa (nomor pribadi jamaah).</span></label>
+        <label class="field span-2"><span class="field-label">Alamat</span><textarea class="textarea" name="Alamat" maxlength="300" rows="2">${esc(a?a.Alamat:"")}</textarea></label>
         <div id="jmErr" class="form-error span-2" hidden></div>
-      </form>`,
-      foot: `<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="jmSave"><i class="bi bi-check2"></i> Simpan</button>`
-    });
-    const form = $('#jmForm', m.el);
-    let fotoData = null;
-    const preview = () => {
-      const manual = $('#jjManual', m.el).checked;
-      $('#jjSelect', m.el).hidden = !manual;
-      const jj = manual ? $('#jjSelect', m.el).value : computeJenjang(form.Tanggal_Lahir.value, S.d.settings.usia);
-      const a = D.age(form.Tanggal_Lahir.value);
-      $('#jjPreview', m.el).innerHTML = jj ? jjBadge(jj) + (a !== null && !isNaN(a) ? ` <span class="tiny muted">${a} tahun</span>` : '') : '<span class="muted small">Otomatis dari tanggal lahir</span>';
-      $('#kelasField', m.el).hidden = jj !== 'Caberawit';
-      $('#hpJmField', m.el).hidden = !JENJANG_HP.includes(jj);
-    };
-    form.Tanggal_Lahir.addEventListener('input', preview);
-    DpkPick.init(m.el);
-    $('#jjManual', m.el).addEventListener('change', preview);
-    $('#jjSelect', m.el).addEventListener('change', preview);
-    $('#fFoto', m.el).addEventListener('change', async e => {
-      const file = e.target.files[0]; if (!file) return;
-      try { fotoData = await UI.compressImage(file); $('#fotoPrev', m.el).innerHTML = `<span class="avatar lg"><img src="${fotoData}" alt=""></span>`; } catch (ex) { UI.toast(ex.message, 'bad'); }
-    });
-    $('#jmSave', m.el).onclick = () => {
-      const fd = Object.fromEntries(new FormData(form).entries());
-      const err = $('#jmErr', m.el);
-      $$('.invalid', form).forEach(x => x.classList.remove('invalid'));
-      const bad = [];
-      if (!fd.Nama_Lengkap.trim()) bad.push(['Nama_Lengkap', 'Nama lengkap wajib diisi.']);
-      if (!fd.Jenis_Kelamin) bad.push(['Jenis_Kelamin', 'Pilih jenis kelamin.']);
-      if (!fd.Tanggal_Lahir || fd.Tanggal_Lahir > D.today()) bad.push(['Tanggal_Lahir', 'Tanggal lahir tidak valid.']);
-      if (fd.No_HP && !/^\+?\d{8,15}$/.test(fd.No_HP.replace(/[\s-]/g, ''))) bad.push(['No_HP', 'Nomor HP wali harus 8–15 digit.']);
-      if (!$('#hpJmField', m.el).hidden && fd.No_HP_Jamaah && !/^\+?\d{8,15}$/.test(fd.No_HP_Jamaah.replace(/[\s-]/g, ''))) bad.push(['No_HP_Jamaah', 'Nomor HP jamaah harus 8–15 digit.']);
-      if (bad.length) { bad.forEach(([n]) => form[n] && form[n].classList.add('invalid')); err.textContent = bad.map(b => b[1]).join(' '); err.hidden = false; form[bad[0][0]].focus(); return; }
-      const manual = $('#jjManual', m.el).checked;
-      const rec = {
-        ID_Jamaah: j ? j.ID_Jamaah : uid('JM'),
-        Nama_Lengkap: fd.Nama_Lengkap.trim(), Jenis_Kelamin: fd.Jenis_Kelamin, Tanggal_Lahir: fd.Tanggal_Lahir, Tempat_Lahir: (fd.Tempat_Lahir || '').trim(),
-        Jenjang_Manual: manual ? 'Ya' : 'Tidak', Jenjang: manual ? fd.Jenjang : computeJenjang(fd.Tanggal_Lahir, S.d.settings.usia),
-        ID_Kelompok: master ? fd.ID_Kelompok : Store.myKel(), Nama_Wali: fd.Nama_Wali.trim(), No_HP: fd.No_HP.replace(/[\s-]/g, ''), Alamat: fd.Alamat.trim()
-      };
-      rec.No_HP_Jamaah = JENJANG_HP.includes(rec.Jenjang) ? (fd.No_HP_Jamaah || '').replace(/[\s-]/g, '') : '';
-      rec.Kelas = rec.Jenjang === 'Caberawit' ? (fd.Kelas || '') : '';
-      rec.Dapukan = $$('[name=DPK]', m.el).map(x => x.value).join(', ');
-      rec.No_KK = fd.No_KK || ''; rec.Hubungan_KK = rec.No_KK ? (fd.Hubungan_KK || '') : '';
-      const dup = S.d.jamaah.find(x => x.ID_Jamaah !== rec.ID_Jamaah && x.Nama_Lengkap.toLowerCase() === rec.Nama_Lengkap.toLowerCase() && x.Tanggal_Lahir === rec.Tanggal_Lahir);
-      const go = () => {
-        m.close();
-        const prev = S.d.jamaah;
-        const local = Object.assign({ Status_Aktif: 'Aktif', Foto_URL: j ? j.Foto_URL : '', Tanggal_Dibuat: j ? j.Tanggal_Dibuat : new Date().toISOString().slice(0, 19).replace('T', ' ') }, rec);
-        if (fotoData) local.Foto_URL = fotoData; // pratinjau lokal instan
-        App.mutate({
-          apply: () => Store.upsert('jamaah', local, 'ID_Jamaah'),
-          rollback: () => { S.d.jamaah = prev; },
-          call: () => API.run('apiSaveJamaah', rec),
-          okMsg: j ? 'Data jamaah diperbarui.' : 'Jamaah baru ditambahkan.',
-          onSaved: saved => { if (fotoData) saved.Foto_URL = fotoData; Store.upsert('jamaah', saved, 'ID_Jamaah'); },
-          after: saved => {
-            if (!fotoData) return Router.render();
-            S.pending++; UI.sync();
-            API.run('apiUploadFoto', saved.ID_Jamaah, fotoData)
-              .then(r => { Store.upsert('jamaah', r, 'ID_Jamaah'); Store.index(); Store.persist(); Router.render(); })
-              .catch(e => UI.toast('Foto gagal diunggah: ' + e.message, 'bad'))
-              .finally(() => { S.pending--; UI.sync(); });
-          }
-        }).catch(() => {});
-      };
-      if (dup) UI.confirm(`Sudah ada jamaah <b>${esc(dup.Nama_Lengkap)}</b> dengan tanggal lahir sama (${esc(dup.ID_Jamaah)}, ${esc(Store.kelName(dup.ID_Kelompok))}). Tetap simpan?`, { ok: 'Tetap simpan' }).then(ok => ok && go());
-      else go();
-    };
-  },
-
-  /** Cetak ID Card untuk semua jamaah yang tampil sesuai filter saat ini (hanya status Aktif). */
-  async idcards() {
-    const list = Pages.jamaah.filtered().filter(j => j.Status_Aktif === 'Aktif');
-    if (!list.length) { UI.toast('Tidak ada jamaah aktif pada filter ini.', 'warn'); return; }
-    if (list.length > 60 && !(await UI.confirm(`Cetak <b>${list.length}</b> ID Card (${Math.ceil(list.length / 10)} lembar A4)? Saring per jenjang/kelas untuk mencetak sebagian.`, { ok: 'Lanjutkan' }))) return;
-    IdCard.preview(list.map(j => j.ID_Jamaah));
-  },
-  /** Ubah status jamaah: Aktif / Nonaktif / Pindah / Meninggal Dunia (dengan tanggal & keterangan). */
-  toggle(id) {
-    const j = S.idx.jam.get(id);
-    if (!j) return;
-    const cur = STATUS_JM[j.Status_Aktif] ? j.Status_Aktif : 'Nonaktif';
-    const help = { Aktif: 'Jamaah mengikuti pengajian; tampil di absensi dan rekap.', Nonaktif: 'Berhenti sementara / tidak aktif mengikuti pengajian.',
-      Pindah: 'Pindah ke kelompok atau daerah lain. Riwayat tetap tersimpan.', Meninggal: 'Innalillahi wa inna ilaihi raji\'un. Riwayat jamaah tetap tersimpan sebagai arsip.' };
-    const m = UI.modal({ title: 'Ubah Status Jamaah', size: 'md',
-      body: `<div class="row mb-3" style="gap:10px">${avatar(j)}<div><b>${esc(j.Nama_Lengkap)}</b><div class="tiny muted">${esc(j.ID_Jamaah)} · ${esc(j.Jenjang)} · ${esc(Store.kelName(j.ID_Kelompok))}</div></div></div>
+      </form>`,foot:'<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="jmSave"><i class="bi bi-check2"></i> Simpan</button>'}),l=$("#jmForm",s.el);let n=null;const o=()=>{const d=$("#jjManual",s.el).checked;$("#jjSelect",s.el).hidden=!d;const c=d?$("#jjSelect",s.el).value:computeJenjang(l.Tanggal_Lahir.value,S.d.settings.usia),r=D.age(l.Tanggal_Lahir.value);$("#jjPreview",s.el).innerHTML=c?jjBadge(c)+(r!==null&&!isNaN(r)?` <span class="tiny muted">${r} tahun</span>`:""):'<span class="muted small">Otomatis dari tanggal lahir</span>',$("#kelasField",s.el).hidden=c!=="Caberawit",$("#hpJmField",s.el).hidden=!JENJANG_HP.includes(c)};l.Tanggal_Lahir.addEventListener("input",o),DpkPick.init(s.el),$("#jjManual",s.el).addEventListener("change",o),$("#jjSelect",s.el).addEventListener("change",o),$("#fFoto",s.el).addEventListener("change",async d=>{const c=d.target.files[0];if(c)try{n=await UI.compressImage(c),$("#fotoPrev",s.el).innerHTML=`<span class="avatar lg"><img src="${n}" alt=""></span>`}catch(r){UI.toast(r.message,"bad")}}),$("#jmSave",s.el).onclick=()=>{const d=Object.fromEntries(new FormData(l).entries()),c=$("#jmErr",s.el);$$(".invalid",l).forEach(b=>b.classList.remove("invalid"));const r=[];if(d.Nama_Lengkap.trim()||r.push(["Nama_Lengkap","Nama lengkap wajib diisi."]),d.Jenis_Kelamin||r.push(["Jenis_Kelamin","Pilih jenis kelamin."]),(!d.Tanggal_Lahir||d.Tanggal_Lahir>D.today())&&r.push(["Tanggal_Lahir","Tanggal lahir tidak valid."]),d.No_HP&&!/^\+?\d{8,15}$/.test(d.No_HP.replace(/[\s-]/g,""))&&r.push(["No_HP","Nomor HP wali harus 8–15 digit."]),!$("#hpJmField",s.el).hidden&&d.No_HP_Jamaah&&!/^\+?\d{8,15}$/.test(d.No_HP_Jamaah.replace(/[\s-]/g,""))&&r.push(["No_HP_Jamaah","Nomor HP jamaah harus 8–15 digit."]),r.length){r.forEach(([b])=>l[b]&&l[b].classList.add("invalid")),c.textContent=r.map(b=>b[1]).join(" "),c.hidden=!1,l[r[0][0]].focus();return}const p=$("#jjManual",s.el).checked,m={ID_Jamaah:a?a.ID_Jamaah:uid("JM"),Nama_Lengkap:d.Nama_Lengkap.trim(),Jenis_Kelamin:d.Jenis_Kelamin,Tanggal_Lahir:d.Tanggal_Lahir,Tempat_Lahir:(d.Tempat_Lahir||"").trim(),Jenjang_Manual:p?"Ya":"Tidak",Jenjang:p?d.Jenjang:computeJenjang(d.Tanggal_Lahir,S.d.settings.usia),ID_Kelompok:i?d.ID_Kelompok:Store.myKel(),Nama_Wali:d.Nama_Wali.trim(),No_HP:d.No_HP.replace(/[\s-]/g,""),Alamat:d.Alamat.trim()};m.No_HP_Jamaah=JENJANG_HP.includes(m.Jenjang)?(d.No_HP_Jamaah||"").replace(/[\s-]/g,""):"",m.Kelas=m.Jenjang==="Caberawit"&&d.Kelas||"",m.Dapukan=$$("[name=DPK]",s.el).map(b=>b.value).join(", "),m.No_KK=d.No_KK||"",m.Hubungan_KK=m.No_KK&&d.Hubungan_KK||"";const k=S.d.jamaah.find(b=>b.ID_Jamaah!==m.ID_Jamaah&&b.Nama_Lengkap.toLowerCase()===m.Nama_Lengkap.toLowerCase()&&b.Tanggal_Lahir===m.Tanggal_Lahir),u=()=>{s.close();const b=S.d.jamaah,h=Object.assign({Status_Aktif:"Aktif",Foto_URL:a?a.Foto_URL:"",Tanggal_Dibuat:a?a.Tanggal_Dibuat:new Date().toISOString().slice(0,19).replace("T"," ")},m);n&&(h.Foto_URL=n),App.mutate({apply:()=>Store.upsert("jamaah",h,"ID_Jamaah"),rollback:()=>{S.d.jamaah=b},call:()=>API.run("apiSaveJamaah",m),okMsg:a?"Data jamaah diperbarui.":"Jamaah baru ditambahkan.",onSaved:_=>{n&&(_.Foto_URL=n),Store.upsert("jamaah",_,"ID_Jamaah")},after:_=>{if(!n)return Router.render();S.pending++,UI.sync(),API.run("apiUploadFoto",_.ID_Jamaah,n).then(g=>{Store.upsert("jamaah",g,"ID_Jamaah"),Store.index(),Store.persist(),Router.render()}).catch(g=>UI.toast("Foto gagal diunggah: "+g.message,"bad")).finally(()=>{S.pending--,UI.sync()})}}).catch(()=>{})};k?UI.confirm(`Sudah ada jamaah <b>${esc(k.Nama_Lengkap)}</b> dengan tanggal lahir sama (${esc(k.ID_Jamaah)}, ${esc(Store.kelName(k.ID_Kelompok))}). Tetap simpan?`,{ok:"Tetap simpan"}).then(b=>b&&u()):u()}},async idcards(){const e=Pages.jamaah.filtered().filter(a=>a.Status_Aktif==="Aktif");if(!e.length){UI.toast("Tidak ada jamaah aktif pada filter ini.","warn");return}e.length>60&&!await UI.confirm(`Cetak <b>${e.length}</b> ID Card (${Math.ceil(e.length/10)} lembar A4)? Saring per jenjang/kelas untuk mencetak sebagian.`,{ok:"Lanjutkan"})||IdCard.preview(e.map(a=>a.ID_Jamaah))},toggle(e){const a=S.idx.jam.get(e);if(!a)return;const i=STATUS_JM[a.Status_Aktif]?a.Status_Aktif:"Nonaktif",t={Aktif:"Jamaah mengikuti pengajian; tampil di absensi dan rekap.",Nonaktif:"Berhenti sementara / tidak aktif mengikuti pengajian.",Pindah:"Pindah ke kelompok atau daerah lain. Riwayat tetap tersimpan.",Meninggal:"Innalillahi wa inna ilaihi raji'un. Riwayat jamaah tetap tersimpan sebagai arsip."},s=UI.modal({title:"Ubah Status Jamaah",size:"md",body:`<div class="row mb-3" style="gap:10px">${avatar(a)}<div><b>${esc(a.Nama_Lengkap)}</b><div class="tiny muted">${esc(a.ID_Jamaah)} · ${esc(a.Jenjang)} · ${esc(Store.kelName(a.ID_Kelompok))}</div></div></div>
         <form id="stForm" class="form-grid" autocomplete="off">
-          <div class="st-opts">${Object.keys(STATUS_JM).map(s => `<label class="st-opt"><input type="radio" name="st" value="${s}" ${s === cur ? 'checked' : ''}><span><i class="bi ${STATUS_JM[s][2]}"></i> <b>${STATUS_JM[s][0]}</b><span class="tiny muted">${help[s]}</span></span></label>`).join('')}</div>
+          <div class="st-opts">${Object.keys(STATUS_JM).map(o=>`<label class="st-opt"><input type="radio" name="st" value="${o}" ${o===i?"checked":""}><span><i class="bi ${STATUS_JM[o][2]}"></i> <b>${STATUS_JM[o][0]}</b><span class="tiny muted">${t[o]}</span></span></label>`).join("")}</div>
           <div id="stExtra" class="form-grid two">
-            <label class="field"><span class="field-label" id="stTglLbl">Tanggal</span><input class="input" type="date" name="Tanggal" max="${D.today()}" value="${attr(cur !== 'Aktif' && j.Tanggal_Status ? j.Tanggal_Status : D.today())}"></label>
-            <label class="field"><span class="field-label" id="stKetLbl">Keterangan</span><input class="input" name="Keterangan" maxlength="200" value="${attr(cur !== 'Aktif' ? (j.Keterangan_Status || '') : '')}"></label>
+            <label class="field"><span class="field-label" id="stTglLbl">Tanggal</span><input class="input" type="date" name="Tanggal" max="${D.today()}" value="${attr(i!=="Aktif"&&a.Tanggal_Status?a.Tanggal_Status:D.today())}"></label>
+            <label class="field"><span class="field-label" id="stKetLbl">Keterangan</span><input class="input" name="Keterangan" maxlength="200" value="${attr(i!=="Aktif"&&a.Keterangan_Status||"")}"></label>
           </div>
           <div id="stErr" class="form-error" hidden></div>
-        </form>`,
-      foot: `<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="stGo"><i class="bi bi-check2"></i> Simpan Status</button>` });
-    const f = $('#stForm', m.el);
-    const upd = () => {
-      const s = f.st.value;
-      $('#stExtra', m.el).hidden = s === 'Aktif';
-      $('#stTglLbl', m.el).textContent = s === 'Pindah' ? 'Tanggal pindah' : s === 'Meninggal' ? 'Tanggal wafat' : 'Sejak tanggal';
-      $('#stKetLbl', m.el).textContent = s === 'Pindah' ? 'Pindah ke (kelompok / kota)' : 'Keterangan';
-      f.Keterangan.placeholder = s === 'Pindah' ? 'mis. Kelompok Al-Ikhlas, Pontianak' : s === 'Meninggal' ? 'opsional' : 'mis. merantau, sakit lama';
-    };
-    $$('[name=st]', f).forEach(r => { r.onchange = upd; }); upd();
-    $('#stGo', m.el).onclick = () => {
-      const to = f.st.value, info = { Tanggal: f.Tanggal.value, Keterangan: f.Keterangan.value.trim() }, e = $('#stErr', m.el);
-      if (to !== 'Aktif' && info.Tanggal > D.today()) { e.textContent = 'Tanggal tidak boleh di masa depan.'; e.hidden = false; return; }
-      if (to === 'Pindah' && !info.Keterangan) { e.textContent = 'Isi tujuan pindah (kelompok atau kota).'; e.hidden = false; f.Keterangan.focus(); return; }
-      m.close();
-      if (to === cur && to === 'Aktif') return;
-      const prev = S.d.jamaah;
-      const patch = { ID_Jamaah: id, Status_Aktif: to, Tanggal_Status: to === 'Aktif' ? '' : (info.Tanggal || D.today()), Keterangan_Status: to === 'Aktif' ? '' : info.Keterangan };
-      App.mutate({
-        apply: () => Store.upsert('jamaah', patch, 'ID_Jamaah'),
-        rollback: () => { S.d.jamaah = prev; },
-        call: () => API.run('apiSetJamaahStatus', id, to, info),
-        okMsg: `Status ${j.Nama_Lengkap}: ${STATUS_JM[to][0]}.`
-      }).catch(() => {});
-    };
-  },
-
-  async remove(id) {
-    const j = S.idx.jam.get(id);
-    if (!j) return;
-    if (!(await UI.confirm(`Hapus permanen <b>${esc(j.Nama_Lengkap)}</b>? Seluruh riwayat absensi dan capaiannya ikut terhapus dan tidak bisa dikembalikan. Jika hanya berhenti ikut, pindah, atau wafat, gunakan <b>Ubah Status</b> agar riwayatnya tetap tersimpan.`, { ok: 'Hapus Permanen', danger: true }))) return;
-    const pj = S.d.jamaah, pa = S.d.absensi, pc = S.d.capaian;
-    App.mutate({
-      apply: () => { S.d.jamaah = pj.filter(x => x.ID_Jamaah !== id); S.d.absensi = pa.filter(a => a[1] !== id); S.d.capaian = pc.filter(c => c[0] !== id); },
-      rollback: () => { S.d.jamaah = pj; S.d.absensi = pa; S.d.capaian = pc; },
-      call: () => API.run('apiDeleteJamaah', id),
-      okMsg: `${j.Nama_Lengkap} dihapus.`
-    }).catch(() => {});
-  },
-
-  profile(id) {
-    const j = S.idx.jam.get(id);
-    if (!j) return;
-    const att = Stats.jamAttendance(id), last = Stats.jamAttendance(id, 8);
-    const pr = j.Jenjang !== 'Dewasa' ? Stats.jamProgress(j) : null;
-    const hist = (S.idx.absJam.get(id) || []).map(r => ({ s: r.s, k: S.idx.keg.get(r.keg) })).filter(r => r.k).sort((a, b) => b.k.Tanggal.localeCompare(a.k.Tanggal)).slice(0, 8);
-    const cls = { H: 'b-ok', I: 'b-warn', S: 'b-warn', A: 'b-bad' };
-    UI.modal({
-      title: 'Profil Jamaah', size: 'lg',
-      body: `<div class="row" style="gap:16px;align-items:flex-start">${avatar(j, 'lg')}<div class="grow"><div class="row-wrap"><h3 style="font-size:20px">${esc(j.Nama_Lengkap)}</h3>${jkBadge(j.Jenis_Kelamin)}${jjBadge(j.Jenjang)}${kelasBadge(j.Kelas)}${j.Status_Aktif !== 'Aktif' ? statusBadge(j) : ''}${j.Dapukan ? dpkBadges(j.Dapukan) : ''}</div>
-          <div class="meta-row mt-1"><span class="mono">${esc(j.ID_Jamaah)}</span><span><i class="bi bi-people"></i> ${esc(Store.kelName(j.ID_Kelompok))}</span><span><i class="bi bi-cake2"></i> ${j.Tempat_Lahir ? esc(j.Tempat_Lahir) + ', ' : ''}${D.long(j.Tanggal_Lahir)} (${D.age(j.Tanggal_Lahir)} th)</span></div>
-          <div class="meta-row mt-1">${j.No_HP_Jamaah ? `<span title="No. HP jamaah"><i class="bi bi-phone"></i> ${waNum(j.No_HP_Jamaah) ? `<a href="${attr(waLink(j.No_HP_Jamaah, "Assalamu'alaikum " + j.Nama_Lengkap + ', '))}" target="_blank" rel="noopener">${esc(j.No_HP_Jamaah)}</a>` : esc(j.No_HP_Jamaah)}</span>` : ''}<span><i class="bi bi-person"></i> ${esc(j.Nama_Wali || '–')}</span><span title="No. HP wali"><i class="bi bi-telephone"></i> ${esc(j.No_HP || '–')}</span><span><i class="bi bi-house"></i> ${esc(j.Alamat || '–')}</span></div></div></div>
+        </form>`,foot:'<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="stGo"><i class="bi bi-check2"></i> Simpan Status</button>'}),l=$("#stForm",s.el),n=()=>{const o=l.st.value;$("#stExtra",s.el).hidden=o==="Aktif",$("#stTglLbl",s.el).textContent=o==="Pindah"?"Tanggal pindah":o==="Meninggal"?"Tanggal wafat":"Sejak tanggal",$("#stKetLbl",s.el).textContent=o==="Pindah"?"Pindah ke (kelompok / kota)":"Keterangan",l.Keterangan.placeholder=o==="Pindah"?"mis. Kelompok Al-Ikhlas, Pontianak":o==="Meninggal"?"opsional":"mis. merantau, sakit lama"};$$("[name=st]",l).forEach(o=>{o.onchange=n}),n(),$("#stGo",s.el).onclick=()=>{const o=l.st.value,d={Tanggal:l.Tanggal.value,Keterangan:l.Keterangan.value.trim()},c=$("#stErr",s.el);if(o!=="Aktif"&&d.Tanggal>D.today()){c.textContent="Tanggal tidak boleh di masa depan.",c.hidden=!1;return}if(o==="Pindah"&&!d.Keterangan){c.textContent="Isi tujuan pindah (kelompok atau kota).",c.hidden=!1,l.Keterangan.focus();return}if(s.close(),o===i&&o==="Aktif")return;const r=S.d.jamaah,p={ID_Jamaah:e,Status_Aktif:o,Tanggal_Status:o==="Aktif"?"":d.Tanggal||D.today(),Keterangan_Status:o==="Aktif"?"":d.Keterangan};App.mutate({apply:()=>Store.upsert("jamaah",p,"ID_Jamaah"),rollback:()=>{S.d.jamaah=r},call:()=>API.run("apiSetJamaahStatus",e,o,d),okMsg:`Status ${a.Nama_Lengkap}: ${STATUS_JM[o][0]}.`}).catch(()=>{})}},async remove(e){const a=S.idx.jam.get(e);if(!a||!await UI.confirm(`Hapus permanen <b>${esc(a.Nama_Lengkap)}</b>? Seluruh riwayat absensi dan capaiannya ikut terhapus dan tidak bisa dikembalikan. Jika hanya berhenti ikut, pindah, atau wafat, gunakan <b>Ubah Status</b> agar riwayatnya tetap tersimpan.`,{ok:"Hapus Permanen",danger:!0}))return;const i=S.d.jamaah,t=S.d.absensi,s=S.d.capaian;App.mutate({apply:()=>{S.d.jamaah=i.filter(l=>l.ID_Jamaah!==e),S.d.absensi=t.filter(l=>l[1]!==e),S.d.capaian=s.filter(l=>l[0]!==e)},rollback:()=>{S.d.jamaah=i,S.d.absensi=t,S.d.capaian=s},call:()=>API.run("apiDeleteJamaah",e),okMsg:`${a.Nama_Lengkap} dihapus.`}).catch(()=>{})},profile(e){const a=S.idx.jam.get(e);if(!a)return;const i=Stats.jamAttendance(e),t=Stats.jamAttendance(e,8),s=a.Jenjang!=="Dewasa"?Stats.jamProgress(a):null,l=(S.idx.absJam.get(e)||[]).map(o=>({s:o.s,k:S.idx.keg.get(o.keg)})).filter(o=>o.k).sort((o,d)=>d.k.Tanggal.localeCompare(o.k.Tanggal)).slice(0,8),n={H:"b-ok",I:"b-warn",S:"b-warn",A:"b-bad"};UI.modal({title:"Profil Jamaah",size:"lg",body:`<div class="row" style="gap:16px;align-items:flex-start">${avatar(a,"lg")}<div class="grow"><div class="row-wrap"><h3 style="font-size:20px">${esc(a.Nama_Lengkap)}</h3>${jkBadge(a.Jenis_Kelamin)}${jjBadge(a.Jenjang)}${kelasBadge(a.Kelas)}${a.Status_Aktif!=="Aktif"?statusBadge(a):""}${a.Dapukan?dpkBadges(a.Dapukan):""}</div>
+          <div class="meta-row mt-1"><span class="mono">${esc(a.ID_Jamaah)}</span><span><i class="bi bi-people"></i> ${esc(Store.kelName(a.ID_Kelompok))}</span><span><i class="bi bi-cake2"></i> ${a.Tempat_Lahir?esc(a.Tempat_Lahir)+", ":""}${D.long(a.Tanggal_Lahir)} (${D.age(a.Tanggal_Lahir)} th)</span></div>
+          <div class="meta-row mt-1">${a.No_HP_Jamaah?`<span title="No. HP jamaah"><i class="bi bi-phone"></i> ${waNum(a.No_HP_Jamaah)?`<a href="${attr(waLink(a.No_HP_Jamaah,"Assalamu'alaikum "+a.Nama_Lengkap+", "))}" target="_blank" rel="noopener">${esc(a.No_HP_Jamaah)}</a>`:esc(a.No_HP_Jamaah)}</span>`:""}<span><i class="bi bi-person"></i> ${esc(a.Nama_Wali||"–")}</span><span title="No. HP wali"><i class="bi bi-telephone"></i> ${esc(a.No_HP||"–")}</span><span><i class="bi bi-house"></i> ${esc(a.Alamat||"–")}</span></div></div></div>
         <div class="kv mt-3">
-          <div>Kehadiran ${esc(Store.absLabel())}<b class="ok">${att.total ? att.pct + '%' : '–'}</b></div>
-          <div>Hadir / sesi<b>${att.h} / ${att.total}</b></div>
-          <div>8 sesi terakhir<b>${last.total ? last.pct + '%' : '–'}</b></div>
-          ${pr ? `<div>Target tercapai<b class="ok">${pr.done} / ${pr.total} (${pr.pct}%)</b></div>` : '<div>Kurikulum<b>Kajian tematik</b></div>'}
+          <div>Kehadiran ${esc(Store.absLabel())}<b class="ok">${i.total?i.pct+"%":"–"}</b></div>
+          <div>Hadir / sesi<b>${i.h} / ${i.total}</b></div>
+          <div>8 sesi terakhir<b>${t.total?t.pct+"%":"–"}</b></div>
+          ${s?`<div>Target tercapai<b class="ok">${s.done} / ${s.total} (${s.pct}%)</b></div>`:"<div>Kurikulum<b>Kajian tematik</b></div>"}
         </div>
-        ${last.alpaStreak >= 2 ? `<div class="lock-banner mt-3" style="background:var(--bad-bg);color:var(--bad-text)"><i class="bi bi-exclamation-triangle"></i> Alpa ${last.alpaStreak} sesi berturut-turut — disarankan menghubungi wali.</div>` : ''}
+        ${t.alpaStreak>=2?`<div class="lock-banner mt-3" style="background:var(--bad-bg);color:var(--bad-text)"><i class="bi bi-exclamation-triangle"></i> Alpa ${t.alpaStreak} sesi berturut-turut — disarankan menghubungi wali.</div>`:""}
         <div class="card-title mt-4 mb-2" style="font-size:15px">Riwayat Kehadiran Terakhir</div>
-        ${hist.length ? `<div class="list">${hist.map(h => `<div class="list-item"><span class="badge ${cls[h.s]}" style="min-width:58px;justify-content:center">${ST_LABEL[h.s]}</span><div class="grow"><div class="cell-strong small">${esc(h.k.Nama_Kegiatan)}</div><div class="cell-sub">${D.day(h.k.Tanggal)}, ${D.short(h.k.Tanggal)} · ${esc(h.k.Waktu_Mulai)}</div></div></div>`).join('')}</div>` : emptyState('bi-calendar', 'Belum ada riwayat kehadiran.')}`,
-      foot: `${pr ? `<button class="btn btn-light" onclick="Pages.capaian.rapor('${id}')"><i class="bi bi-printer"></i> Cetak Rapor</button><button class="btn btn-soft" data-close onclick="Pages.capaian.edit('${id}')"><i class="bi bi-award"></i> Update Capaian</button>` : ''}
-        <button class="btn btn-primary no-guru" data-close onclick="Pages.jamaah.form('${id}')"><i class="bi bi-pencil"></i> Ubah Data</button>`
-    });
-  },
-
-  exportXlsx() {
-    const rows = Pages.jamaah.filtered().map(j => ({
-      'ID Jamaah': j.ID_Jamaah, 'Nama Lengkap': j.Nama_Lengkap, 'Jenis Kelamin': jkLabel(j.Jenis_Kelamin), 'Tempat Lahir': j.Tempat_Lahir || '', 'Tanggal Lahir': j.Tanggal_Lahir, 'Umur': D.age(j.Tanggal_Lahir),
-      'Jenjang': j.Jenjang, 'Kelas': j.Kelas || '', 'Dapukan': j.Dapukan || '', 'Kelompok': Store.kelName(j.ID_Kelompok), 'No HP Jamaah': j.No_HP_Jamaah || '', 'Nama Wali': j.Nama_Wali, 'No HP Wali': j.No_HP, 'Alamat': j.Alamat, 'Status': (STATUS_JM[j.Status_Aktif] || [j.Status_Aktif])[0], 'Tanggal Status': j.Tanggal_Status || '', 'Keterangan Status': j.Keterangan_Status || '',
-      'Kehadiran (%)': Stats.jamAttendance(j.ID_Jamaah).pct, 'No KK': Kk.nomor(j.No_KK), 'Hubungan KK': j.Hubungan_KK || ''
-    }));
-    const kk = [];
-    Kk.groups(Pages.jamaah.filtered()).forEach((mem, key) => { const kp = Kk.kepala(mem); Kk.urut(mem).forEach(j => kk.push({ 'No KK': Kk.nomor(key) || '(belum diisi)', 'Kepala Keluarga': kp.Nama_Lengkap,
-      'Nama Anggota': j.Nama_Lengkap, 'Hubungan': j.Hubungan_KK || '', 'Jenis Kelamin': jkLabel(j.Jenis_Kelamin), 'Tanggal Lahir': j.Tanggal_Lahir, 'Umur': D.age(j.Tanggal_Lahir), 'Jenjang': j.Jenjang, 'Kelompok': Store.kelName(j.ID_Kelompok), 'Alamat': kp.Alamat || '' })); });
-    Excel.export('Data_Jamaah_' + Store.scopeLabel().replace(/\W+/g, '_') + '_' + D.today(), [{ name: 'Data Jamaah', rows }].concat(kk.length ? [{ name: 'Per KK', rows: kk }] : []));
-  }
-};
-
-/* ───────────────────────── PASANG APLIKASI (PWA) ───────────────────────── */
-const Pasang = {
-  evt: null,
-  standalone() { try { return matchMedia('(display-mode: standalone)').matches || navigator.standalone === true; } catch (e) { return false; } },
-  ios() { return /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1); },
-  /** Tombol tampil bila aplikasi belum terpasang dan browser mendukung (Android/Chrome: prompt; iPhone: petunjuk). */
-  refresh() {
-    const ok = !Pasang.standalone() && (Pasang.evt || Pasang.ios() || /android/i.test(navigator.userAgent));
-    $$('.pasang-btn').forEach(b => { b.hidden = !ok; });
-  },
-  async klik() {
-    if (Pasang.evt) {
-      const e = Pasang.evt; Pasang.evt = null;
-      e.prompt();
-      try { const r = await e.userChoice; if (r && r.outcome === 'accepted') UI.toast('Ayo Ngaji sedang dipasang di perangkat Anda.', 'ok'); } catch (x) { /* abaikan */ }
-      Pasang.refresh(); return;
-    }
-    const ios = Pasang.ios();
-    UI.modal({ title: 'Pasang Ayo Ngaji di HP', size: 'sm',
-      body: ios ? `<ol class="steps-list"><li>Buka halaman ini di <b>Safari</b>.</li><li class="mt-2">Ketuk tombol <b>Bagikan</b> <i class="bi bi-box-arrow-up"></i> di bawah layar.</li><li class="mt-2">Pilih <b>Tambah ke Layar Utama</b> (Add to Home Screen), lalu <b>Tambah</b>.</li></ol>`
-        : `<ol class="steps-list"><li>Buka halaman ini di <b>Google Chrome</b>.</li><li class="mt-2">Ketuk menu <b>⋮</b> di kanan atas.</li><li class="mt-2">Pilih <b>Instal aplikasi</b> atau <b>Tambahkan ke layar utama</b>, lalu <b>Instal</b>.</li></ol>`,
-      foot: '<button class="btn btn-primary" data-close>Mengerti</button>' });
-  },
-  init() {
-    window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); Pasang.evt = e; Pasang.refresh(); });
-    window.addEventListener('appinstalled', () => { Pasang.evt = null; Pasang.refresh(); UI.toast('Ayo Ngaji berhasil dipasang. Buka dari layar utama HP Anda.', 'ok'); });
-    Pasang.refresh();
-  }
-};
-Pasang.init();
-
-/* ───────────────────────── LAMPIRAN FILE (materi & target) ───────────────────────── */
-const Lampiran = {
-  MAKS: 5, MB: 25,
-  EXT: ['pdf', 'doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx', 'txt', 'jpg', 'jpeg', 'png', 'webp', 'mp3', 'm4a', 'mp4'],
-  list(v) { try { const a = JSON.parse(v || '[]'); return Array.isArray(a) ? a : []; } catch (e) { return []; } },
-  icon(n) {
-    const e = (String(n).match(/\.([a-z0-9]+)$/i) || [])[1] || '';
-    return ({ pdf: 'bi-file-earmark-pdf', doc: 'bi-file-earmark-word', docx: 'bi-file-earmark-word', ppt: 'bi-file-earmark-slides', pptx: 'bi-file-earmark-slides', xls: 'bi-file-earmark-excel', xlsx: 'bi-file-earmark-excel',
-      jpg: 'bi-file-earmark-image', jpeg: 'bi-file-earmark-image', png: 'bi-file-earmark-image', webp: 'bi-file-earmark-image', mp3: 'bi-file-earmark-music', m4a: 'bi-file-earmark-music', mp4: 'bi-file-earmark-play' })[e.toLowerCase()] || 'bi-file-earmark';
-  },
-  size(b) { b = Number(b) || 0; return b >= 1048576 ? (b / 1048576).toFixed(1).replace('.', ',') + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB'; },
-  /** Daftar tautan lampiran (untuk semua yang melihat materi/target). */
-  chips(v) {
-    const l = Lampiran.list(v);
-    return l.length ? `<div class="lamp-chips">${l.map(f => `<a class="lamp-chip" href="${attr(f.u)}" target="_blank" rel="noopener" title="Buka ${attr(f.n)}"><i class="bi ${Lampiran.icon(f.n)}"></i><span>${esc(f.n)}</span></a>`).join('')}</div>` : '';
-  },
-  row(jenis, id) { return jenis === 'materi' ? S.idx.mat.get(id) : S.idx.tgt.get(id); },
-  apply(jenis, id, json) {
-    if (jenis === 'materi') Store.upsert('materi', { ID_Materi: id, Lampiran: json }, 'ID_Materi');
-    else Store.upsert('target', { ID_Target: id, Lampiran: json }, 'ID_Target');
-    Store.index(); Store.persist();
-  },
-  /** Kelola lampiran satu materi/target: lihat, unggah (maks. 5 file @10 MB), hapus. */
-  open(jenis, id) {
-    const r = Lampiran.row(jenis, id);
-    if (!r) return;
-    const judul = jenis === 'materi' ? r.Nama_Materi : r.Deskripsi_Target;
-    const m = UI.modal({
-      title: 'Lampiran ' + (jenis === 'materi' ? 'Materi' : 'Target'), size: 'lg',
-      body: `<div class="muted small mb-3"><b>${esc(judul)}</b></div><div id="lampBody"></div>
+        ${l.length?`<div class="list">${l.map(o=>`<div class="list-item"><span class="badge ${n[o.s]}" style="min-width:58px;justify-content:center">${ST_LABEL[o.s]}</span><div class="grow"><div class="cell-strong small">${esc(o.k.Nama_Kegiatan)}</div><div class="cell-sub">${D.day(o.k.Tanggal)}, ${D.short(o.k.Tanggal)} · ${esc(o.k.Waktu_Mulai)}</div></div></div>`).join("")}</div>`:emptyState("bi-calendar","Belum ada riwayat kehadiran.")}`,foot:`${s?`<button class="btn btn-light" onclick="Pages.capaian.rapor('${e}')"><i class="bi bi-printer"></i> Cetak Rapor</button><button class="btn btn-soft" data-close onclick="Pages.capaian.edit('${e}')"><i class="bi bi-award"></i> Update Capaian</button>`:""}
+        <button class="btn btn-primary no-guru" data-close onclick="Pages.jamaah.form('${e}')"><i class="bi bi-pencil"></i> Ubah Data</button>`})},exportXlsx(){const e=Pages.jamaah.filtered().map(i=>({"ID Jamaah":i.ID_Jamaah,"Nama Lengkap":i.Nama_Lengkap,"Jenis Kelamin":jkLabel(i.Jenis_Kelamin),"Tempat Lahir":i.Tempat_Lahir||"","Tanggal Lahir":i.Tanggal_Lahir,Umur:D.age(i.Tanggal_Lahir),Jenjang:i.Jenjang,Kelas:i.Kelas||"",Dapukan:i.Dapukan||"",Kelompok:Store.kelName(i.ID_Kelompok),"No HP Jamaah":i.No_HP_Jamaah||"","Nama Wali":i.Nama_Wali,"No HP Wali":i.No_HP,Alamat:i.Alamat,Status:(STATUS_JM[i.Status_Aktif]||[i.Status_Aktif])[0],"Tanggal Status":i.Tanggal_Status||"","Keterangan Status":i.Keterangan_Status||"","Kehadiran (%)":Stats.jamAttendance(i.ID_Jamaah).pct,"No KK":Kk.nomor(i.No_KK),"Hubungan KK":i.Hubungan_KK||""})),a=[];Kk.groups(Pages.jamaah.filtered()).forEach((i,t)=>{const s=Kk.kepala(i);Kk.urut(i).forEach(l=>a.push({"No KK":Kk.nomor(t)||"(belum diisi)","Kepala Keluarga":s.Nama_Lengkap,"Nama Anggota":l.Nama_Lengkap,Hubungan:l.Hubungan_KK||"","Jenis Kelamin":jkLabel(l.Jenis_Kelamin),"Tanggal Lahir":l.Tanggal_Lahir,Umur:D.age(l.Tanggal_Lahir),Jenjang:l.Jenjang,Kelompok:Store.kelName(l.ID_Kelompok),Alamat:s.Alamat||""}))}),Excel.export("Data_Jamaah_"+Store.scopeLabel().replace(/\W+/g,"_")+"_"+D.today(),[{name:"Data Jamaah",rows:e}].concat(a.length?[{name:"Per KK",rows:a}]:[]))}};const Pasang={evt:null,standalone(){try{return matchMedia("(display-mode: standalone)").matches||navigator.standalone===!0}catch{return!1}},ios(){return/iphone|ipad|ipod/i.test(navigator.userAgent)||navigator.platform==="MacIntel"&&navigator.maxTouchPoints>1},refresh(){const e=!Pasang.standalone()&&(Pasang.evt||Pasang.ios()||/android/i.test(navigator.userAgent));$$(".pasang-btn").forEach(a=>{a.hidden=!e})},async klik(){if(Pasang.evt){const a=Pasang.evt;Pasang.evt=null,a.prompt();try{const i=await a.userChoice;i&&i.outcome==="accepted"&&UI.toast("Ayo Ngaji sedang dipasang di perangkat Anda.","ok")}catch{}Pasang.refresh();return}const e=Pasang.ios();UI.modal({title:"Pasang Ayo Ngaji di HP",size:"sm",body:e?'<ol class="steps-list"><li>Buka halaman ini di <b>Safari</b>.</li><li class="mt-2">Ketuk tombol <b>Bagikan</b> <i class="bi bi-box-arrow-up"></i> di bawah layar.</li><li class="mt-2">Pilih <b>Tambah ke Layar Utama</b> (Add to Home Screen), lalu <b>Tambah</b>.</li></ol>':'<ol class="steps-list"><li>Buka halaman ini di <b>Google Chrome</b>.</li><li class="mt-2">Ketuk menu <b>⋮</b> di kanan atas.</li><li class="mt-2">Pilih <b>Instal aplikasi</b> atau <b>Tambahkan ke layar utama</b>, lalu <b>Instal</b>.</li></ol>',foot:'<button class="btn btn-primary" data-close>Mengerti</button>'})},init(){window.addEventListener("beforeinstallprompt",e=>{e.preventDefault(),Pasang.evt=e,Pasang.refresh()}),window.addEventListener("appinstalled",()=>{Pasang.evt=null,Pasang.refresh(),UI.toast("Ayo Ngaji berhasil dipasang. Buka dari layar utama HP Anda.","ok")}),Pasang.refresh()}};Pasang.init();const Lampiran={MAKS:5,MB:25,EXT:["pdf","doc","docx","ppt","pptx","xls","xlsx","txt","jpg","jpeg","png","webp","mp3","m4a","mp4"],list(e){try{const a=JSON.parse(e||"[]");return Array.isArray(a)?a:[]}catch{return[]}},icon(e){const a=(String(e).match(/\.([a-z0-9]+)$/i)||[])[1]||"";return{pdf:"bi-file-earmark-pdf",doc:"bi-file-earmark-word",docx:"bi-file-earmark-word",ppt:"bi-file-earmark-slides",pptx:"bi-file-earmark-slides",xls:"bi-file-earmark-excel",xlsx:"bi-file-earmark-excel",jpg:"bi-file-earmark-image",jpeg:"bi-file-earmark-image",png:"bi-file-earmark-image",webp:"bi-file-earmark-image",mp3:"bi-file-earmark-music",m4a:"bi-file-earmark-music",mp4:"bi-file-earmark-play"}[a.toLowerCase()]||"bi-file-earmark"},size(e){return e=Number(e)||0,e>=1048576?(e/1048576).toFixed(1).replace(".",",")+" MB":Math.max(1,Math.round(e/1024))+" KB"},chips(e){const a=Lampiran.list(e);return a.length?`<div class="lamp-chips">${a.map(i=>`<a class="lamp-chip" href="${attr(i.u)}" target="_blank" rel="noopener" title="Buka ${attr(i.n)}"><i class="bi ${Lampiran.icon(i.n)}"></i><span>${esc(i.n)}</span></a>`).join("")}</div>`:""},row(e,a){return e==="materi"?S.idx.mat.get(a):S.idx.tgt.get(a)},apply(e,a,i){e==="materi"?Store.upsert("materi",{ID_Materi:a,Lampiran:i},"ID_Materi"):Store.upsert("target",{ID_Target:a,Lampiran:i},"ID_Target"),Store.index(),Store.persist()},open(e,a){const i=Lampiran.row(e,a);if(!i)return;const t=e==="materi"?i.Nama_Materi:i.Deskripsi_Target,s=UI.modal({title:"Lampiran "+(e==="materi"?"Materi":"Target"),size:"lg",body:`<div class="muted small mb-3"><b>${esc(t)}</b></div><div id="lampBody"></div>
         <label class="lamp-drop mt-3" id="lampDrop"><i class="bi bi-cloud-arrow-up"></i><div><b>Pilih file untuk diunggah</b><div class="tiny muted">PDF, JPG/PNG, Excel, Word, PowerPoint, MP3/MP4 · maks. ${Lampiran.MB} MB per file · maks. ${Lampiran.MAKS} file</div></div>
-          <input type="file" id="lampFile" multiple hidden accept="${Lampiran.EXT.map(e => '.' + e).join(',')}"></label>
+          <input type="file" id="lampFile" multiple hidden accept="${Lampiran.EXT.map(o=>"."+o).join(",")}"></label>
         <div id="lampProg" class="mt-2"></div>
-        <p class="tiny muted mt-2"><i class="bi bi-google"></i> File disimpan di folder Drive <b>Ayo Ngaji › Bahan Ajar</b> dan bisa dibuka siapa saja yang memiliki tautannya.</p>`,
-      foot: '<button class="btn btn-primary" data-close>Selesai</button>'
-    });
-    const draw = () => {
-      const l = Lampiran.list((Lampiran.row(jenis, id) || {}).Lampiran);
-      $('#lampBody', m.el).innerHTML = l.length ? `<div class="list">${l.map(f => `<div class="list-item"><i class="bi ${Lampiran.icon(f.n)}" style="font-size:22px;color:var(--primary)"></i>
-          <div class="grow"><div class="cell-strong small">${esc(f.n)}</div><div class="cell-sub">${Lampiran.size(f.s)}${f.w ? ' · ' + esc(String(f.w).slice(0, 10)) : ''}</div></div>
-          <a class="btn btn-light btn-sm" href="${attr(f.u)}" target="_blank" rel="noopener"><i class="bi bi-box-arrow-up-right"></i> Buka</a>
-          <button class="icon-btn sm" aria-label="Hapus lampiran ${attr(f.n)}" data-del="${attr(f.id)}"><i class="bi bi-trash3" style="color:var(--bad)"></i></button></div>`).join('')}</div>`
-        : emptyState('bi-paperclip', 'Belum ada file lampiran.');
-      $('#lampDrop', m.el).hidden = l.length >= Lampiran.MAKS;
-      m.el.querySelectorAll('[data-del]').forEach(b => { b.onclick = () => del(b.dataset.del, b); });
-    };
-    const del = async (fid, btn) => {
-      const f = Lampiran.list(Lampiran.row(jenis, id).Lampiran).find(x => x.id === fid);
-      if (!f || !(await UI.confirm(`Hapus lampiran <b>${esc(f.n)}</b>? File dipindahkan ke Sampah Google Drive.`, { ok: 'Hapus', danger: true }))) return;
-      UI.busy(btn, true, '');
-      try { const res = await API.run('apiHapusLampiran', jenis, id, fid); Lampiran.apply(jenis, id, res.Lampiran); draw(); Router.render(); UI.toast('Lampiran dihapus.', 'ok'); }
-      catch (e) { UI.toast(e.message, 'bad'); UI.busy(btn, false); }
-    };
-    $('#lampFile', m.el).onchange = async e => {
-      const files = [...e.target.files]; e.target.value = '';
-      const prog = $('#lampProg', m.el);
-      for (const file of files) {
-        const ada = Lampiran.list(Lampiran.row(jenis, id).Lampiran).length;
-        const ext = (file.name.match(/\.([a-z0-9]+)$/i) || [])[1] || '';
-        if (ada >= Lampiran.MAKS) { UI.toast(`Maksimal ${Lampiran.MAKS} file. ${file.name} dilewati.`, 'warn'); continue; }
-        if (!Lampiran.EXT.includes(ext.toLowerCase())) { UI.toast(`${file.name}: jenis file tidak didukung.`, 'warn'); continue; }
-        if (file.size > Lampiran.MB * 1048576) { UI.toast(`${file.name} lebih dari ${Lampiran.MB} MB.`, 'warn'); continue; }
-        prog.innerHTML = `<div class="note"><i class="bi bi-arrow-repeat spin-icon"></i><div>Mengunggah <b>${esc(file.name)}</b> (${Lampiran.size(file.size)})…</div></div>`;
-        try {
-          const data = await new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(String(fr.result).split(',')[1] || ''); fr.onerror = () => rej(new Error('File tidak bisa dibaca.')); fr.readAsDataURL(file); });
-          const res = await API.run('apiUploadLampiran', jenis, id, { name: file.name, type: file.type, data });
-          Lampiran.apply(jenis, id, res.Lampiran); draw(); Router.render();
-          UI.toast(file.name + ' terunggah.', 'ok');
-        } catch (err) { UI.toast(file.name + ': ' + err.message, 'bad'); }
-      }
-      prog.innerHTML = '';
-    };
-    draw();
-  }
-};
-
-/* ───────────────────────── DOKUMEN KURIKULUM (buku petunjuk, silabus, dll.) ───────────────────────── */
-const Dokumen = {
-  /** Panel di halaman Kurikulum: dokumen umum (semua jenjang) + dokumen jenjang aktif. */
-  panel(jj) {
-    const adm = Store.isAdm();
-    const list = (S.d.dokumen || []).filter(d => !d.Jenjang || d.Jenjang === jj);
-    if (!list.length && !adm) return '';
-    return `<div class="card mb-3 dok-card"><div class="card-head" style="margin-bottom:${list.length ? 12 : 0}px"><div><div class="card-title"><i class="bi bi-book"></i> Dokumen & Buku Petunjuk</div>
-        <div class="card-sub">${list.length ? 'Panduan kurikulum yang bisa dibuka semua pengurus & guru.' : 'Unggah buku petunjuk kurikulum, silabus, atau tabel target (PDF, JPG, Excel).'}</div></div>
-        ${adm ? `<button class="btn btn-primary btn-sm" onclick="Dokumen.upload('${attr(jj)}')"><i class="bi bi-cloud-arrow-up"></i> Unggah Dokumen</button>` : ''}</div>
-      ${list.length ? `<div class="dok-list">${list.map(d => `<div class="dok-item"><i class="bi ${Lampiran.icon(d.Nama_File)}"></i>
-          <div class="grow"><a class="cell-strong" href="${attr(d.URL)}" target="_blank" rel="noopener">${esc(d.Judul)}</a><div class="cell-sub">${d.Jenjang ? esc(d.Jenjang) : 'Semua jenjang'} · ${esc(d.Nama_File)} · ${Lampiran.size(d.Ukuran)}</div></div>
-          <a class="btn btn-light btn-sm" href="${attr(d.URL)}" target="_blank" rel="noopener"><i class="bi bi-box-arrow-up-right"></i> Buka</a>
-          ${adm && (!d.Jenjang || Store.jj().includes(d.Jenjang)) ? `<button class="icon-btn sm" aria-label="Hapus dokumen ${attr(d.Judul)}" onclick="Dokumen.remove('${attr(d.ID_Dokumen)}')"><i class="bi bi-trash3" style="color:var(--bad)"></i></button>` : ''}</div>`).join('')}</div>` : ''}</div>`;
-  },
-  upload(jj) {
-    const m = UI.modal({ title: 'Unggah Dokumen Kurikulum', size: 'md',
-      body: `<form id="dokForm" class="form-grid" novalidate>
+        <p class="tiny muted mt-2"><i class="bi bi-google"></i> File disimpan di folder Drive <b>Ayo Ngaji › Bahan Ajar</b> dan bisa dibuka siapa saja yang memiliki tautannya.</p>`,foot:'<button class="btn btn-primary" data-close>Selesai</button>'}),l=()=>{const o=Lampiran.list((Lampiran.row(e,a)||{}).Lampiran);$("#lampBody",s.el).innerHTML=o.length?`<div class="list">${o.map(d=>`<div class="list-item"><i class="bi ${Lampiran.icon(d.n)}" style="font-size:22px;color:var(--primary)"></i>
+          <div class="grow"><div class="cell-strong small">${esc(d.n)}</div><div class="cell-sub">${Lampiran.size(d.s)}${d.w?" · "+esc(String(d.w).slice(0,10)):""}</div></div>
+          <a class="btn btn-light btn-sm" href="${attr(d.u)}" target="_blank" rel="noopener"><i class="bi bi-box-arrow-up-right"></i> Buka</a>
+          <button class="icon-btn sm" aria-label="Hapus lampiran ${attr(d.n)}" data-del="${attr(d.id)}"><i class="bi bi-trash3" style="color:var(--bad)"></i></button></div>`).join("")}</div>`:emptyState("bi-paperclip","Belum ada file lampiran."),$("#lampDrop",s.el).hidden=o.length>=Lampiran.MAKS,s.el.querySelectorAll("[data-del]").forEach(d=>{d.onclick=()=>n(d.dataset.del,d)})},n=async(o,d)=>{const c=Lampiran.list(Lampiran.row(e,a).Lampiran).find(r=>r.id===o);if(!(!c||!await UI.confirm(`Hapus lampiran <b>${esc(c.n)}</b>? File dipindahkan ke Sampah Google Drive.`,{ok:"Hapus",danger:!0}))){UI.busy(d,!0,"");try{const r=await API.run("apiHapusLampiran",e,a,o);Lampiran.apply(e,a,r.Lampiran),l(),Router.render(),UI.toast("Lampiran dihapus.","ok")}catch(r){UI.toast(r.message,"bad"),UI.busy(d,!1)}}};$("#lampFile",s.el).onchange=async o=>{const d=[...o.target.files];o.target.value="";const c=$("#lampProg",s.el);for(const r of d){const p=Lampiran.list(Lampiran.row(e,a).Lampiran).length,m=(r.name.match(/\.([a-z0-9]+)$/i)||[])[1]||"";if(p>=Lampiran.MAKS){UI.toast(`Maksimal ${Lampiran.MAKS} file. ${r.name} dilewati.`,"warn");continue}if(!Lampiran.EXT.includes(m.toLowerCase())){UI.toast(`${r.name}: jenis file tidak didukung.`,"warn");continue}if(r.size>Lampiran.MB*1048576){UI.toast(`${r.name} lebih dari ${Lampiran.MB} MB.`,"warn");continue}c.innerHTML=`<div class="note"><i class="bi bi-arrow-repeat spin-icon"></i><div>Mengunggah <b>${esc(r.name)}</b> (${Lampiran.size(r.size)})…</div></div>`;try{const k=await new Promise((b,h)=>{const _=new FileReader;_.onload=()=>b(String(_.result).split(",")[1]||""),_.onerror=()=>h(new Error("File tidak bisa dibaca.")),_.readAsDataURL(r)}),u=await API.run("apiUploadLampiran",e,a,{name:r.name,type:r.type,data:k});Lampiran.apply(e,a,u.Lampiran),l(),Router.render(),UI.toast(r.name+" terunggah.","ok")}catch(k){UI.toast(r.name+": "+k.message,"bad")}}c.innerHTML=""},l()}},Dokumen={panel(e){const a=Store.isAdm(),i=(S.d.dokumen||[]).filter(t=>!t.Jenjang||t.Jenjang===e);return!i.length&&!a?"":`<div class="card mb-3 dok-card"><div class="card-head" style="margin-bottom:${i.length?12:0}px"><div><div class="card-title"><i class="bi bi-book"></i> Dokumen & Buku Petunjuk</div>
+        <div class="card-sub">${i.length?"Panduan kurikulum yang bisa dibuka semua pengurus & guru.":"Unggah buku petunjuk kurikulum, silabus, atau tabel target (PDF, JPG, Excel)."}</div></div>
+        ${a?`<button class="btn btn-primary btn-sm" onclick="Dokumen.upload('${attr(e)}')"><i class="bi bi-cloud-arrow-up"></i> Unggah Dokumen</button>`:""}</div>
+      ${i.length?`<div class="dok-list">${i.map(t=>`<div class="dok-item"><i class="bi ${Lampiran.icon(t.Nama_File)}"></i>
+          <div class="grow"><a class="cell-strong" href="${attr(t.URL)}" target="_blank" rel="noopener">${esc(t.Judul)}</a><div class="cell-sub">${t.Jenjang?esc(t.Jenjang):"Semua jenjang"} · ${esc(t.Nama_File)} · ${Lampiran.size(t.Ukuran)}</div></div>
+          <a class="btn btn-light btn-sm" href="${attr(t.URL)}" target="_blank" rel="noopener"><i class="bi bi-box-arrow-up-right"></i> Buka</a>
+          ${a&&(!t.Jenjang||Store.jj().includes(t.Jenjang))?`<button class="icon-btn sm" aria-label="Hapus dokumen ${attr(t.Judul)}" onclick="Dokumen.remove('${attr(t.ID_Dokumen)}')"><i class="bi bi-trash3" style="color:var(--bad)"></i></button>`:""}</div>`).join("")}</div>`:""}</div>`},upload(e){const a=UI.modal({title:"Unggah Dokumen Kurikulum",size:"md",body:`<form id="dokForm" class="form-grid" novalidate>
         <label class="field"><span class="field-label">File <span class="req">*</span></span>
           <label class="lamp-drop"><i class="bi bi-file-earmark-arrow-up"></i><div><b id="dokName">Pilih file</b><div class="tiny muted">PDF, JPG/PNG, Excel, Word, PowerPoint · maks. ${Lampiran.MB} MB</div></div>
-          <input type="file" id="dokFile" hidden accept="${Lampiran.EXT.map(e => '.' + e).join(',')}"></label></label>
+          <input type="file" id="dokFile" hidden accept="${Lampiran.EXT.map(l=>"."+l).join(",")}"></label></label>
         <label class="field"><span class="field-label">Judul <span class="req">*</span></span><input class="input" name="Judul" maxlength="150" placeholder="mis. Buku Petunjuk Kurikulum KBM Generus 2025"></label>
-        <label class="field"><span class="field-label">Berlaku untuk</span><select class="select" name="Jenjang">${opt('', 'Semua jenjang', '')}${Store.jj().map(j => opt(j, j, '')).join('')}</select><span class="field-help">Pilih "Semua jenjang" untuk buku panduan umum.</span></label>
-        <div id="dokProg"></div><div id="dokErr" class="form-error" hidden></div></form>`,
-      foot: `<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="dokGo"><i class="bi bi-cloud-upload"></i> Unggah</button>` });
-    const form = $('#dokForm', m.el), err = t => { const e = $('#dokErr', m.el); e.textContent = t || ''; e.hidden = !t; };
-    let file = null;
-    $('#dokFile', m.el).onchange = e => {
-      file = e.target.files[0] || null; err('');
-      $('#dokName', m.el).textContent = file ? file.name + ' (' + Lampiran.size(file.size) + ')' : 'Pilih file';
-      if (file && !form.Judul.value.trim()) form.Judul.value = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim().slice(0, 150);
-    };
-    $('#dokGo', m.el).onclick = async ev => {
-      const judul = form.Judul.value.trim(), ext = file ? ((file.name.match(/\.([a-z0-9]+)$/i) || [])[1] || '').toLowerCase() : '';
-      if (!file) return err('Pilih file dulu.');
-      if (!Lampiran.EXT.includes(ext)) return err('Jenis file tidak didukung.');
-      if (file.size > Lampiran.MB * 1048576) return err(`Ukuran file maksimal ${Lampiran.MB} MB. Kecilkan dulu (mis. kompres PDF) lalu unggah lagi.`);
-      if (!judul) return err('Judul wajib diisi.');
-      const btn = ev.currentTarget; UI.busy(btn, true, 'Mengunggah…'); err('');
-      $('#dokProg', m.el).innerHTML = `<div class="note"><i class="bi bi-arrow-repeat spin-icon"></i><div>Mengunggah <b>${esc(file.name)}</b> (${Lampiran.size(file.size)}). File besar bisa memakan waktu 1–3 menit, jangan tutup halaman.</div></div>`;
-      try {
-        const data = await new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(String(fr.result).split(',')[1] || ''); fr.onerror = () => rej(new Error('File tidak bisa dibaca.')); fr.readAsDataURL(file); });
-        const r = await API.run('apiUploadDokumen', { Judul: judul, Jenjang: form.Jenjang.value }, { name: file.name, type: file.type, data });
-        S.d.dokumen = [r].concat(S.d.dokumen || []); Store.persist();
-        m.close(); Router.render(); UI.toast('Dokumen "' + judul + '" terunggah.', 'ok');
-      } catch (x) { $('#dokProg', m.el).innerHTML = ''; err(x.message); UI.busy(btn, false); }
-    };
-  },
-  async remove(id) {
-    const d = (S.d.dokumen || []).find(x => x.ID_Dokumen === id); if (!d) return;
-    if (!(await UI.confirm(`Hapus dokumen <b>${esc(d.Judul)}</b>? File dipindahkan ke Sampah Google Drive.`, { ok: 'Hapus', danger: true }))) return;
-    const prev = S.d.dokumen.slice();
-    App.mutate({ apply: () => { S.d.dokumen = S.d.dokumen.filter(x => x.ID_Dokumen !== id); }, rollback: () => { S.d.dokumen = prev; },
-      call: () => API.run('apiHapusDokumen', id), okMsg: 'Dokumen dihapus.' }).catch(() => {});
-  }
-};
-
-/* ───────────────────────── KARTU KELUARGA (data jamaah per KK) ───────────────────────── */
-const Kk = {
-  /** Kelompokkan daftar jamaah per No. KK → Map(kunci → [jamaah]). */
-  groups(list) {
-    const g = new Map();
-    (list || []).forEach(j => { if (j.No_KK) { let a = g.get(j.No_KK); if (!a) g.set(j.No_KK, a = []); a.push(j); } });
-    return g;
-  },
-  /** Nomor KK untuk ditampilkan ('' bila masih kode sementara KK-xxxx). */
-  nomor(key) { return key && !/^KK-|^\*$/.test(key) ? key : ''; },
-  label(key) { const n = Kk.nomor(key); return n ? n.replace(/(\d{4})(?=\d)/g, '$1 ') : 'No. KK belum diisi'; },
-  urut(mem) { return mem.slice().sort((a, b) => (HUBUNGAN_KK.indexOf(a.Hubungan_KK || 'Lainnya') - HUBUNGAN_KK.indexOf(b.Hubungan_KK || 'Lainnya')) || String(a.Tanggal_Lahir).localeCompare(String(b.Tanggal_Lahir))); },
-  kepala(mem) { return mem.find(j => j.Hubungan_KK === 'Kepala Keluarga') || mem.slice().sort((a, b) => String(a.Tanggal_Lahir).localeCompare(String(b.Tanggal_Lahir)))[0]; },
-  /** Pilihan keluarga untuk form jamaah (keluarga di kelompok yang sama). */
-  options(j) {
-    const cur = j ? j.No_KK || '' : '', kel = j ? j.ID_Kelompok : Store.myKel();
-    const fams = [...Kk.groups(Store.jamaahScope(true, true)).entries()].filter(([k, mem]) => k === cur || mem.some(x => x.ID_Kelompok === kel) || Store.allKel())
-      .map(([k, mem]) => [k, 'Keluarga ' + Kk.kepala(mem).Nama_Lengkap + ' · ' + (Kk.nomor(k) || 'tanpa No. KK') + ' (' + mem.length + ')']).sort((a, b) => a[1].localeCompare(b[1]));
-    return opt('', '— Belum / tidak masuk KK —', cur) + opt('*', '+ KK baru (atur No. KK nanti)', cur) + fams.map(([k, l]) => opt(k, l, cur)).join('');
-  },
-  canEdit() { return !Store.readOnly(); },
-  render() {
-    const f = S.ui.jm, rows = Pages.jamaah.filtered(), scope = Store.jamaahScope(true, true), allG = Kk.groups(scope);
-    const keys = [...new Set(rows.filter(j => j.No_KK).map(j => j.No_KK))];
-    const fams = keys.map(k => ({ k, mem: Kk.urut(allG.get(k) || []) })).filter(x => x.mem.length)
-      .sort((a, b) => Kk.kepala(a.mem).Nama_Lengkap.localeCompare(Kk.kepala(b.mem).Nama_Lengkap));
-    const tanpa = rows.filter(j => !j.No_KK), edit = Kk.canEdit();
-    const pages = Math.max(1, Math.ceil(fams.length / f.per)); f.page = clamp(f.page, 1, pages);
-    const slice = fams.slice((f.page - 1) * f.per, f.page * f.per);
-    const card = ({ k, mem }) => {
-      const kp = Kk.kepala(mem), gen = mem.filter(j => j.Jenjang !== 'Dewasa').length, kels = [...new Set(mem.map(j => Store.kelName(j.ID_Kelompok)))];
-      return `<div class="card kk-card"><div class="kk-head"><div class="kk-ic"><i class="bi bi-house-heart"></i></div>
-          <div class="grow"><div class="cell-strong">Keluarga ${esc(kp.Nama_Lengkap)}</div>
-            <div class="jr-meta" style="margin-top:2px"><span class="mono">${esc(Kk.label(k))}</span><span>${mem.length} anggota · ${mem.length - gen} dewasa · ${gen} generus</span><span>${esc(kels.join(', '))}</span>${kp.Alamat ? `<span><i class="bi bi-geo-alt"></i> ${esc(kp.Alamat.slice(0, 60))}</span>` : ''}</div></div>
-          ${edit ? `<button class="btn btn-light btn-sm" onclick="Kk.form('${attr(k)}')"><i class="bi bi-pencil-square"></i> Kelola</button>` : ''}</div>
-        <div class="kk-mem">${mem.map(j => `<button type="button" class="kk-row" onclick="Pages.jamaah.profile('${j.ID_Jamaah}')">${avatar(j, 'sm')}
-            <span class="grow"><b>${esc(j.Nama_Lengkap)}</b><small>${esc(j.Hubungan_KK || 'Anggota')} · ${jkLabel(j.Jenis_Kelamin)} · ${D.age(j.Tanggal_Lahir)} th</small></span>
-            ${jjBadge(j.Jenjang)}${j.Status_Aktif !== 'Aktif' ? `<span class="badge b-outline">${esc((STATUS_JM[j.Status_Aktif] || [j.Status_Aktif])[0])}</span>` : ''}</button>`).join('')}</div></div>`;
-    };
-    $('#jmTable').innerHTML = `
-      ${tanpa.length ? `<div class="card kk-none mb-3"><div class="kk-head"><div class="kk-ic warn"><i class="bi bi-person-exclamation"></i></div>
-          <div class="grow"><div class="cell-strong">${tanpa.length} jamaah belum masuk KK</div><div class="tiny muted">${tanpa.slice(0, 12).map(j => esc(j.Nama_Lengkap)).join(', ')}${tanpa.length > 12 ? ', …' : ''}</div></div>
-          ${edit ? `<button class="btn btn-primary btn-sm" onclick="Kk.form()"><i class="bi bi-plus-lg"></i> Buat KK</button>` : ''}</div></div>`
-        : edit ? `<div class="row mb-3" style="justify-content:flex-end"><button class="btn btn-primary btn-sm" onclick="Kk.form()"><i class="bi bi-plus-lg"></i> Buat KK</button></div>` : ''}
-      ${slice.length ? `<div class="kk-grid">${slice.map(card).join('')}</div>` : `<div class="card">${emptyState('bi-house-heart', keys.length ? 'Tidak ada keluarga yang cocok.' : 'Belum ada data KK. Klik "Buat KK" untuk mengelompokkan jamaah per keluarga.')}</div>`}
-      ${pages > 1 ? `<div class="row mt-3" style="justify-content:center;gap:8px"><button class="btn btn-light btn-sm" ${f.page <= 1 ? 'disabled' : ''} onclick="Pages.jamaah.page(${f.page - 1})"><i class="bi bi-chevron-left"></i></button><span class="small muted">Halaman ${f.page} dari ${pages} · ${fams.length} keluarga</span><button class="btn btn-light btn-sm" ${f.page >= pages ? 'disabled' : ''} onclick="Pages.jamaah.page(${f.page + 1})"><i class="bi bi-chevron-right"></i></button></div>` : ''}`;
-  },
-  /** Buat / kelola satu KK: No. KK, anggota & hubungannya. */
-  form(key) {
-    const scope = Store.jamaahScope(true, true), mem0 = key ? Kk.urut(scope.filter(j => j.No_KK === key)) : [];
-    let mem = mem0.map(j => ({ id: j.ID_Jamaah, h: j.Hubungan_KK || '' }));
-    const m = UI.modal({ title: key ? 'Kelola Kartu Keluarga' : 'Buat Kartu Keluarga', size: 'lg',
-      body: `<div class="form-grid">
-        <label class="field"><span class="field-label">No. KK</span><input class="input mono" id="kkNo" inputmode="numeric" maxlength="24" placeholder="16 digit, boleh dikosongkan dulu" value="${attr(Kk.nomor(key))}">
+        <label class="field"><span class="field-label">Berlaku untuk</span><select class="select" name="Jenjang">${opt("","Semua jenjang","")}${Store.jj().map(l=>opt(l,l,"")).join("")}</select><span class="field-help">Pilih "Semua jenjang" untuk buku panduan umum.</span></label>
+        <div id="dokProg"></div><div id="dokErr" class="form-error" hidden></div></form>`,foot:'<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="dokGo"><i class="bi bi-cloud-upload"></i> Unggah</button>'}),i=$("#dokForm",a.el),t=l=>{const n=$("#dokErr",a.el);n.textContent=l||"",n.hidden=!l};let s=null;$("#dokFile",a.el).onchange=l=>{s=l.target.files[0]||null,t(""),$("#dokName",a.el).textContent=s?s.name+" ("+Lampiran.size(s.size)+")":"Pilih file",s&&!i.Judul.value.trim()&&(i.Judul.value=s.name.replace(/\.[^.]+$/,"").replace(/[_-]+/g," ").trim().slice(0,150))},$("#dokGo",a.el).onclick=async l=>{const n=i.Judul.value.trim(),o=s?((s.name.match(/\.([a-z0-9]+)$/i)||[])[1]||"").toLowerCase():"";if(!s)return t("Pilih file dulu.");if(!Lampiran.EXT.includes(o))return t("Jenis file tidak didukung.");if(s.size>Lampiran.MB*1048576)return t(`Ukuran file maksimal ${Lampiran.MB} MB. Kecilkan dulu (mis. kompres PDF) lalu unggah lagi.`);if(!n)return t("Judul wajib diisi.");const d=l.currentTarget;UI.busy(d,!0,"Mengunggah…"),t(""),$("#dokProg",a.el).innerHTML=`<div class="note"><i class="bi bi-arrow-repeat spin-icon"></i><div>Mengunggah <b>${esc(s.name)}</b> (${Lampiran.size(s.size)}). File besar bisa memakan waktu 1–3 menit, jangan tutup halaman.</div></div>`;try{const c=await new Promise((p,m)=>{const k=new FileReader;k.onload=()=>p(String(k.result).split(",")[1]||""),k.onerror=()=>m(new Error("File tidak bisa dibaca.")),k.readAsDataURL(s)}),r=await API.run("apiUploadDokumen",{Judul:n,Jenjang:i.Jenjang.value},{name:s.name,type:s.type,data:c});S.d.dokumen=[r].concat(S.d.dokumen||[]),Store.persist(),a.close(),Router.render(),UI.toast('Dokumen "'+n+'" terunggah.',"ok")}catch(c){$("#dokProg",a.el).innerHTML="",t(c.message),UI.busy(d,!1)}}},async remove(e){const a=(S.d.dokumen||[]).find(t=>t.ID_Dokumen===e);if(!a||!await UI.confirm(`Hapus dokumen <b>${esc(a.Judul)}</b>? File dipindahkan ke Sampah Google Drive.`,{ok:"Hapus",danger:!0}))return;const i=S.d.dokumen.slice();App.mutate({apply:()=>{S.d.dokumen=S.d.dokumen.filter(t=>t.ID_Dokumen!==e)},rollback:()=>{S.d.dokumen=i},call:()=>API.run("apiHapusDokumen",e),okMsg:"Dokumen dihapus."}).catch(()=>{})}},Kk={groups(e){const a=new Map;return(e||[]).forEach(i=>{if(i.No_KK){let t=a.get(i.No_KK);t||a.set(i.No_KK,t=[]),t.push(i)}}),a},nomor(e){return e&&!/^KK-|^\*$/.test(e)?e:""},label(e){const a=Kk.nomor(e);return a?a.replace(/(\d{4})(?=\d)/g,"$1 "):"No. KK belum diisi"},urut(e){return e.slice().sort((a,i)=>HUBUNGAN_KK.indexOf(a.Hubungan_KK||"Lainnya")-HUBUNGAN_KK.indexOf(i.Hubungan_KK||"Lainnya")||String(a.Tanggal_Lahir).localeCompare(String(i.Tanggal_Lahir)))},kepala(e){return e.find(a=>a.Hubungan_KK==="Kepala Keluarga")||e.slice().sort((a,i)=>String(a.Tanggal_Lahir).localeCompare(String(i.Tanggal_Lahir)))[0]},options(e){const a=e&&e.No_KK||"",i=e?e.ID_Kelompok:Store.myKel(),t=[...Kk.groups(Store.jamaahScope(!0,!0)).entries()].filter(([s,l])=>s===a||l.some(n=>n.ID_Kelompok===i)||Store.allKel()).map(([s,l])=>[s,"Keluarga "+Kk.kepala(l).Nama_Lengkap+" · "+(Kk.nomor(s)||"tanpa No. KK")+" ("+l.length+")"]).sort((s,l)=>s[1].localeCompare(l[1]));return opt("","— Belum / tidak masuk KK —",a)+opt("*","+ KK baru (atur No. KK nanti)",a)+t.map(([s,l])=>opt(s,l,a)).join("")},canEdit(){return!Store.readOnly()},render(){const e=S.ui.jm,a=Pages.jamaah.filtered(),i=Store.jamaahScope(!0,!0),t=Kk.groups(i),s=[...new Set(a.filter(p=>p.No_KK).map(p=>p.No_KK))],l=s.map(p=>({k:p,mem:Kk.urut(t.get(p)||[])})).filter(p=>p.mem.length).sort((p,m)=>Kk.kepala(p.mem).Nama_Lengkap.localeCompare(Kk.kepala(m.mem).Nama_Lengkap)),n=a.filter(p=>!p.No_KK),o=Kk.canEdit(),d=Math.max(1,Math.ceil(l.length/e.per));e.page=clamp(e.page,1,d);const c=l.slice((e.page-1)*e.per,e.page*e.per),r=({k:p,mem:m})=>{const k=Kk.kepala(m),u=m.filter(h=>h.Jenjang!=="Dewasa").length,b=[...new Set(m.map(h=>Store.kelName(h.ID_Kelompok)))];return`<div class="card kk-card"><div class="kk-head"><div class="kk-ic"><i class="bi bi-house-heart"></i></div>
+          <div class="grow"><div class="cell-strong">Keluarga ${esc(k.Nama_Lengkap)}</div>
+            <div class="jr-meta" style="margin-top:2px"><span class="mono">${esc(Kk.label(p))}</span><span>${m.length} anggota · ${m.length-u} dewasa · ${u} generus</span><span>${esc(b.join(", "))}</span>${k.Alamat?`<span><i class="bi bi-geo-alt"></i> ${esc(k.Alamat.slice(0,60))}</span>`:""}</div></div>
+          ${o?`<button class="btn btn-light btn-sm" onclick="Kk.form('${attr(p)}')"><i class="bi bi-pencil-square"></i> Kelola</button>`:""}</div>
+        <div class="kk-mem">${m.map(h=>`<button type="button" class="kk-row" onclick="Pages.jamaah.profile('${h.ID_Jamaah}')">${avatar(h,"sm")}
+            <span class="grow"><b>${esc(h.Nama_Lengkap)}</b><small>${esc(h.Hubungan_KK||"Anggota")} · ${jkLabel(h.Jenis_Kelamin)} · ${D.age(h.Tanggal_Lahir)} th</small></span>
+            ${jjBadge(h.Jenjang)}${h.Status_Aktif!=="Aktif"?`<span class="badge b-outline">${esc((STATUS_JM[h.Status_Aktif]||[h.Status_Aktif])[0])}</span>`:""}</button>`).join("")}</div></div>`};$("#jmTable").innerHTML=`
+      ${n.length?`<div class="card kk-none mb-3"><div class="kk-head"><div class="kk-ic warn"><i class="bi bi-person-exclamation"></i></div>
+          <div class="grow"><div class="cell-strong">${n.length} jamaah belum masuk KK</div><div class="tiny muted">${n.slice(0,12).map(p=>esc(p.Nama_Lengkap)).join(", ")}${n.length>12?", …":""}</div></div>
+          ${o?'<button class="btn btn-primary btn-sm" onclick="Kk.form()"><i class="bi bi-plus-lg"></i> Buat KK</button>':""}</div></div>`:o?'<div class="row mb-3" style="justify-content:flex-end"><button class="btn btn-primary btn-sm" onclick="Kk.form()"><i class="bi bi-plus-lg"></i> Buat KK</button></div>':""}
+      ${c.length?`<div class="kk-grid">${c.map(r).join("")}</div>`:`<div class="card">${emptyState("bi-house-heart",s.length?"Tidak ada keluarga yang cocok.":'Belum ada data KK. Klik "Buat KK" untuk mengelompokkan jamaah per keluarga.')}</div>`}
+      ${d>1?`<div class="row mt-3" style="justify-content:center;gap:8px"><button class="btn btn-light btn-sm" ${e.page<=1?"disabled":""} onclick="Pages.jamaah.page(${e.page-1})"><i class="bi bi-chevron-left"></i></button><span class="small muted">Halaman ${e.page} dari ${d} · ${l.length} keluarga</span><button class="btn btn-light btn-sm" ${e.page>=d?"disabled":""} onclick="Pages.jamaah.page(${e.page+1})"><i class="bi bi-chevron-right"></i></button></div>`:""}`},form(e){const a=Store.jamaahScope(!0,!0);let t=(e?Kk.urut(a.filter(m=>m.No_KK===e)):[]).map(m=>({id:m.ID_Jamaah,h:m.Hubungan_KK||""}));const s=UI.modal({title:e?"Kelola Kartu Keluarga":"Buat Kartu Keluarga",size:"lg",body:`<div class="form-grid">
+        <label class="field"><span class="field-label">No. KK</span><input class="input mono" id="kkNo" inputmode="numeric" maxlength="24" placeholder="16 digit, boleh dikosongkan dulu" value="${attr(Kk.nomor(e))}">
           <span class="field-help">Kosongkan bila belum tahu — keluarga tetap tersimpan dan nomornya bisa diisi nanti.</span></label>
         <div class="field"><span class="field-label">Anggota keluarga</span><div id="kkMem" class="kk-edit"></div></div>
         <div class="field"><span class="field-label">Tambah anggota</span><div class="kk-search"><input class="input" id="kkQ" placeholder="Ketik nama jamaah…" autocomplete="off"><div id="kkRes" class="kk-res" hidden></div></div></div>
-        <div id="kkErr" class="form-error" hidden></div></div>`,
-      foot: `${key ? '<button class="btn btn-light" id="kkBubar" style="margin-right:auto"><i class="bi bi-x-octagon"></i> Bubarkan KK</button>' : ''}<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="kkSave"><i class="bi bi-check-lg"></i> Simpan</button>` });
-    const J = id => S.idx.jam.get(id);
-    const draw = () => {
-      $('#kkMem', m.el).innerHTML = mem.length ? mem.map((x, i) => { const j = J(x.id); return `<div class="kk-erow">${avatar(j, 'sm')}<span class="grow"><b>${esc(j.Nama_Lengkap)}</b><small>${jkLabel(j.Jenis_Kelamin)} · ${D.age(j.Tanggal_Lahir)} th · ${esc(j.Jenjang)}${j.No_KK && j.No_KK !== key ? ' · <span style="color:var(--warn-text)">pindah dari KK lain</span>' : ''}</small></span>
-          <select class="select" data-i="${i}" aria-label="Hubungan ${attr(j.Nama_Lengkap)}">${opt('', 'Hubungan…', x.h)}${HUBUNGAN_KK.map(h => opt(h, h, x.h)).join('')}</select>
-          <button type="button" class="icon-btn sm" data-x="${i}" aria-label="Keluarkan ${attr(j.Nama_Lengkap)}"><i class="bi bi-x-lg"></i></button></div>`; }).join('')
-        : '<div class="muted small">Belum ada anggota. Cari nama di bawah untuk menambahkan.</div>';
-      m.el.querySelectorAll('#kkMem select').forEach(sel => { sel.onchange = () => { mem[+sel.dataset.i].h = sel.value; }; });
-      m.el.querySelectorAll('#kkMem [data-x]').forEach(b => { b.onclick = () => { mem.splice(+b.dataset.x, 1); draw(); }; });
-    };
-    const q = $('#kkQ', m.el), res = $('#kkRes', m.el);
-    q.addEventListener('input', () => {
-      const t = q.value.trim().toLowerCase();
-      if (t.length < 2) { res.hidden = true; return; }
-      const hit = scope.filter(j => !mem.some(x => x.id === j.ID_Jamaah) && (j.Nama_Lengkap.toLowerCase().includes(t) || j.ID_Jamaah.toLowerCase().includes(t))).slice(0, 8);
-      res.innerHTML = hit.length ? hit.map(j => `<button type="button" data-add="${j.ID_Jamaah}">${avatar(j, 'sm')}<span class="grow"><b>${esc(j.Nama_Lengkap)}</b><small>${esc(j.Jenjang)} · ${D.age(j.Tanggal_Lahir)} th · ${esc(Store.kelName(j.ID_Kelompok))}${j.No_KK ? ' · sudah di KK ' + esc(Kk.kepala(scope.filter(x => x.No_KK === j.No_KK)).Nama_Lengkap) : ''}</small></span><i class="bi bi-plus-circle"></i></button>`).join('')
-        : '<div class="muted small" style="padding:10px">Tidak ditemukan.</div>';
-      res.hidden = false;
-      res.querySelectorAll('[data-add]').forEach(b => { b.onclick = () => {
-        const j = J(b.dataset.add); if (mem.length >= 30) { UI.toast('Maksimal 30 anggota.', 'warn'); return; }
-        mem.push({ id: j.ID_Jamaah, h: !mem.some(x => x.h === 'Kepala Keluarga') && j.Jenjang === 'Dewasa' && j.Jenis_Kelamin === 'Ikhwan' ? 'Kepala Keluarga' : (j.Jenjang === 'Dewasa' ? '' : 'Anak') });
-        q.value = ''; res.hidden = true; draw(); q.focus(); }; });
-    });
-    const err = t => { const e = $('#kkErr', m.el); e.textContent = t || ''; e.hidden = !t; };
-    const kirim = async (btn, anggota) => {
-      UI.busy(btn, true, 'Menyimpan…'); err('');
-      try {
-        const r = await API.run('apiSaveKK', { lama: key || '', No_KK: $('#kkNo', m.el).value.replace(/\s+/g, ''), anggota });
-        r.ubah.forEach(x => Store.upsert('jamaah', Object.assign({}, J(x.ID_Jamaah), x), 'ID_Jamaah'));
-        Store.index(); Store.persist(); m.close(); Pages.jamaah.render();
-        UI.toast(anggota.length ? 'Kartu Keluarga tersimpan (' + anggota.length + ' anggota).' : 'KK dibubarkan; anggota kembali tanpa KK.', 'ok');
-      } catch (e) { err(e.message); UI.busy(btn, false); }
-    };
-    $('#kkSave', m.el).onclick = e => {
-      if (!mem.length) return err('Tambahkan minimal satu anggota.');
-      if (mem.filter(x => x.h === 'Kepala Keluarga').length > 1) return err('Hanya boleh satu Kepala Keluarga.');
-      if (mem.some(x => !x.h)) return err('Pilih hubungan dalam keluarga untuk setiap anggota.');
-      const no = $('#kkNo', m.el).value.replace(/[\s.\-]/g, '');
-      if (no && !/^\d{8,20}$/.test(no)) return err('No. KK harus berupa angka (biasanya 16 digit).');
-      kirim(e.currentTarget, mem.map(x => ({ ID_Jamaah: x.id, Hubungan_KK: x.h })));
-    };
-    const bb = $('#kkBubar', m.el);
-    if (bb) bb.onclick = async e => { const btn = e.currentTarget; if (await UI.confirm('Bubarkan KK ini? Data jamaah tidak dihapus — hanya pengelompokan keluarganya yang dilepas.', { ok: 'Bubarkan', danger: true })) kirim(btn, []); };
-    draw();
-  }
-};
-
-/* ───────────────────────── IMPOR JAMAAH DARI EXCEL ───────────────────────── */
-const JamImpor = {
-  KOLOM: ['ID_Jamaah', 'Nama_Lengkap', 'Jenis_Kelamin', 'Tanggal_Lahir', 'Tempat_Lahir', 'Kelompok', 'Kelas', 'Dapukan', 'Nama_Wali', 'No_HP', 'No_HP_Jamaah', 'Alamat', 'Jenjang', 'Status', 'No_KK', 'Hubungan_KK'],
-  WAJIB: ['Nama_Lengkap', 'Jenis_Kelamin', 'Tanggal_Lahir'],
-  multiKel() { return Store.allKel() || Store.guruSemua(); },
-  /** isi = true → berisi data jamaah saat ini (untuk diedit massal); false → template kosong + contoh. */
-  async template(btn, isi) {
-    UI.busy(btn, true, 'Menyiapkan…');
-    try {
-      await Excel.load();
-      const kelNm = id => Store.kelName(id);
-      const defKel = JamImpor.multiKel() ? ((S.d.kelompok[0] || {}).Nama_Kelompok || '') : kelNm(Store.myKel());
-      let rows = isi ? Store.jamaahScope(true).map(j => ({ ID_Jamaah: j.ID_Jamaah, Nama_Lengkap: j.Nama_Lengkap, Jenis_Kelamin: jkLabel(j.Jenis_Kelamin), Tanggal_Lahir: j.Tanggal_Lahir,
-          Tempat_Lahir: j.Tempat_Lahir || '', Kelompok: kelNm(j.ID_Kelompok), Kelas: j.Kelas || '', Dapukan: j.Dapukan || '', Nama_Wali: j.Nama_Wali || '', No_HP: j.No_HP || '',
-          No_HP_Jamaah: j.No_HP_Jamaah || '', Alamat: j.Alamat || '', Jenjang: j.Jenjang_Manual === 'Ya' ? j.Jenjang : '', Status: j.Status_Aktif, No_KK: j.No_KK || '', Hubungan_KK: j.Hubungan_KK || '' })) : [];
-      if (!rows.length) rows = [
-        { ID_Jamaah: '', Nama_Lengkap: 'Ahmad Fauzan', Jenis_Kelamin: 'Laki-laki', Tanggal_Lahir: '2015-03-21', Tempat_Lahir: 'Ketapang', Kelompok: defKel, Kelas: 'A4', Dapukan: '', Nama_Wali: 'Bpk. Suryanto', No_HP: '081234567890', No_HP_Jamaah: '', Alamat: 'Jl. Merdeka No. 1', Jenjang: '', Status: 'Aktif', No_KK: '6104010101100001', Hubungan_KK: 'Anak' },
-        { ID_Jamaah: '', Nama_Lengkap: 'Siti Aminah', Jenis_Kelamin: 'Wanita', Tanggal_Lahir: '21/07/1990', Tempat_Lahir: 'Pontianak', Kelompok: defKel, Kelas: '', Dapukan: 'MT, KU Desa', Nama_Wali: 'Mandiri', No_HP: '', No_HP_Jamaah: '085712345678', Alamat: '', Jenjang: '', Status: 'Aktif', No_KK: 'KK-SITI01', Hubungan_KK: 'Kepala Keluarga' }];
-      const ws = XLSX.utils.json_to_sheet(rows, { header: JamImpor.KOLOM });
-      ws['!cols'] = [14, 26, 12, 13, 14, 20, 7, 22, 20, 15, 15, 30, 11, 9, 20, 16].map(w => ({ wch: w }));
-      // nomor HP, No. KK & tanggal sebagai teks agar angka 0 di depan / digit KK tidak hilang
-      Object.keys(ws).filter(a => /^[DJKO]\d+$/.test(a) && !/^[DJKO]1$/.test(a)).forEach(a => { ws[a].t = 's'; ws[a].z = '@'; });
-      const P = [['PETUNJUK IMPOR JAMAAH AYO NGAJI'], [''],
-        ['Kolom wajib', 'Nama_Lengkap, Jenis_Kelamin (Laki-laki / Wanita), Tanggal_Lahir.'],
-        ['Tanggal_Lahir', 'Format 2015-03-21, 21/03/2015, atau 21 Maret 2015. Jenjang dihitung otomatis dari usia.'],
-        ['Kelompok', JamImpor.multiKel() ? 'Tulis persis seperti di sheet "Kelompok".' : 'Diabaikan — semua jamaah masuk kelompok Anda (' + kelNm(Store.myKel()) + ').'],
-        ['Kelas', 'Khusus Caberawit: A1–A6. Boleh kosong.'],
-        ['Dapukan', 'Boleh lebih dari satu, pisahkan dengan koma. mis. "994, MT". Boleh ditulis manual.'],
-        ['No_HP / No_HP_Jamaah', 'HP wali/orang tua dan HP jamaah (Pra Remaja ke atas). Tulis 08xxxxxxxxxx.'],
-        ['Jenjang', 'Kosongkan agar otomatis dari usia. Isi hanya bila ingin mengatur jenjang manual.'],
-        ['Status', 'Aktif atau Nonaktif (kosong = Aktif untuk jamaah baru).'],
-        ['ID_Jamaah', 'Kosongkan untuk jamaah baru. Isi ID yang ada untuk memperbarui data jamaah tersebut.'],
-        ['No_KK', 'Nomor Kartu Keluarga (16 digit, ketik sebagai TEKS). Anggota keluarga diberi No_KK yang sama. Bila nomor belum tahu, pakai kode bebas berawalan KK- (mis. KK-AHMAD1).'],
-        ['Hubungan_KK', HUBUNGAN_KK.join(', ') + '.'], [''],
-        ['Catatan', '• Impor aman diulang: jamaah dengan ID sama, atau nama + tanggal lahir + kelompok sama, akan diperbarui (tidak dobel).'],
-        ['', '• Bila ada satu baris salah, tidak ada data yang disimpan. Perbaiki baris yang disebutkan lalu impor lagi.'],
-        ['', '• Hapus 2 baris contoh sebelum mengisi data asli. Maksimal 2.000 jamaah per file.']];
-      const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, 'Jamaah');
-      const wsP = XLSX.utils.aoa_to_sheet(P); wsP['!cols'] = [{ wch: 22 }, { wch: 110 }]; XLSX.utils.book_append_sheet(wb, wsP, 'Petunjuk');
-      if (JamImpor.multiKel()) XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([['Nama_Kelompok', 'Desa / Daerah']].concat(S.d.kelompok.map(k => [k.Nama_Kelompok, k.Desa_Daerah || '']))), 'Kelompok');
-      XLSX.writeFile(wb, isi ? 'Data Jamaah Ayo Ngaji (untuk diedit).xlsx' : 'Template Impor Jamaah Ayo Ngaji.xlsx');
-    } catch (e) { UI.toast(e.message, 'bad'); }
-    UI.busy(btn, false);
-  },
-  /** Tanggal dari sel Excel (Date / nomor seri / teks) → yyyy-mm-dd (pemeriksaan akhir tetap di server). */
-  tgl(v) {
-    if (v instanceof Date && !isNaN(v)) { const d = new Date(v.getTime() + 12 * 3600e3); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
-    if (typeof v === 'number' && v > 1000 && v < 80000) { const d = new Date(Date.UTC(1899, 11, 30) + Math.floor(v) * 864e5); return d.toISOString().slice(0, 10); }
-    const t = String(v == null ? '' : v).trim();
-    const BLN = { jan: 1, feb: 2, mar: 3, apr: 4, mei: 5, may: 5, jun: 6, jul: 7, agu: 8, agt: 8, aug: 8, sep: 9, okt: 10, oct: 10, nov: 11, des: 12, dec: 12 };
-    let m, y, mo, d;
-    if ((m = t.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/))) { y = +m[1]; mo = +m[2]; d = +m[3]; }
-    else if ((m = t.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/))) { d = +m[1]; mo = +m[2]; y = +m[3]; }
-    else if ((m = t.match(/^(\d{1,2})\s+([a-zA-Z]+)\s+(\d{4})$/)) && BLN[m[2].slice(0, 3).toLowerCase()]) { d = +m[1]; mo = BLN[m[2].slice(0, 3).toLowerCase()]; y = +m[3]; }
-    else return t;
-    if (y < 100) y += y > new Date().getFullYear() % 100 ? 1900 : 2000;
-    return y + '-' + String(mo).padStart(2, '0') + '-' + String(d).padStart(2, '0');
-  },
-  hp(v) { let s = String(v == null ? '' : v).replace(/[^\d+]/g, ''); if (/^8\d{7,12}$/.test(s)) s = '0' + s; return s; },
-  async parse(file) {
-    await Excel.load();
-    const wb = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: true });
-    const norm = v => String(v).trim().toLowerCase().replace(/[\s_.]+/g, '');
-    const nm = wb.SheetNames.find(x => norm(x) === 'jamaah') || wb.SheetNames[0];
-    const alias = { nama: 'Nama_Lengkap', namalengkap: 'Nama_Lengkap', jk: 'Jenis_Kelamin', jeniskelamin: 'Jenis_Kelamin', tgllahir: 'Tanggal_Lahir', tanggallahir: 'Tanggal_Lahir',
-      tempatlahir: 'Tempat_Lahir', kelompok: 'Kelompok', namakelompok: 'Kelompok', kelas: 'Kelas', dapukan: 'Dapukan', namawali: 'Nama_Wali', wali: 'Nama_Wali', nohp: 'No_HP', hpwali: 'No_HP',
-      nohpwali: 'No_HP', nohpjamaah: 'No_HP_Jamaah', hpjamaah: 'No_HP_Jamaah', alamat: 'Alamat', jenjang: 'Jenjang', status: 'Status', idjamaah: 'ID_Jamaah', id: 'ID_Jamaah',
-      nokk: 'No_KK', kk: 'No_KK', nomorkk: 'No_KK', nokartukeluarga: 'No_KK', hubungankk: 'Hubungan_KK', hubungan: 'Hubungan_KK', statusdalamkeluarga: 'Hubungan_KK', shdk: 'Hubungan_KK' };
-    const rows = XLSX.utils.sheet_to_json(wb.Sheets[nm], { defval: '', raw: true }).map(r => {
-      const o = {}; Object.keys(r).forEach(k => { const c = alias[norm(k)]; if (c) o[c] = r[k]; });
-      if (typeof o.No_KK === 'number') o.No_KK = o.No_KK > 1e15 ? '!' + o.No_KK.toFixed(0) : o.No_KK.toFixed(0); // angka >15 digit dipotong Excel
-      Object.keys(o).forEach(k => { o[k] = k === 'Tanggal_Lahir' ? JamImpor.tgl(o[k]) : (k === 'No_HP' || k === 'No_HP_Jamaah') ? JamImpor.hp(o[k]) : String(o[k] == null ? '' : o[k]).trim(); });
-      return o;
-    }).filter(o => Object.values(o).some(Boolean));
-    if (rows.length && !('Nama_Lengkap' in rows[0])) throw new Error('Kolom "Nama_Lengkap" tidak ditemukan. Gunakan template dari tombol Unduh Template.');
-    return rows;
-  },
-  /** Pemeriksaan cepat di perangkat sebelum dikirim (server tetap memeriksa ulang semuanya). */
-  check(rows) {
-    const errs = [], jk = v => /^(l|p|w|laki|laki-laki|laki laki|pria|wanita|perempuan|ikhwan|akhwat)$/i.test(String(v).trim());
-    const kelOk = v => S.d.kelompok.some(k => k.ID_Kelompok === v || k.Nama_Kelompok.trim().toLowerCase() === String(v).trim().toLowerCase().replace(/\s+/g, ' '));
-    rows.forEach((r, i) => {
-      const b = `Baris ${i + 2}${r.Nama_Lengkap ? ' (' + r.Nama_Lengkap + ')' : ''}: `;
-      if (!r.Nama_Lengkap) errs.push(b + 'nama wajib diisi.');
-      else if (!jk(r.Jenis_Kelamin)) errs.push(b + 'jenis kelamin harus Laki-laki atau Wanita.');
-      else if (!r.Tanggal_Lahir) errs.push(b + 'tanggal lahir wajib diisi.');
-      else if (JamImpor.multiKel() && !kelOk(r.Kelompok)) errs.push(b + `kelompok "${r.Kelompok}" tidak ditemukan.`);
-      else if (String(r.No_KK || '').startsWith('!')) errs.push(b + 'No. KK terbaca sebagai angka oleh Excel sehingga digit terakhirnya hilang. Ubah format kolom No_KK menjadi Teks lalu ketik ulang.');
-    });
-    return errs;
-  },
-  open() {
-    let rows = null;
-    const m = UI.modal({
-      title: 'Impor Jamaah dari Excel', size: 'lg',
-      body: `<ol class="steps-list">
+        <div id="kkErr" class="form-error" hidden></div></div>`,foot:`${e?'<button class="btn btn-light" id="kkBubar" style="margin-right:auto"><i class="bi bi-x-octagon"></i> Bubarkan KK</button>':""}<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="kkSave"><i class="bi bi-check-lg"></i> Simpan</button>`}),l=m=>S.idx.jam.get(m),n=()=>{$("#kkMem",s.el).innerHTML=t.length?t.map((m,k)=>{const u=l(m.id);return`<div class="kk-erow">${avatar(u,"sm")}<span class="grow"><b>${esc(u.Nama_Lengkap)}</b><small>${jkLabel(u.Jenis_Kelamin)} · ${D.age(u.Tanggal_Lahir)} th · ${esc(u.Jenjang)}${u.No_KK&&u.No_KK!==e?' · <span style="color:var(--warn-text)">pindah dari KK lain</span>':""}</small></span>
+          <select class="select" data-i="${k}" aria-label="Hubungan ${attr(u.Nama_Lengkap)}">${opt("","Hubungan…",m.h)}${HUBUNGAN_KK.map(b=>opt(b,b,m.h)).join("")}</select>
+          <button type="button" class="icon-btn sm" data-x="${k}" aria-label="Keluarkan ${attr(u.Nama_Lengkap)}"><i class="bi bi-x-lg"></i></button></div>`}).join(""):'<div class="muted small">Belum ada anggota. Cari nama di bawah untuk menambahkan.</div>',s.el.querySelectorAll("#kkMem select").forEach(m=>{m.onchange=()=>{t[+m.dataset.i].h=m.value}}),s.el.querySelectorAll("#kkMem [data-x]").forEach(m=>{m.onclick=()=>{t.splice(+m.dataset.x,1),n()}})},o=$("#kkQ",s.el),d=$("#kkRes",s.el);o.addEventListener("input",()=>{const m=o.value.trim().toLowerCase();if(m.length<2){d.hidden=!0;return}const k=a.filter(u=>!t.some(b=>b.id===u.ID_Jamaah)&&(u.Nama_Lengkap.toLowerCase().includes(m)||u.ID_Jamaah.toLowerCase().includes(m))).slice(0,8);d.innerHTML=k.length?k.map(u=>`<button type="button" data-add="${u.ID_Jamaah}">${avatar(u,"sm")}<span class="grow"><b>${esc(u.Nama_Lengkap)}</b><small>${esc(u.Jenjang)} · ${D.age(u.Tanggal_Lahir)} th · ${esc(Store.kelName(u.ID_Kelompok))}${u.No_KK?" · sudah di KK "+esc(Kk.kepala(a.filter(b=>b.No_KK===u.No_KK)).Nama_Lengkap):""}</small></span><i class="bi bi-plus-circle"></i></button>`).join(""):'<div class="muted small" style="padding:10px">Tidak ditemukan.</div>',d.hidden=!1,d.querySelectorAll("[data-add]").forEach(u=>{u.onclick=()=>{const b=l(u.dataset.add);if(t.length>=30){UI.toast("Maksimal 30 anggota.","warn");return}t.push({id:b.ID_Jamaah,h:!t.some(h=>h.h==="Kepala Keluarga")&&b.Jenjang==="Dewasa"&&b.Jenis_Kelamin==="Ikhwan"?"Kepala Keluarga":b.Jenjang==="Dewasa"?"":"Anak"}),o.value="",d.hidden=!0,n(),o.focus()}})});const c=m=>{const k=$("#kkErr",s.el);k.textContent=m||"",k.hidden=!m},r=async(m,k)=>{UI.busy(m,!0,"Menyimpan…"),c("");try{(await API.run("apiSaveKK",{lama:e||"",No_KK:$("#kkNo",s.el).value.replace(/\s+/g,""),anggota:k})).ubah.forEach(b=>Store.upsert("jamaah",Object.assign({},l(b.ID_Jamaah),b),"ID_Jamaah")),Store.index(),Store.persist(),s.close(),Pages.jamaah.render(),UI.toast(k.length?"Kartu Keluarga tersimpan ("+k.length+" anggota).":"KK dibubarkan; anggota kembali tanpa KK.","ok")}catch(u){c(u.message),UI.busy(m,!1)}};$("#kkSave",s.el).onclick=m=>{if(!t.length)return c("Tambahkan minimal satu anggota.");if(t.filter(u=>u.h==="Kepala Keluarga").length>1)return c("Hanya boleh satu Kepala Keluarga.");if(t.some(u=>!u.h))return c("Pilih hubungan dalam keluarga untuk setiap anggota.");const k=$("#kkNo",s.el).value.replace(/[\s.\-]/g,"");if(k&&!/^\d{8,20}$/.test(k))return c("No. KK harus berupa angka (biasanya 16 digit).");r(m.currentTarget,t.map(u=>({ID_Jamaah:u.id,Hubungan_KK:u.h})))};const p=$("#kkBubar",s.el);p&&(p.onclick=async m=>{const k=m.currentTarget;await UI.confirm("Bubarkan KK ini? Data jamaah tidak dihapus — hanya pengelompokan keluarganya yang dilepas.",{ok:"Bubarkan",danger:!0})&&r(k,[])}),n()}},JamImpor={KOLOM:["ID_Jamaah","Nama_Lengkap","Jenis_Kelamin","Tanggal_Lahir","Tempat_Lahir","Kelompok","Kelas","Dapukan","Nama_Wali","No_HP","No_HP_Jamaah","Alamat","Jenjang","Status","No_KK","Hubungan_KK"],WAJIB:["Nama_Lengkap","Jenis_Kelamin","Tanggal_Lahir"],multiKel(){return Store.allKel()||Store.guruSemua()},async template(e,a){UI.busy(e,!0,"Menyiapkan…");try{await Excel.load();const i=c=>Store.kelName(c),t=JamImpor.multiKel()?(S.d.kelompok[0]||{}).Nama_Kelompok||"":i(Store.myKel());let s=a?Store.jamaahScope(!0).map(c=>({ID_Jamaah:c.ID_Jamaah,Nama_Lengkap:c.Nama_Lengkap,Jenis_Kelamin:jkLabel(c.Jenis_Kelamin),Tanggal_Lahir:c.Tanggal_Lahir,Tempat_Lahir:c.Tempat_Lahir||"",Kelompok:i(c.ID_Kelompok),Kelas:c.Kelas||"",Dapukan:c.Dapukan||"",Nama_Wali:c.Nama_Wali||"",No_HP:c.No_HP||"",No_HP_Jamaah:c.No_HP_Jamaah||"",Alamat:c.Alamat||"",Jenjang:c.Jenjang_Manual==="Ya"?c.Jenjang:"",Status:c.Status_Aktif,No_KK:c.No_KK||"",Hubungan_KK:c.Hubungan_KK||""})):[];s.length||(s=[{ID_Jamaah:"",Nama_Lengkap:"Ahmad Fauzan",Jenis_Kelamin:"Laki-laki",Tanggal_Lahir:"2015-03-21",Tempat_Lahir:"Ketapang",Kelompok:t,Kelas:"A4",Dapukan:"",Nama_Wali:"Bpk. Suryanto",No_HP:"081234567890",No_HP_Jamaah:"",Alamat:"Jl. Merdeka No. 1",Jenjang:"",Status:"Aktif",No_KK:"6104010101100001",Hubungan_KK:"Anak"},{ID_Jamaah:"",Nama_Lengkap:"Siti Aminah",Jenis_Kelamin:"Wanita",Tanggal_Lahir:"21/07/1990",Tempat_Lahir:"Pontianak",Kelompok:t,Kelas:"",Dapukan:"MT, KU Desa",Nama_Wali:"Mandiri",No_HP:"",No_HP_Jamaah:"085712345678",Alamat:"",Jenjang:"",Status:"Aktif",No_KK:"KK-SITI01",Hubungan_KK:"Kepala Keluarga"}]);const l=XLSX.utils.json_to_sheet(s,{header:JamImpor.KOLOM});l["!cols"]=[14,26,12,13,14,20,7,22,20,15,15,30,11,9,20,16].map(c=>({wch:c})),Object.keys(l).filter(c=>/^[DJKO]\d+$/.test(c)&&!/^[DJKO]1$/.test(c)).forEach(c=>{l[c].t="s",l[c].z="@"});const n=[["PETUNJUK IMPOR JAMAAH AYO NGAJI"],[""],["Kolom wajib","Nama_Lengkap, Jenis_Kelamin (Laki-laki / Wanita), Tanggal_Lahir."],["Tanggal_Lahir","Format 2015-03-21, 21/03/2015, atau 21 Maret 2015. Jenjang dihitung otomatis dari usia."],["Kelompok",JamImpor.multiKel()?'Tulis persis seperti di sheet "Kelompok".':"Diabaikan — semua jamaah masuk kelompok Anda ("+i(Store.myKel())+")."],["Kelas","Khusus Caberawit: A1–A6. Boleh kosong."],["Dapukan",'Boleh lebih dari satu, pisahkan dengan koma. mis. "994, MT". Boleh ditulis manual.'],["No_HP / No_HP_Jamaah","HP wali/orang tua dan HP jamaah (Pra Remaja ke atas). Tulis 08xxxxxxxxxx."],["Jenjang","Kosongkan agar otomatis dari usia. Isi hanya bila ingin mengatur jenjang manual."],["Status","Aktif atau Nonaktif (kosong = Aktif untuk jamaah baru)."],["ID_Jamaah","Kosongkan untuk jamaah baru. Isi ID yang ada untuk memperbarui data jamaah tersebut."],["No_KK","Nomor Kartu Keluarga (16 digit, ketik sebagai TEKS). Anggota keluarga diberi No_KK yang sama. Bila nomor belum tahu, pakai kode bebas berawalan KK- (mis. KK-AHMAD1)."],["Hubungan_KK",HUBUNGAN_KK.join(", ")+"."],[""],["Catatan","• Impor aman diulang: jamaah dengan ID sama, atau nama + tanggal lahir + kelompok sama, akan diperbarui (tidak dobel)."],["","• Bila ada satu baris salah, tidak ada data yang disimpan. Perbaiki baris yang disebutkan lalu impor lagi."],["","• Hapus 2 baris contoh sebelum mengisi data asli. Maksimal 2.000 jamaah per file."]],o=XLSX.utils.book_new();XLSX.utils.book_append_sheet(o,l,"Jamaah");const d=XLSX.utils.aoa_to_sheet(n);d["!cols"]=[{wch:22},{wch:110}],XLSX.utils.book_append_sheet(o,d,"Petunjuk"),JamImpor.multiKel()&&XLSX.utils.book_append_sheet(o,XLSX.utils.aoa_to_sheet([["Nama_Kelompok","Desa / Daerah"]].concat(S.d.kelompok.map(c=>[c.Nama_Kelompok,c.Desa_Daerah||""]))),"Kelompok"),XLSX.writeFile(o,a?"Data Jamaah Ayo Ngaji (untuk diedit).xlsx":"Template Impor Jamaah Ayo Ngaji.xlsx")}catch(i){UI.toast(i.message,"bad")}UI.busy(e,!1)},tgl(e){if(e instanceof Date&&!isNaN(e)){const o=new Date(e.getTime()+432e5);return o.getFullYear()+"-"+String(o.getMonth()+1).padStart(2,"0")+"-"+String(o.getDate()).padStart(2,"0")}if(typeof e=="number"&&e>1e3&&e<8e4)return new Date(Date.UTC(1899,11,30)+Math.floor(e)*864e5).toISOString().slice(0,10);const a=String(e??"").trim(),i={jan:1,feb:2,mar:3,apr:4,mei:5,may:5,jun:6,jul:7,agu:8,agt:8,aug:8,sep:9,okt:10,oct:10,nov:11,des:12,dec:12};let t,s,l,n;if(t=a.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/))s=+t[1],l=+t[2],n=+t[3];else if(t=a.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/))n=+t[1],l=+t[2],s=+t[3];else if((t=a.match(/^(\d{1,2})\s+([a-zA-Z]+)\s+(\d{4})$/))&&i[t[2].slice(0,3).toLowerCase()])n=+t[1],l=i[t[2].slice(0,3).toLowerCase()],s=+t[3];else return a;return s<100&&(s+=s>new Date().getFullYear()%100?1900:2e3),s+"-"+String(l).padStart(2,"0")+"-"+String(n).padStart(2,"0")},hp(e){let a=String(e??"").replace(/[^\d+]/g,"");return/^8\d{7,12}$/.test(a)&&(a="0"+a),a},async parse(e){await Excel.load();const a=XLSX.read(await e.arrayBuffer(),{type:"array",cellDates:!0}),i=n=>String(n).trim().toLowerCase().replace(/[\s_.]+/g,""),t=a.SheetNames.find(n=>i(n)==="jamaah")||a.SheetNames[0],s={nama:"Nama_Lengkap",namalengkap:"Nama_Lengkap",jk:"Jenis_Kelamin",jeniskelamin:"Jenis_Kelamin",tgllahir:"Tanggal_Lahir",tanggallahir:"Tanggal_Lahir",tempatlahir:"Tempat_Lahir",kelompok:"Kelompok",namakelompok:"Kelompok",kelas:"Kelas",dapukan:"Dapukan",namawali:"Nama_Wali",wali:"Nama_Wali",nohp:"No_HP",hpwali:"No_HP",nohpwali:"No_HP",nohpjamaah:"No_HP_Jamaah",hpjamaah:"No_HP_Jamaah",alamat:"Alamat",jenjang:"Jenjang",status:"Status",idjamaah:"ID_Jamaah",id:"ID_Jamaah",nokk:"No_KK",kk:"No_KK",nomorkk:"No_KK",nokartukeluarga:"No_KK",hubungankk:"Hubungan_KK",hubungan:"Hubungan_KK",statusdalamkeluarga:"Hubungan_KK",shdk:"Hubungan_KK"},l=XLSX.utils.sheet_to_json(a.Sheets[t],{defval:"",raw:!0}).map(n=>{const o={};return Object.keys(n).forEach(d=>{const c=s[i(d)];c&&(o[c]=n[d])}),typeof o.No_KK=="number"&&(o.No_KK=o.No_KK>1e15?"!"+o.No_KK.toFixed(0):o.No_KK.toFixed(0)),Object.keys(o).forEach(d=>{o[d]=d==="Tanggal_Lahir"?JamImpor.tgl(o[d]):d==="No_HP"||d==="No_HP_Jamaah"?JamImpor.hp(o[d]):String(o[d]==null?"":o[d]).trim()}),o}).filter(n=>Object.values(n).some(Boolean));if(l.length&&!("Nama_Lengkap"in l[0]))throw new Error('Kolom "Nama_Lengkap" tidak ditemukan. Gunakan template dari tombol Unduh Template.');return l},check(e){const a=[],i=s=>/^(l|p|w|laki|laki-laki|laki laki|pria|wanita|perempuan|ikhwan|akhwat)$/i.test(String(s).trim()),t=s=>S.d.kelompok.some(l=>l.ID_Kelompok===s||l.Nama_Kelompok.trim().toLowerCase()===String(s).trim().toLowerCase().replace(/\s+/g," "));return e.forEach((s,l)=>{const n=`Baris ${l+2}${s.Nama_Lengkap?" ("+s.Nama_Lengkap+")":""}: `;s.Nama_Lengkap?i(s.Jenis_Kelamin)?s.Tanggal_Lahir?JamImpor.multiKel()&&!t(s.Kelompok)?a.push(n+`kelompok "${s.Kelompok}" tidak ditemukan.`):String(s.No_KK||"").startsWith("!")&&a.push(n+"No. KK terbaca sebagai angka oleh Excel sehingga digit terakhirnya hilang. Ubah format kolom No_KK menjadi Teks lalu ketik ulang."):a.push(n+"tanggal lahir wajib diisi."):a.push(n+"jenis kelamin harus Laki-laki atau Wanita."):a.push(n+"nama wajib diisi.")}),a},open(){let e=null;const a=UI.modal({title:"Impor Jamaah dari Excel",size:"lg",body:`<ol class="steps-list">
           <li><b>Unduh template</b>, isi satu baris per jamaah (kolom wajib: Nama, Jenis Kelamin, Tanggal Lahir).
             <div class="mt-2 row-wrap" style="gap:8px"><button class="btn btn-light btn-sm" id="jiTpl"><i class="bi bi-download"></i> Unduh Template Excel</button>
-            ${Store.jamaahScope(true).length ? '<button class="btn btn-light btn-sm" id="jiData"><i class="bi bi-pencil-square"></i> Unduh Data Saat Ini (untuk diedit massal)</button>' : ''}</div></li>
+            ${Store.jamaahScope(!0).length?'<button class="btn btn-light btn-sm" id="jiData"><i class="bi bi-pencil-square"></i> Unduh Data Saat Ini (untuk diedit massal)</button>':""}</div></li>
           <li class="mt-3"><b>Pilih file</b> yang sudah diisi. Data diperiksa dulu sebelum disimpan.
-            <label class="lamp-drop mt-2"><i class="bi bi-file-earmark-spreadsheet"></i><div><b id="jiName">Pilih file .xlsx / .xls / .csv</b><div class="tiny muted">${JamImpor.multiKel() ? 'Kolom Kelompok wajib diisi sesuai nama kelompok' : 'Semua jamaah masuk kelompok ' + esc(Store.kelName(Store.myKel()))} · jenjang dihitung otomatis dari usia</div></div>
+            <label class="lamp-drop mt-2"><i class="bi bi-file-earmark-spreadsheet"></i><div><b id="jiName">Pilih file .xlsx / .xls / .csv</b><div class="tiny muted">${JamImpor.multiKel()?"Kolom Kelompok wajib diisi sesuai nama kelompok":"Semua jamaah masuk kelompok "+esc(Store.kelName(Store.myKel()))} · jenjang dihitung otomatis dari usia</div></div>
             <input type="file" id="jiFile" accept=".xlsx,.xls,.csv" hidden></label></li></ol>
-        <div id="jiPrev" class="mt-3"></div><div id="jiErr" class="form-error mt-2" style="white-space:pre-line" hidden></div>`,
-      foot: '<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="jiGo" disabled><i class="bi bi-cloud-upload"></i> Impor Sekarang</button>'
-    });
-    const err = t => { const e = $('#jiErr', m.el); e.textContent = t || ''; e.hidden = !t; };
-    $('#jiTpl', m.el).onclick = e => JamImpor.template(e.currentTarget, false);
-    const bd = $('#jiData', m.el); if (bd) bd.onclick = e => JamImpor.template(e.currentTarget, true);
-    $('#jiFile', m.el).onchange = async e => {
-      const f = e.target.files[0]; if (!f) return; e.target.value = '';
-      $('#jiName', m.el).textContent = f.name; err(''); rows = null; $('#jiGo', m.el).disabled = true;
-      $('#jiPrev', m.el).innerHTML = '<div class="note"><i class="bi bi-arrow-repeat spin-icon"></i><div>Membaca file…</div></div>';
-      try {
-        const data = await JamImpor.parse(f);
-        if (!data.length) { $('#jiPrev', m.el).innerHTML = ''; return err('File tidak berisi baris data.'); }
-        const ids = new Set(S.d.jamaah.map(j => j.ID_Jamaah));
-        const kelId = v => { const k = S.d.kelompok.find(k => k.ID_Kelompok === v || k.Nama_Kelompok.trim().toLowerCase() === String(v).trim().toLowerCase()); return k ? k.ID_Kelompok : ''; };
-        const ada = new Set(S.d.jamaah.map(j => j.Nama_Lengkap.trim().toLowerCase() + '|' + j.Tanggal_Lahir + '|' + j.ID_Kelompok));
-        const upd = data.filter(r => (r.ID_Jamaah && ids.has(r.ID_Jamaah.toUpperCase())) || ada.has(String(r.Nama_Lengkap).trim().toLowerCase() + '|' + r.Tanggal_Lahir + '|' + (JamImpor.multiKel() ? kelId(r.Kelompok) : Store.myKel()))).length;
-        const perJ = {}; data.forEach(r => { const j = r.Jenjang || (/^\d{4}-\d{2}-\d{2}$/.test(r.Tanggal_Lahir) ? computeJenjang(r.Tanggal_Lahir, S.d.settings.usia) : ''); if (j) perJ[j] = (perJ[j] || 0) + 1; });
-        $('#jiPrev', m.el).innerHTML = `<div class="grid-2"><div class="card kpi compact"><div class="kpi-label">Jamaah di file</div><div class="kpi-value">${data.length}</div><div class="kpi-foot"><span>${data.length - upd} baru · ${upd} diperbarui</span></div></div>
-          <div class="card kpi compact"><div class="kpi-label">Perkiraan jenjang</div><div class="kpi-foot" style="border:0;margin-top:6px"><span>${JENJANG.filter(j => perJ[j]).map(j => esc(j) + ' ' + perJ[j]).join(' · ') || '–'}</span></div></div></div>`;
-        const salah = JamImpor.check(data);
-        if (salah.length) return err('Perbaiki dulu di file:\n• ' + salah.slice(0, 10).join('\n• ') + (salah.length > 10 ? `\n• …dan ${salah.length - 10} lainnya` : ''));
-        rows = data; $('#jiGo', m.el).disabled = false;
-      } catch (x) { $('#jiPrev', m.el).innerHTML = ''; err(x.message); }
-    };
-    $('#jiGo', m.el).onclick = async e => {
-      if (!rows) return;
-      const btn = e.currentTarget; UI.busy(btn, true, 'Mengimpor ' + rows.length + ' jamaah…'); err('');
-      try {
-        const r = await API.run('apiImportJamaah', rows);
-        r.jamaah.forEach(x => Store.upsert('jamaah', x, 'ID_Jamaah'));
-        Store.index(); Store.persist(); m.close(); Router.render();
-        UI.toast(`Impor selesai: ${r.baru} jamaah baru, ${r.ubah} diperbarui.`, 'ok');
-      } catch (x) { err(x.message); UI.busy(btn, false); }
-    };
-  }
-};
-
-/* ───────────────────────── IMPOR KURIKULUM DARI EXCEL ───────────────────────── */
-const KurImpor = {
-  KOLOM_M: ['Kode', 'Jenjang', 'Kelas', 'Kategori', 'Nama_Materi', 'Deskripsi', 'Urutan', 'Status'],
-  KOLOM_T: ['Kode_Materi', 'Jenjang', 'Nama_Materi', 'Deskripsi_Target', 'Indikator', 'Batas_Waktu', 'Status'],
-  /** Template berisi kurikulum pusat saat ini (bisa diedit lalu diimpor ulang) atau contoh bila masih kosong. */
-  async template(btn) {
-    UI.busy(btn, true, 'Menyiapkan…');
-    try {
-      await Excel.load();
-      const mats = S.d.materi.filter(m => m.Pengelola !== 'Ekskul' && JENJANG_TARGET.includes(m.Jenjang))
-        .sort((a, b) => JENJANG.indexOf(a.Jenjang) - JENJANG.indexOf(b.Jenjang) || (a.Kelas || '').localeCompare(b.Kelas || '') || (Number(a.Urutan) || 0) - (Number(b.Urutan) || 0));
-      let M = mats.map(m => ({ Kode: m.ID_Materi, Jenjang: m.Jenjang, Kelas: m.Kelas || '', Kategori: m.Kategori, Nama_Materi: m.Nama_Materi, Deskripsi: m.Deskripsi || '', Urutan: Number(m.Urutan) || 0, Status: m.Status_Aktif || 'Aktif' }));
-      const ids = new Set(mats.map(m => m.ID_Materi));
-      let T = S.d.target.filter(t => ids.has(t.ID_Materi)).map(t => { const m = S.idx.mat.get(t.ID_Materi); return { Kode_Materi: t.ID_Materi, Jenjang: t.Jenjang, Nama_Materi: m ? m.Nama_Materi : '', Deskripsi_Target: t.Deskripsi_Target, Indikator: t.Indikator || '', Batas_Waktu: t.Batas_Waktu || '', Status: t.Status_Aktif || 'Aktif' }; });
-      if (!M.length) {
-        M = [{ Kode: 'M1', Jenjang: 'Caberawit', Kelas: 'A1', Kategori: "Al-Qur'an", Nama_Materi: 'Membaca Iqro 1', Deskripsi: 'Pengenalan huruf hijaiyah', Urutan: 1, Status: 'Aktif' },
-          { Kode: 'M2', Jenjang: 'Remaja', Kelas: '', Kategori: 'Hadits', Nama_Materi: 'Hadits Adab Bergaul', Deskripsi: '', Urutan: 1, Status: 'Aktif' }];
-        T = [{ Kode_Materi: 'M1', Jenjang: '', Nama_Materi: '', Deskripsi_Target: 'Lancar mengenal huruf alif–ya', Indikator: 'Menyebut 28 huruf tanpa salah', Batas_Waktu: 'Semester 1', Status: 'Aktif' },
-          { Kode_Materi: 'M2', Jenjang: '', Nama_Materi: '', Deskripsi_Target: 'Hafal 3 hadits adab', Indikator: 'Setoran hafalan ke guru', Batas_Waktu: 'Semester 2', Status: 'Aktif' }];
-      }
-      const P = [['PETUNJUK IMPOR KURIKULUM AYO NGAJI'], [''],
-        ['Sheet "Materi" — satu baris per materi:'], ['  Kode', 'Kode bebas (mis. M1) untuk materi baru, atau ID materi yang sudah ada (mis. MAT-1A2B3C4D) untuk memperbarui.'],
-        ['  Jenjang', 'Balita, PAUD/TK, Caberawit, Pra Remaja, Remaja, atau Usia Nikah (wajib).'], ['  Kelas', 'Khusus Caberawit: A1–A6. Kosongkan = semua kelas.'],
-        ['  Kategori', "Wajib, mis. Al-Qur'an, Hadits, Fiqih, Akhlak."], ['  Nama_Materi', 'Wajib.'], ['  Deskripsi, Urutan', 'Opsional.'], ['  Status', 'Aktif atau Nonaktif (kosong = Aktif).'], [''],
-        ['Sheet "Target" — satu baris per target pencapaian:'], ['  Kode_Materi', 'Kode materi dari sheet Materi (atau ID materi yang sudah ada).'],
-        ['  Jenjang + Nama_Materi', 'Alternatif bila Kode_Materi kosong: materi dicari dari namanya.'], ['  Deskripsi_Target', 'Wajib.'], ['  Indikator, Batas_Waktu', 'Opsional.'], [''],
-        ['Catatan:'], ['  • Impor aman diulang: materi/target yang sama diperbarui, tidak digandakan.'], ['  • Bila ada satu baris salah, tidak ada data yang disimpan — perbaiki lalu impor lagi.'],
-        ['  • Menghapus baris di file TIDAK menghapus materi di aplikasi. Gunakan Status = Nonaktif atau hapus dari aplikasi.'],
-        ['  • Materi Dewasa & ekstrakurikuler tidak diimpor lewat file ini.']];
-      const wb = XLSX.utils.book_new();
-      const wsM = XLSX.utils.json_to_sheet(M, { header: KurImpor.KOLOM_M }); wsM['!cols'] = [14, 12, 7, 16, 36, 40, 8, 10].map(w => ({ wch: w }));
-      const wsT = XLSX.utils.json_to_sheet(T, { header: KurImpor.KOLOM_T }); wsT['!cols'] = [16, 12, 30, 40, 40, 14, 10].map(w => ({ wch: w }));
-      const wsP = XLSX.utils.aoa_to_sheet(P); wsP['!cols'] = [{ wch: 26 }, { wch: 100 }];
-      XLSX.utils.book_append_sheet(wb, wsM, 'Materi'); XLSX.utils.book_append_sheet(wb, wsT, 'Target'); XLSX.utils.book_append_sheet(wb, wsP, 'Petunjuk');
-      XLSX.writeFile(wb, 'Template Kurikulum Ayo Ngaji.xlsx');
-      UI.toast(mats.length ? 'Template berisi kurikulum saat ini diunduh. Edit lalu impor kembali.' : 'Template contoh diunduh.', 'ok');
-    } catch (e) { UI.toast(e.message, 'bad'); }
-    UI.busy(btn, false);
-  },
-  /** Baca file Excel → {materi, target}. Nama kolom tidak peka huruf besar/kecil & spasi. */
-  async parse(file) {
-    await Excel.load();
-    const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' });
-    const norm = v => String(v).trim().toLowerCase().replace(/[\s_]+/g, '');
-    const sheet = name => { const n = wb.SheetNames.find(x => norm(x) === norm(name)); return n ? wb.Sheets[n] : null; };
-    const rows = (ws, cols) => {
-      if (!ws) return [];
-      return XLSX.utils.sheet_to_json(ws, { defval: '', raw: false }).map(r => {
-        const o = {}; Object.keys(r).forEach(k => { const c = cols.find(x => norm(x) === norm(k)); if (c) o[c] = String(r[k]).trim(); });
-        return o;
-      }).filter(o => Object.values(o).some(Boolean));
-    };
-    const materi = rows(sheet('Materi'), KurImpor.KOLOM_M), target = rows(sheet('Target'), KurImpor.KOLOM_T);
-    if (!sheet('Materi') && !sheet('Target')) throw new Error('Sheet "Materi" atau "Target" tidak ditemukan. Gunakan template dari tombol Unduh Template.');
-    return { materi, target };
-  },
-  open() {
-    let data = null;
-    const m = UI.modal({
-      title: 'Impor Materi & Target dari Excel', size: 'lg',
-      body: `<ol class="steps-list">
+        <div id="jiPrev" class="mt-3"></div><div id="jiErr" class="form-error mt-2" style="white-space:pre-line" hidden></div>`,foot:'<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="jiGo" disabled><i class="bi bi-cloud-upload"></i> Impor Sekarang</button>'}),i=s=>{const l=$("#jiErr",a.el);l.textContent=s||"",l.hidden=!s};$("#jiTpl",a.el).onclick=s=>JamImpor.template(s.currentTarget,!1);const t=$("#jiData",a.el);t&&(t.onclick=s=>JamImpor.template(s.currentTarget,!0)),$("#jiFile",a.el).onchange=async s=>{const l=s.target.files[0];if(l){s.target.value="",$("#jiName",a.el).textContent=l.name,i(""),e=null,$("#jiGo",a.el).disabled=!0,$("#jiPrev",a.el).innerHTML='<div class="note"><i class="bi bi-arrow-repeat spin-icon"></i><div>Membaca file…</div></div>';try{const n=await JamImpor.parse(l);if(!n.length)return $("#jiPrev",a.el).innerHTML="",i("File tidak berisi baris data.");const o=new Set(S.d.jamaah.map(k=>k.ID_Jamaah)),d=k=>{const u=S.d.kelompok.find(b=>b.ID_Kelompok===k||b.Nama_Kelompok.trim().toLowerCase()===String(k).trim().toLowerCase());return u?u.ID_Kelompok:""},c=new Set(S.d.jamaah.map(k=>k.Nama_Lengkap.trim().toLowerCase()+"|"+k.Tanggal_Lahir+"|"+k.ID_Kelompok)),r=n.filter(k=>k.ID_Jamaah&&o.has(k.ID_Jamaah.toUpperCase())||c.has(String(k.Nama_Lengkap).trim().toLowerCase()+"|"+k.Tanggal_Lahir+"|"+(JamImpor.multiKel()?d(k.Kelompok):Store.myKel()))).length,p={};n.forEach(k=>{const u=k.Jenjang||(/^\d{4}-\d{2}-\d{2}$/.test(k.Tanggal_Lahir)?computeJenjang(k.Tanggal_Lahir,S.d.settings.usia):"");u&&(p[u]=(p[u]||0)+1)}),$("#jiPrev",a.el).innerHTML=`<div class="grid-2"><div class="card kpi compact"><div class="kpi-label">Jamaah di file</div><div class="kpi-value">${n.length}</div><div class="kpi-foot"><span>${n.length-r} baru · ${r} diperbarui</span></div></div>
+          <div class="card kpi compact"><div class="kpi-label">Perkiraan jenjang</div><div class="kpi-foot" style="border:0;margin-top:6px"><span>${JENJANG.filter(k=>p[k]).map(k=>esc(k)+" "+p[k]).join(" · ")||"–"}</span></div></div></div>`;const m=JamImpor.check(n);if(m.length)return i(`Perbaiki dulu di file:
+• `+m.slice(0,10).join(`
+• `)+(m.length>10?`
+• …dan ${m.length-10} lainnya`:""));e=n,$("#jiGo",a.el).disabled=!1}catch(n){$("#jiPrev",a.el).innerHTML="",i(n.message)}}},$("#jiGo",a.el).onclick=async s=>{if(!e)return;const l=s.currentTarget;UI.busy(l,!0,"Mengimpor "+e.length+" jamaah…"),i("");try{const n=await API.run("apiImportJamaah",e);n.jamaah.forEach(o=>Store.upsert("jamaah",o,"ID_Jamaah")),Store.index(),Store.persist(),a.close(),Router.render(),UI.toast(`Impor selesai: ${n.baru} jamaah baru, ${n.ubah} diperbarui.`,"ok")}catch(n){i(n.message),UI.busy(l,!1)}}}},KurImpor={KOLOM_M:["Kode","Jenjang","Kelas","Kategori","Nama_Materi","Deskripsi","Urutan","Status"],KOLOM_T:["Kode_Materi","Jenjang","Nama_Materi","Deskripsi_Target","Indikator","Batas_Waktu","Status"],async template(e){UI.busy(e,!0,"Menyiapkan…");try{await Excel.load();const a=S.d.materi.filter(r=>r.Pengelola!=="Ekskul"&&JENJANG_TARGET.includes(r.Jenjang)).sort((r,p)=>JENJANG.indexOf(r.Jenjang)-JENJANG.indexOf(p.Jenjang)||(r.Kelas||"").localeCompare(p.Kelas||"")||(Number(r.Urutan)||0)-(Number(p.Urutan)||0));let i=a.map(r=>({Kode:r.ID_Materi,Jenjang:r.Jenjang,Kelas:r.Kelas||"",Kategori:r.Kategori,Nama_Materi:r.Nama_Materi,Deskripsi:r.Deskripsi||"",Urutan:Number(r.Urutan)||0,Status:r.Status_Aktif||"Aktif"}));const t=new Set(a.map(r=>r.ID_Materi));let s=S.d.target.filter(r=>t.has(r.ID_Materi)).map(r=>{const p=S.idx.mat.get(r.ID_Materi);return{Kode_Materi:r.ID_Materi,Jenjang:r.Jenjang,Nama_Materi:p?p.Nama_Materi:"",Deskripsi_Target:r.Deskripsi_Target,Indikator:r.Indikator||"",Batas_Waktu:r.Batas_Waktu||"",Status:r.Status_Aktif||"Aktif"}});i.length||(i=[{Kode:"M1",Jenjang:"Caberawit",Kelas:"A1",Kategori:"Al-Qur'an",Nama_Materi:"Membaca Iqro 1",Deskripsi:"Pengenalan huruf hijaiyah",Urutan:1,Status:"Aktif"},{Kode:"M2",Jenjang:"Remaja",Kelas:"",Kategori:"Hadits",Nama_Materi:"Hadits Adab Bergaul",Deskripsi:"",Urutan:1,Status:"Aktif"}],s=[{Kode_Materi:"M1",Jenjang:"",Nama_Materi:"",Deskripsi_Target:"Lancar mengenal huruf alif–ya",Indikator:"Menyebut 28 huruf tanpa salah",Batas_Waktu:"Semester 1",Status:"Aktif"},{Kode_Materi:"M2",Jenjang:"",Nama_Materi:"",Deskripsi_Target:"Hafal 3 hadits adab",Indikator:"Setoran hafalan ke guru",Batas_Waktu:"Semester 2",Status:"Aktif"}]);const l=[["PETUNJUK IMPOR KURIKULUM AYO NGAJI"],[""],['Sheet "Materi" — satu baris per materi:'],["  Kode","Kode bebas (mis. M1) untuk materi baru, atau ID materi yang sudah ada (mis. MAT-1A2B3C4D) untuk memperbarui."],["  Jenjang","Balita, PAUD/TK, Caberawit, Pra Remaja, Remaja, atau Usia Nikah (wajib)."],["  Kelas","Khusus Caberawit: A1–A6. Kosongkan = semua kelas."],["  Kategori","Wajib, mis. Al-Qur'an, Hadits, Fiqih, Akhlak."],["  Nama_Materi","Wajib."],["  Deskripsi, Urutan","Opsional."],["  Status","Aktif atau Nonaktif (kosong = Aktif)."],[""],['Sheet "Target" — satu baris per target pencapaian:'],["  Kode_Materi","Kode materi dari sheet Materi (atau ID materi yang sudah ada)."],["  Jenjang + Nama_Materi","Alternatif bila Kode_Materi kosong: materi dicari dari namanya."],["  Deskripsi_Target","Wajib."],["  Indikator, Batas_Waktu","Opsional."],[""],["Catatan:"],["  • Impor aman diulang: materi/target yang sama diperbarui, tidak digandakan."],["  • Bila ada satu baris salah, tidak ada data yang disimpan — perbaiki lalu impor lagi."],["  • Menghapus baris di file TIDAK menghapus materi di aplikasi. Gunakan Status = Nonaktif atau hapus dari aplikasi."],["  • Materi Dewasa & ekstrakurikuler tidak diimpor lewat file ini."]],n=XLSX.utils.book_new(),o=XLSX.utils.json_to_sheet(i,{header:KurImpor.KOLOM_M});o["!cols"]=[14,12,7,16,36,40,8,10].map(r=>({wch:r}));const d=XLSX.utils.json_to_sheet(s,{header:KurImpor.KOLOM_T});d["!cols"]=[16,12,30,40,40,14,10].map(r=>({wch:r}));const c=XLSX.utils.aoa_to_sheet(l);c["!cols"]=[{wch:26},{wch:100}],XLSX.utils.book_append_sheet(n,o,"Materi"),XLSX.utils.book_append_sheet(n,d,"Target"),XLSX.utils.book_append_sheet(n,c,"Petunjuk"),XLSX.writeFile(n,"Template Kurikulum Ayo Ngaji.xlsx"),UI.toast(a.length?"Template berisi kurikulum saat ini diunduh. Edit lalu impor kembali.":"Template contoh diunduh.","ok")}catch(a){UI.toast(a.message,"bad")}UI.busy(e,!1)},async parse(e){await Excel.load();const a=XLSX.read(await e.arrayBuffer(),{type:"array"}),i=o=>String(o).trim().toLowerCase().replace(/[\s_]+/g,""),t=o=>{const d=a.SheetNames.find(c=>i(c)===i(o));return d?a.Sheets[d]:null},s=(o,d)=>o?XLSX.utils.sheet_to_json(o,{defval:"",raw:!1}).map(c=>{const r={};return Object.keys(c).forEach(p=>{const m=d.find(k=>i(k)===i(p));m&&(r[m]=String(c[p]).trim())}),r}).filter(c=>Object.values(c).some(Boolean)):[],l=s(t("Materi"),KurImpor.KOLOM_M),n=s(t("Target"),KurImpor.KOLOM_T);if(!t("Materi")&&!t("Target"))throw new Error('Sheet "Materi" atau "Target" tidak ditemukan. Gunakan template dari tombol Unduh Template.');return{materi:l,target:n}},open(){let e=null;const a=UI.modal({title:"Impor Materi & Target dari Excel",size:"lg",body:`<ol class="steps-list">
           <li><b>Unduh template.</b> Berisi kurikulum pusat saat ini (atau contoh bila masih kosong), sheet <i>Materi</i>, <i>Target</i>, dan <i>Petunjuk</i>.
             <div class="mt-2"><button class="btn btn-light btn-sm" id="kiTpl"><i class="bi bi-download"></i> Unduh Template Excel</button></div></li>
           <li class="mt-3"><b>Isi atau ubah</b> baris materi & target, lalu simpan.</li>
           <li class="mt-3"><b>Pilih file</b> untuk diperiksa sebelum disimpan.
             <label class="lamp-drop mt-2"><i class="bi bi-file-earmark-spreadsheet"></i><div><b id="kiName">Pilih file .xlsx</b><div class="tiny muted">Hanya kurikulum pusat Balita–Usia Nikah</div></div><input type="file" id="kiFile" accept=".xlsx,.xls" hidden></label></li></ol>
-        <div id="kiPrev" class="mt-3"></div><div id="kiErr" class="form-error mt-2" style="white-space:pre-line" hidden></div>`,
-      foot: '<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="kiGo" disabled><i class="bi bi-cloud-upload"></i> Impor Sekarang</button>'
-    });
-    const err = t => { const e = $('#kiErr', m.el); e.textContent = t || ''; e.hidden = !t; };
-    $('#kiTpl', m.el).onclick = e => KurImpor.template(e.currentTarget);
-    $('#kiFile', m.el).onchange = async e => {
-      const f = e.target.files[0]; if (!f) return;
-      $('#kiName', m.el).textContent = f.name; err(''); data = null; $('#kiGo', m.el).disabled = true;
-      $('#kiPrev', m.el).innerHTML = '<div class="note"><i class="bi bi-arrow-repeat spin-icon"></i><div>Membaca file…</div></div>';
-      try {
-        data = await KurImpor.parse(f);
-        const jjOk = v => JENJANG_TARGET.some(j => j.toLowerCase() === String(v).trim().toLowerCase());
-        const salah = data.materi.map((r, i) => !jjOk(r.Jenjang) ? `Materi baris ${i + 2}: jenjang "${r.Jenjang}" tidak dikenal.` : !r.Nama_Materi || !r.Kategori ? `Materi baris ${i + 2}: Kategori & Nama_Materi wajib.` : '')
-          .concat(data.target.map((r, i) => !r.Deskripsi_Target ? `Target baris ${i + 2}: Deskripsi_Target wajib.` : !r.Kode_Materi && !r.Nama_Materi ? `Target baris ${i + 2}: isi Kode_Materi atau Nama_Materi.` : '')).filter(Boolean);
-        const perJ = JENJANG_TARGET.map(j => [j, data.materi.filter(r => String(r.Jenjang).trim().toLowerCase() === j.toLowerCase()).length]).filter(x => x[1]);
-        $('#kiPrev', m.el).innerHTML = `<div class="grid-2"><div class="card kpi compact"><div class="kpi-label">Materi di file</div><div class="kpi-value">${data.materi.length}</div><div class="kpi-foot"><span>${perJ.map(([j, n]) => esc(j) + ' ' + n).join(' · ') || '–'}</span></div></div>
-          <div class="card kpi compact"><div class="kpi-label">Target di file</div><div class="kpi-value">${data.target.length}</div><div class="kpi-foot"><span>Materi & target yang sudah ada akan diperbarui</span></div></div></div>`;
-        if (salah.length) { err('Perbaiki dulu:\n• ' + salah.slice(0, 10).join('\n• ') + (salah.length > 10 ? `\n• …dan ${salah.length - 10} lainnya` : '')); data = null; return; }
-        if (!data.materi.length && !data.target.length) { err('File tidak berisi baris data.'); data = null; return; }
-        $('#kiGo', m.el).disabled = false;
-      } catch (x) { $('#kiPrev', m.el).innerHTML = ''; err(x.message); data = null; }
-    };
-    $('#kiGo', m.el).onclick = async e => {
-      if (!data) return;
-      const btn = e.currentTarget; UI.busy(btn, true, 'Mengimpor…'); err('');
-      try {
-        const r = await API.run('apiImportKurikulum', data);
-        r.materi.forEach(x => Store.upsert('materi', x, 'ID_Materi'));
-        r.target.forEach(x => Store.upsert('target', x, 'ID_Target'));
-        Store.index(); Store.persist(); m.close(); Router.render();
-        UI.toast(`Impor selesai: ${r.materiBaru} materi baru, ${r.materiUbah} diperbarui · ${r.targetBaru} target baru, ${r.targetUbah} diperbarui.`, 'ok');
-      } catch (x) { err(x.message); UI.busy(btn, false); }
-    };
-  }
-};
-
-/* ───────────────────────── KURIKULUM ───────────────────────── */
-Pages.kurikulum = {
-  render() {
-    if (!Store.jj().includes(S.ui.kur.jenjang)) S.ui.kur.jenjang = Store.jj()[0] || 'Caberawit';
-    const jj = S.ui.kur.jenjang, master = Store.isAdm(), dewasa = jj === 'Dewasa', guru = Store.isGuru();
-    const kf = S.ui.kur.kelas;
-    const kelasOk = m => jj !== 'Caberawit' || kf === 'ALL' || !m.Kelas || m.Kelas === kf;
-    const eks = dewasa ? [] : S.d.materi.filter(m => m.Pengelola === 'Ekskul' && m.Jenjang === jj && Store.inScope(m) && kelasOk(m)).sort((a, b) => (Number(a.Urutan) || 0) - (Number(b.Urutan) || 0));
-    const canEks = !dewasa && (master || (guru && Store.guruJJ().includes(jj)));
-    const mats = S.d.materi.filter(m => m.Pengelola !== 'Ekskul' && m.Jenjang === jj && (!dewasa || Store.inScope(m)) && (jj !== 'Caberawit' || kf === 'ALL' || !m.Kelas || m.Kelas === kf)).sort((a, b) => (a.ID_Kelompok || '').localeCompare(b.ID_Kelompok || '') || (Number(a.Urutan) || 0) - (Number(b.Urutan) || 0));
-    const canEdit = dewasa ? !master : master;
-    const tgCount = j => S.d.target.filter(t => t.Jenjang === j && t.Status_Aktif !== 'Nonaktif').length;
-
-    const card = m => {
-      const tg = S.d.target.filter(t => t.ID_Materi === m.ID_Materi);
-      return `<div class="card materi-card ${m.Status_Aktif === 'Nonaktif' ? 'off' : ''}">
-        <div class="row"><span class="cur-item code" style="padding:0;border:none">${esc(m.ID_Materi)}</span><span class="badge b-outline">${esc(m.Kategori)}</span>${jj === 'Caberawit' ? (m.Kelas ? kelasBadge(m.Kelas) : '<span class="badge b-mint">Semua kelas</span>') : ''}${m.Status_Aktif === 'Nonaktif' ? '<span class="badge b-bad">Nonaktif</span>' : ''}<span class="spacer"></span>
-          ${canEdit ? `<button class="icon-btn sm" aria-label="Lampiran materi" title="Lampiran file" onclick="Lampiran.open('materi','${m.ID_Materi}')"><i class="bi bi-paperclip"></i></button><button class="icon-btn sm" aria-label="Ubah materi" onclick="Pages.kurikulum.materiForm('${m.ID_Materi}')"><i class="bi bi-pencil"></i></button>` : ''}${canEdit || master ? `<button class="icon-btn sm" aria-label="Hapus materi" title="Hapus materi" onclick="Pages.kurikulum.removeMateri('${m.ID_Materi}')"><i class="bi bi-trash3" style="color:var(--bad)"></i></button>` : ''}</div>
-        <div class="card-title">${esc(m.Nama_Materi)}</div>
-        ${m.Deskripsi ? `<p class="muted small">${esc(m.Deskripsi)}</p>` : ''}
-        ${Lampiran.chips(m.Lampiran)}
-        ${dewasa ? `<div class="tiny muted"><i class="bi bi-people"></i> ${esc(Store.kelName(m.ID_Kelompok))}</div>` : `
-          <div class="row"><span class="field-label small">Target Pencapaian (${tg.length})</span><span class="spacer"></span>${canEdit ? `<button class="btn btn-soft btn-sm" onclick="Pages.kurikulum.targetForm(null,'${m.ID_Materi}')"><i class="bi bi-plus"></i> Target</button>` : ''}</div>
-          ${tg.length ? `<ul class="target-list">${tg.map(t => `<li class="${t.Status_Aktif === 'Nonaktif' ? 'faint' : ''}"><i class="bi bi-bullseye"></i><div class="grow"><div class="cell-strong">${esc(t.Deskripsi_Target)}</div><div class="cell-sub">${esc(t.Indikator || '')}${t.Batas_Waktu ? ' · ' + esc(t.Batas_Waktu) : ''}</div>${Lampiran.chips(t.Lampiran)}</div>${canEdit ? `<button class="icon-btn sm" aria-label="Lampiran target" title="Lampiran file" onclick="Lampiran.open('target','${t.ID_Target}')"><i class="bi bi-paperclip"></i></button><button class="icon-btn sm" aria-label="Ubah target" onclick="Pages.kurikulum.targetForm('${t.ID_Target}')"><i class="bi bi-pencil"></i></button>` : ''}</li>`).join('')}</ul>` : '<p class="tiny muted">Belum ada target.</p>'}`}
-      </div>`;
-    };
-
-    const ekCard = m => `<div class="card materi-card eks-card ${m.Status_Aktif === 'Nonaktif' ? 'off' : ''}">
-        <div class="row"><span class="badge b-gold"><i class="bi bi-stars"></i> Ekskul</span><span class="badge b-outline">${esc(m.Kategori)}</span>${jj === 'Caberawit' ? (m.Kelas ? kelasBadge(m.Kelas) : '<span class="badge b-mint">Semua kelas</span>') : ''}${m.Status_Aktif === 'Nonaktif' ? '<span class="badge b-bad">Nonaktif</span>' : ''}<span class="spacer"></span>
-          ${Pages.kurikulum.canEks(m) ? `<button class="icon-btn sm" aria-label="Lampiran materi ekstrakurikuler" title="Lampiran file" onclick="Lampiran.open('materi','${m.ID_Materi}')"><i class="bi bi-paperclip"></i></button><button class="icon-btn sm" aria-label="Ubah materi ekstrakurikuler" onclick="Pages.kurikulum.materiForm('${m.ID_Materi}')"><i class="bi bi-pencil"></i></button><button class="icon-btn sm" aria-label="Hapus materi ekstrakurikuler" title="Hapus" onclick="Pages.kurikulum.removeMateri('${m.ID_Materi}')"><i class="bi bi-trash3" style="color:var(--bad)"></i></button>` : ''}</div>
-        <div class="card-title">${esc(m.Nama_Materi)}</div>
-        ${m.Deskripsi ? `<p class="muted small">${esc(m.Deskripsi)}</p>` : ''}
-        ${Lampiran.chips(m.Lampiran)}
-        <div class="tiny muted"><i class="bi bi-people"></i> ${m.ID_Kelompok === KEL_SEMUA || !m.ID_Kelompok ? 'Semua kelompok' : esc(Store.kelName(m.ID_Kelompok))}</div>
-      </div>`;
-    const eksSection = dewasa ? '' : `
-      <div class="card-head section-gap" style="padding:0;margin-bottom:12px"><div><div class="card-title"><i class="bi bi-stars"></i> Materi Ekstrakurikuler — ${esc(jj)}</div><div class="card-sub">Ditambahkan Master Admin / Admin PPG (semua kelompok) atau Guru pengajar jenjang ini (kelompoknya). Bisa dipilih saat membuat sesi kegiatan, tanpa target pencapaian.</div></div>
-        ${canEks ? `<button class="btn btn-gold btn-sm" onclick="Pages.kurikulum.materiForm(null, true)"><i class="bi bi-plus-lg"></i> Tambah Ekstrakurikuler</button>` : ''}</div>
-      ${eks.length ? `<div class="grid-3">${eks.map(ekCard).join('')}</div>` : `<div class="card">${emptyState('bi-stars', 'Belum ada materi ekstrakurikuler untuk jenjang ini.')}</div>`}`;
-    $('#page-kurikulum').innerHTML = pageHead('Pembinaan <i class="bi bi-chevron-right"></i> <b>Kurikulum & Materi</b>', 'Kurikulum & Materi',
-      `Materi dan target pencapaian ${JENJANG_TARGET.length} jenjang (Balita–Usia Nikah) disusun Master Admin / Admin PPG (seragam semua kelompok). Materi Dewasa disusun Admin Kelompok masing-masing.`,
-      (canEdit ? `<button class="btn btn-primary" onclick="Pages.kurikulum.materiForm()"><i class="bi bi-plus-lg"></i> Tambah Materi ${esc(jj)}${jj === 'Caberawit' && kf !== 'ALL' ? ' · Kelas ' + kf : ''}</button>` : '') +
-      (canEks ? `<button class="btn btn-gold" onclick="Pages.kurikulum.materiForm(null, true)"><i class="bi bi-stars"></i> Tambah Ekstrakurikuler</button>` : '') +
-      (Store.isAdm() ? `<button class="btn btn-light" onclick="KurImpor.open()"><i class="bi bi-file-earmark-arrow-up"></i> Impor Excel</button>` : '')) + `
-      <div class="tabs" role="tablist">${Store.jj().map(j => `<button role="tab" aria-selected="${j === jj}" class="${j === jj ? 'active' : ''}" onclick="S.ui.kur.jenjang='${j}';Pages.kurikulum.render()">${esc(j)} <span class="badge ${j === jj ? 'b-ok' : 'b-outline'}">${S.d.materi.filter(m => m.Jenjang === j && (j !== 'Dewasa' || Store.inScope(m))).length}</span></button>`).join('')}</div>
-      ${Dokumen.panel(jj)}
-      ${jj === 'Caberawit' ? `<div class="chips mb-3" role="tablist" aria-label="Filter kelas materi">
-        <button class="chip ${kf === 'ALL' ? 'active' : ''}" onclick="S.ui.kur.kelas='ALL';Pages.kurikulum.render()"><i class="bi bi-mortarboard"></i> Semua Kelas <span class="count">${S.d.materi.filter(m => m.Jenjang === 'Caberawit').length}</span></button>
-        ${KELAS.map(k => `<button class="chip ${kf === k ? 'active' : ''}" onclick="S.ui.kur.kelas='${k}';Pages.kurikulum.render()">Kelas ${k} <span class="count">${S.d.materi.filter(m => m.Jenjang === 'Caberawit' && (!m.Kelas || m.Kelas === k)).length}</span></button>`).join('')}</div>` : ''}
-      <div class="note ${dewasa ? 'gold' : ''} mb-3"><i class="bi ${dewasa ? 'bi-people' : 'bi-shield-check'}"></i><div>${dewasa
-        ? `<b>Jenjang Dewasa</b> memakai kajian tematik mandiri. Materi disusun oleh <b>Admin Kelompok</b> untuk kelompoknya sendiri, <b>tanpa target pencapaian</b>.${master ? ' Anda (Master Admin) dapat melihat dan menghapus materi semua kelompok.' : ''}`
-        : `Dikelola <b>Master Admin / Admin PPG (Pusat)</b> · ${mats.length} materi · ${tgCount(jj)} target aktif.${master ? '' : guru ? ' Guru dapat memilih materi ini saat membuat sesi dan mencatat capaiannya.' : ' Admin Kelompok dapat memilih materi ini saat membuat kegiatan.'}`}</div></div>
-      ${mats.length ? `<div class="grid-3">${mats.map(card).join('')}</div>` : `<div class="card">${emptyState('bi-journal-x', dewasa && master ? 'Belum ada materi Dewasa dari kelompok.' : 'Belum ada materi untuk jenjang ini.')}</div>`}${eksSection}`;
-  },
-  /** Boleh ubah/hapus materi ekskul m? */
-  canEks(m) {
-    if (Store.isAdm()) return m.Jenjang !== 'Dewasa' || Store.isMaster();
-    if (!Store.isGuru() || !Store.guruJJ().includes(m.Jenjang)) return false;
-    return Store.guruSemua() || String(m.ID_Kelompok) === Store.myKel();
-  },
-
-  materiForm(id, ekskul) {
-    const m0 = id ? S.idx.mat.get(id) : null;
-    const jj = m0 ? m0.Jenjang : S.ui.kur.jenjang;
-    const eks = m0 ? m0.Pengelola === 'Ekskul' : !!ekskul;
-    const m = UI.modal({
-      title: (m0 ? 'Ubah' : 'Tambah') + (eks ? ' Materi Ekstrakurikuler — ' : ' Materi — ') + jj,
-      body: `<form id="matForm" class="form-grid two">
-        <label class="field"><span class="field-label">${eks ? 'Bidang ekstrakurikuler' : 'Kategori <span class="req">*</span>'}</span><input class="input" name="Kategori" list="katList" maxlength="60" value="${attr(m0 ? m0.Kategori : (eks ? 'Ekstrakurikuler' : ''))}" placeholder="${eks ? 'mis. Tahfidz, Kaligrafi, Pencak Silat, Hadroh' : "mis. Al-Qur'an, Hadits, Fiqih"}"><datalist id="katList">${[...new Set(S.d.materi.map(x => x.Kategori))].map(k => `<option value="${attr(k)}">`).join('')}</datalist></label>
-        ${jj === 'Caberawit' ? `<label class="field span-2"><span class="field-label">Kelas</span><select class="select" name="Kelas">${opt('', 'Semua kelas (A1–A6)', m0 ? m0.Kelas : (S.ui.kur.kelas === 'ALL' ? '' : S.ui.kur.kelas))}${KELAS.map(x => opt(x, 'Kelas ' + x, m0 ? m0.Kelas : (S.ui.kur.kelas === 'ALL' ? '' : S.ui.kur.kelas))).join('')}</select><span class="field-help">Pilih satu kelas bila materi hanya diajarkan di kelas itu.</span></label>` : ''}
-        <label class="field"><span class="field-label">Urutan / Semester</span><input class="input" type="number" min="0" max="999" name="Urutan" value="${attr(m0 ? m0.Urutan : S.d.materi.filter(x => x.Jenjang === jj).length + 1)}"></label>
-        <label class="field span-2"><span class="field-label">Nama materi <span class="req">*</span></span><input class="input" name="Nama_Materi" maxlength="150" value="${attr(m0 ? m0.Nama_Materi : '')}"></label>
-        <label class="field span-2"><span class="field-label">Deskripsi</span><textarea class="textarea" name="Deskripsi" maxlength="500">${esc(m0 ? m0.Deskripsi : '')}</textarea></label>
-        <label class="field"><span class="field-label">Status</span><select class="select" name="Status_Aktif">${opt('Aktif', 'Aktif', m0 ? m0.Status_Aktif : 'Aktif')}${opt('Nonaktif', 'Nonaktif', m0 && m0.Status_Aktif)}</select></label>
-        <div id="matErr" class="form-error span-2" hidden></div></form>`,
-      foot: `<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="matSave"><i class="bi bi-check2"></i> Simpan</button>`
-    });
-    $('#matSave', m.el).onclick = () => {
-      const fd = Object.fromEntries(new FormData($('#matForm', m.el)).entries());
-      if ((!eks && !fd.Kategori.trim()) || !fd.Nama_Materi.trim()) { const e = $('#matErr', m.el); e.textContent = eks ? 'Nama materi wajib diisi.' : 'Kategori dan nama materi wajib diisi.'; e.hidden = false; return; }
-      if (eks && !fd.Kategori.trim()) fd.Kategori = 'Ekstrakurikuler';
-      const rec = Object.assign(eks
-        ? { ID_Materi: m0 ? m0.ID_Materi : uid('EKS'), Jenjang: jj, Pengelola: 'Ekskul', ID_Kelompok: m0 ? m0.ID_Kelompok : (Store.isAdm() || Store.guruSemua() ? KEL_SEMUA : Store.myKel()) }
-        : { ID_Materi: m0 ? m0.ID_Materi : uid('MAT'), Jenjang: jj, Pengelola: jj === 'Dewasa' ? 'Kelompok' : 'Pusat', ID_Kelompok: jj === 'Dewasa' ? Store.myKel() : '' }, fd, { Kelas: jj === 'Caberawit' ? (fd.Kelas || '') : '' });
-      m.close();
-      const prev = S.d.materi;
-      App.mutate({ apply: () => Store.upsert('materi', rec, 'ID_Materi'), rollback: () => { S.d.materi = prev; }, call: () => API.run('apiSaveMateri', rec), okMsg: 'Materi disimpan.', onSaved: r => Store.upsert('materi', r, 'ID_Materi') }).catch(() => {});
-    };
-  },
-
-  async removeMateri(id) {
-    const m = S.idx.mat.get(id);
-    if (!m) return;
-    const tIds = new Set(S.d.target.filter(t => t.ID_Materi === id).map(t => t.ID_Target));
-    const nKeg = S.d.kegiatan.filter(k => [k.ID_Materi, k.ID_Materi_2, k.ID_Materi_3].includes(id)).length;
-    const info = [tIds.size ? `<b>${tIds.size} target</b> beserta capaian jamaahnya ikut terhapus` : '', nKeg ? `<b>${nKeg} sesi kegiatan</b> dilepas dari materi ini` : ''].filter(Boolean).join(', ');
-    if (!(await UI.confirm(`Hapus materi <b>${esc(m.Nama_Materi)}</b>${m.Kelas ? ' (Kelas ' + esc(m.Kelas) + ')' : ''}?${info ? ' ' + info + '.' : ''} Tindakan ini tidak bisa dikembalikan. Untuk menyembunyikan saja, ubah status menjadi Nonaktif.`, { ok: 'Hapus Materi', danger: true }))) return;
-    const pm = S.d.materi, pt = S.d.target, pc = S.d.capaian, pk = S.d.kegiatan;
-    App.mutate({
-      apply: () => {
-        S.d.materi = pm.filter(x => x.ID_Materi !== id); S.d.target = pt.filter(t => t.ID_Materi !== id);
-        S.d.capaian = pc.filter(c => !tIds.has(c[1])); S.d.kegiatan = pk.map(k => { const o = {}; ['ID_Materi', 'ID_Materi_2', 'ID_Materi_3'].forEach(c => { if (k[c] === id) o[c] = ''; }); return Object.keys(o).length ? Object.assign({}, k, o) : k; });
-      },
-      rollback: () => { S.d.materi = pm; S.d.target = pt; S.d.capaian = pc; S.d.kegiatan = pk; },
-      call: () => API.run('apiDeleteMateri', id),
-      okMsg: 'Materi dihapus.'
-    }).catch(() => {});
-  },
-
-  targetForm(id, idMateri) {
-    const t0 = id ? S.idx.tgt.get(id) : null;
-    const mat = S.idx.mat.get(t0 ? t0.ID_Materi : idMateri);
-    const m = UI.modal({
-      title: (t0 ? 'Ubah' : 'Tambah') + ' Target Pencapaian',
-      body: `<p class="muted small mb-3">Materi: <b>${esc(mat.Nama_Materi)}</b> · ${esc(mat.Jenjang)}</p><form id="tgForm" class="form-grid">
-        <label class="field"><span class="field-label">Deskripsi target <span class="req">*</span></span><input class="input" name="Deskripsi_Target" maxlength="200" value="${attr(t0 ? t0.Deskripsi_Target : '')}" placeholder="mis. Hafal 10 surat pendek"></label>
-        <label class="field"><span class="field-label">Indikator capaian</span><input class="input" name="Indikator" maxlength="300" value="${attr(t0 ? t0.Indikator : '')}" placeholder="mis. Setoran lancar tanpa melihat"></label>
-        <div class="form-grid two"><label class="field"><span class="field-label">Batas waktu / semester</span><input class="input" name="Batas_Waktu" maxlength="60" value="${attr(t0 ? t0.Batas_Waktu : 'Semester Ganjil')}"></label>
-        <label class="field"><span class="field-label">Status</span><select class="select" name="Status_Aktif">${opt('Aktif', 'Aktif', t0 ? t0.Status_Aktif : 'Aktif')}${opt('Nonaktif', 'Nonaktif', t0 && t0.Status_Aktif)}</select></label></div>
-        <div id="tgErr" class="form-error" hidden></div></form>`,
-      foot: `<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="tgSave"><i class="bi bi-check2"></i> Simpan</button>`
-    });
-    $('#tgSave', m.el).onclick = () => {
-      const fd = Object.fromEntries(new FormData($('#tgForm', m.el)).entries());
-      if (!fd.Deskripsi_Target.trim()) { const e = $('#tgErr', m.el); e.textContent = 'Deskripsi target wajib diisi.'; e.hidden = false; return; }
-      const rec = Object.assign({ ID_Target: t0 ? t0.ID_Target : uid('TGT'), ID_Materi: mat.ID_Materi, Jenjang: mat.Jenjang }, fd);
-      m.close();
-      const prev = S.d.target;
-      App.mutate({ apply: () => Store.upsert('target', rec, 'ID_Target'), rollback: () => { S.d.target = prev; }, call: () => API.run('apiSaveTarget', rec), okMsg: 'Target disimpan.', onSaved: r => Store.upsert('target', r, 'ID_Target') }).catch(() => {});
-    };
-  }
-};
-
-/* ───────────────────────── KEGIATAN ───────────────────────── */
-/* ───────────────────────── JADWAL VIA WHATSAPP ───────────────────────── */
-const JadwalWA = {
-  /** Sesi admin → bentuk umum untuk teks jadwal. */
-  item(k) {
-    return { Tanggal: k.Tanggal, Waktu_Mulai: k.Waktu_Mulai, Waktu_Selesai: k.Waktu_Selesai, Nama: k.Nama_Kegiatan, Tempat: k.Tempat || '', Ket: k.Keterangan || '',
-      Peserta: isGab(k) ? gabJenis(k)[2] : 'Jenjang ' + k.Jenjang + (k.Kelas ? ' kelas ' + k.Kelas : '') + ' · ' + Store.kelName(k.ID_Kelompok),
-      Materi: kegMateri(k).map(x => ({ m: x.mat ? x.mat.Nama_Materi : '', p: x.guru || '', d: x.durasi || 0 })).filter(x => x.m || x.p) };
-  },
-  /** Teks jadwal untuk WhatsApp (format *tebal* & _miring_ WA). */
-  text(items, judul) {
-    const by = new Map();
-    items.slice().sort((a, b) => (a.Tanggal + a.Waktu_Mulai).localeCompare(b.Tanggal + b.Waktu_Mulai)).forEach(x => { if (!by.has(x.Tanggal)) by.set(x.Tanggal, []); by.get(x.Tanggal).push(x); });
-    const out = ['*' + (judul || 'JADWAL PENGAJIAN') + '*', '_' + IdCard.org() + '_', ''];
-    by.forEach((list, tg) => {
-      out.push('📅 *' + D.dayLong(tg) + '*');
-      list.forEach(x => {
-        out.push('• ' + x.Waktu_Mulai + '–' + x.Waktu_Selesai + ' WIB — *' + x.Nama + '*');
-        if (x.Tempat) out.push('   📍 ' + x.Tempat);
-        if (x.Peserta) out.push('   👥 ' + x.Peserta);
-        x.Materi.forEach((m, i) => out.push('   📖 ' + (x.Materi.length > 1 ? (i + 1) + '. ' : '') + [m.m, m.p].filter(Boolean).join(' — ') + (m.d ? ' (' + m.d + ' mnt)' : '')));
-        if (x.Ket) out.push('   📝 ' + x.Ket);
-      });
-      out.push('');
-    });
-    out.push('Mohon hadir tepat waktu. Jazakumullahu khoiro.');
-    return out.join('\n');
-  },
-  url(text) { return WA_BASE + '?text=' + encodeURIComponent(text); },
-  /** Jendela kirim jadwal: pilih rentang & jenjang, sunting teks, lalu buka WhatsApp atau salin. */
-  open(ids) {
-    const single = Array.isArray(ids) && ids.length;
-    const today = D.today();
-    const ranges = [['7', '7 hari ke depan'], ['hari', 'Hari ini'], ['besok', 'Besok'], ['bulan', 'Sisa bulan ini'], ['30', '30 hari ke depan']];
-    const pick = (rg, jj) => {
-      const end = rg === 'hari' ? today : rg === 'besok' ? D.addDays(today, 1) : rg === 'bulan' ? D.ym(new Date()) + '-31' : D.addDays(today, rg === '30' ? 30 : 7);
-      const start = rg === 'besok' ? D.addDays(today, 1) : today;
-      return Store.kegScope().filter(k => k.Tanggal >= start && k.Tanggal <= end && (jj === 'ALL' || (jj === GABUNGAN ? isGab(k) : k.Jenjang === jj)));
-    };
-    const m = UI.modal({ title: 'Kirim Jadwal via WhatsApp', size: 'lg',
-      body: `${single ? '' : `<div class="toolbar" style="padding:0;margin-bottom:12px">
-          <label class="field" style="flex:1 1 200px"><span class="field-label tiny muted">Rentang</span><select class="select" id="waRange">${ranges.map(([v, l]) => opt(v, l, '7')).join('')}</select></label>
-          <label class="field" style="flex:1 1 200px"><span class="field-label tiny muted">Jenjang</span><select class="select" id="waJJ">${opt('ALL', 'Semua jenjang', 'ALL')}${Store.jj().map(j => opt(j, j, 'ALL')).join('')}${opt(GABUNGAN, 'Pengajian Gabungan', 'ALL')}</select></label></div>`}
+        <div id="kiPrev" class="mt-3"></div><div id="kiErr" class="form-error mt-2" style="white-space:pre-line" hidden></div>`,foot:'<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="kiGo" disabled><i class="bi bi-cloud-upload"></i> Impor Sekarang</button>'}),i=t=>{const s=$("#kiErr",a.el);s.textContent=t||"",s.hidden=!t};$("#kiTpl",a.el).onclick=t=>KurImpor.template(t.currentTarget),$("#kiFile",a.el).onchange=async t=>{const s=t.target.files[0];if(s){$("#kiName",a.el).textContent=s.name,i(""),e=null,$("#kiGo",a.el).disabled=!0,$("#kiPrev",a.el).innerHTML='<div class="note"><i class="bi bi-arrow-repeat spin-icon"></i><div>Membaca file…</div></div>';try{e=await KurImpor.parse(s);const l=d=>JENJANG_TARGET.some(c=>c.toLowerCase()===String(d).trim().toLowerCase()),n=e.materi.map((d,c)=>l(d.Jenjang)?!d.Nama_Materi||!d.Kategori?`Materi baris ${c+2}: Kategori & Nama_Materi wajib.`:"":`Materi baris ${c+2}: jenjang "${d.Jenjang}" tidak dikenal.`).concat(e.target.map((d,c)=>d.Deskripsi_Target?!d.Kode_Materi&&!d.Nama_Materi?`Target baris ${c+2}: isi Kode_Materi atau Nama_Materi.`:"":`Target baris ${c+2}: Deskripsi_Target wajib.`)).filter(Boolean),o=JENJANG_TARGET.map(d=>[d,e.materi.filter(c=>String(c.Jenjang).trim().toLowerCase()===d.toLowerCase()).length]).filter(d=>d[1]);if($("#kiPrev",a.el).innerHTML=`<div class="grid-2"><div class="card kpi compact"><div class="kpi-label">Materi di file</div><div class="kpi-value">${e.materi.length}</div><div class="kpi-foot"><span>${o.map(([d,c])=>esc(d)+" "+c).join(" · ")||"–"}</span></div></div>
+          <div class="card kpi compact"><div class="kpi-label">Target di file</div><div class="kpi-value">${e.target.length}</div><div class="kpi-foot"><span>Materi & target yang sudah ada akan diperbarui</span></div></div></div>`,n.length){i(`Perbaiki dulu:
+• `+n.slice(0,10).join(`
+• `)+(n.length>10?`
+• …dan ${n.length-10} lainnya`:"")),e=null;return}if(!e.materi.length&&!e.target.length){i("File tidak berisi baris data."),e=null;return}$("#kiGo",a.el).disabled=!1}catch(l){$("#kiPrev",a.el).innerHTML="",i(l.message),e=null}}},$("#kiGo",a.el).onclick=async t=>{if(!e)return;const s=t.currentTarget;UI.busy(s,!0,"Mengimpor…"),i("");try{const l=await API.run("apiImportKurikulum",e);l.materi.forEach(n=>Store.upsert("materi",n,"ID_Materi")),l.target.forEach(n=>Store.upsert("target",n,"ID_Target")),Store.index(),Store.persist(),a.close(),Router.render(),UI.toast(`Impor selesai: ${l.materiBaru} materi baru, ${l.materiUbah} diperbarui · ${l.targetBaru} target baru, ${l.targetUbah} diperbarui.`,"ok")}catch(l){i(l.message),UI.busy(s,!1)}}}};Pages.kurikulum={render(){Store.jj().includes(S.ui.kur.jenjang)||(S.ui.kur.jenjang=Store.jj()[0]||"Caberawit");const e=S.ui.kur.jenjang,a=Store.isAdm(),i=e==="Dewasa",t=Store.isGuru(),s=S.ui.kur.kelas,l=u=>e!=="Caberawit"||s==="ALL"||!u.Kelas||u.Kelas===s,n=i?[]:S.d.materi.filter(u=>u.Pengelola==="Ekskul"&&u.Jenjang===e&&Store.inScope(u)&&l(u)).sort((u,b)=>(Number(u.Urutan)||0)-(Number(b.Urutan)||0)),o=!i&&(a||t&&Store.guruJJ().includes(e)),d=S.d.materi.filter(u=>u.Pengelola!=="Ekskul"&&u.Jenjang===e&&(!i||Store.inScope(u))&&(e!=="Caberawit"||s==="ALL"||!u.Kelas||u.Kelas===s)).sort((u,b)=>(u.ID_Kelompok||"").localeCompare(b.ID_Kelompok||"")||(Number(u.Urutan)||0)-(Number(b.Urutan)||0)),c=i?!a:a,r=u=>S.d.target.filter(b=>b.Jenjang===u&&b.Status_Aktif!=="Nonaktif").length,p=u=>{const b=S.d.target.filter(h=>h.ID_Materi===u.ID_Materi);return`<div class="card materi-card ${u.Status_Aktif==="Nonaktif"?"off":""}">
+        <div class="row"><span class="cur-item code" style="padding:0;border:none">${esc(u.ID_Materi)}</span><span class="badge b-outline">${esc(u.Kategori)}</span>${e==="Caberawit"?u.Kelas?kelasBadge(u.Kelas):'<span class="badge b-mint">Semua kelas</span>':""}${u.Status_Aktif==="Nonaktif"?'<span class="badge b-bad">Nonaktif</span>':""}<span class="spacer"></span>
+          ${c?`<button class="icon-btn sm" aria-label="Lampiran materi" title="Lampiran file" onclick="Lampiran.open('materi','${u.ID_Materi}')"><i class="bi bi-paperclip"></i></button><button class="icon-btn sm" aria-label="Ubah materi" onclick="Pages.kurikulum.materiForm('${u.ID_Materi}')"><i class="bi bi-pencil"></i></button>`:""}${c||a?`<button class="icon-btn sm" aria-label="Hapus materi" title="Hapus materi" onclick="Pages.kurikulum.removeMateri('${u.ID_Materi}')"><i class="bi bi-trash3" style="color:var(--bad)"></i></button>`:""}</div>
+        <div class="card-title">${esc(u.Nama_Materi)}</div>
+        ${u.Deskripsi?`<p class="muted small">${esc(u.Deskripsi)}</p>`:""}
+        ${Lampiran.chips(u.Lampiran)}
+        ${i?`<div class="tiny muted"><i class="bi bi-people"></i> ${esc(Store.kelName(u.ID_Kelompok))}</div>`:`
+          <div class="row"><span class="field-label small">Target Pencapaian (${b.length})</span><span class="spacer"></span>${c?`<button class="btn btn-soft btn-sm" onclick="Pages.kurikulum.targetForm(null,'${u.ID_Materi}')"><i class="bi bi-plus"></i> Target</button>`:""}</div>
+          ${b.length?`<ul class="target-list">${b.map(h=>`<li class="${h.Status_Aktif==="Nonaktif"?"faint":""}"><i class="bi bi-bullseye"></i><div class="grow"><div class="cell-strong">${esc(h.Deskripsi_Target)}</div><div class="cell-sub">${esc(h.Indikator||"")}${h.Batas_Waktu?" · "+esc(h.Batas_Waktu):""}</div>${Lampiran.chips(h.Lampiran)}</div>${c?`<button class="icon-btn sm" aria-label="Lampiran target" title="Lampiran file" onclick="Lampiran.open('target','${h.ID_Target}')"><i class="bi bi-paperclip"></i></button><button class="icon-btn sm" aria-label="Ubah target" onclick="Pages.kurikulum.targetForm('${h.ID_Target}')"><i class="bi bi-pencil"></i></button>`:""}</li>`).join("")}</ul>`:'<p class="tiny muted">Belum ada target.</p>'}`}
+      </div>`},m=u=>`<div class="card materi-card eks-card ${u.Status_Aktif==="Nonaktif"?"off":""}">
+        <div class="row"><span class="badge b-gold"><i class="bi bi-stars"></i> Ekskul</span><span class="badge b-outline">${esc(u.Kategori)}</span>${e==="Caberawit"?u.Kelas?kelasBadge(u.Kelas):'<span class="badge b-mint">Semua kelas</span>':""}${u.Status_Aktif==="Nonaktif"?'<span class="badge b-bad">Nonaktif</span>':""}<span class="spacer"></span>
+          ${Pages.kurikulum.canEks(u)?`<button class="icon-btn sm" aria-label="Lampiran materi ekstrakurikuler" title="Lampiran file" onclick="Lampiran.open('materi','${u.ID_Materi}')"><i class="bi bi-paperclip"></i></button><button class="icon-btn sm" aria-label="Ubah materi ekstrakurikuler" onclick="Pages.kurikulum.materiForm('${u.ID_Materi}')"><i class="bi bi-pencil"></i></button><button class="icon-btn sm" aria-label="Hapus materi ekstrakurikuler" title="Hapus" onclick="Pages.kurikulum.removeMateri('${u.ID_Materi}')"><i class="bi bi-trash3" style="color:var(--bad)"></i></button>`:""}</div>
+        <div class="card-title">${esc(u.Nama_Materi)}</div>
+        ${u.Deskripsi?`<p class="muted small">${esc(u.Deskripsi)}</p>`:""}
+        ${Lampiran.chips(u.Lampiran)}
+        <div class="tiny muted"><i class="bi bi-people"></i> ${u.ID_Kelompok===KEL_SEMUA||!u.ID_Kelompok?"Semua kelompok":esc(Store.kelName(u.ID_Kelompok))}</div>
+      </div>`,k=i?"":`
+      <div class="card-head section-gap" style="padding:0;margin-bottom:12px"><div><div class="card-title"><i class="bi bi-stars"></i> Materi Ekstrakurikuler — ${esc(e)}</div><div class="card-sub">Ditambahkan Master Admin / Admin PPG (semua kelompok) atau Guru pengajar jenjang ini (kelompoknya). Bisa dipilih saat membuat sesi kegiatan, tanpa target pencapaian.</div></div>
+        ${o?'<button class="btn btn-gold btn-sm" onclick="Pages.kurikulum.materiForm(null, true)"><i class="bi bi-plus-lg"></i> Tambah Ekstrakurikuler</button>':""}</div>
+      ${n.length?`<div class="grid-3">${n.map(m).join("")}</div>`:`<div class="card">${emptyState("bi-stars","Belum ada materi ekstrakurikuler untuk jenjang ini.")}</div>`}`;$("#page-kurikulum").innerHTML=pageHead('Pembinaan <i class="bi bi-chevron-right"></i> <b>Kurikulum & Materi</b>',"Kurikulum & Materi",`Materi dan target pencapaian ${JENJANG_TARGET.length} jenjang (Balita–Usia Nikah) disusun Master Admin / Admin PPG (seragam semua kelompok). Materi Dewasa disusun Admin Kelompok masing-masing.`,(c?`<button class="btn btn-primary" onclick="Pages.kurikulum.materiForm()"><i class="bi bi-plus-lg"></i> Tambah Materi ${esc(e)}${e==="Caberawit"&&s!=="ALL"?" · Kelas "+s:""}</button>`:"")+(o?'<button class="btn btn-gold" onclick="Pages.kurikulum.materiForm(null, true)"><i class="bi bi-stars"></i> Tambah Ekstrakurikuler</button>':"")+(Store.isAdm()?'<button class="btn btn-light" onclick="KurImpor.open()"><i class="bi bi-file-earmark-arrow-up"></i> Impor Excel</button>':""))+`
+      <div class="tabs" role="tablist">${Store.jj().map(u=>`<button role="tab" aria-selected="${u===e}" class="${u===e?"active":""}" onclick="S.ui.kur.jenjang='${u}';Pages.kurikulum.render()">${esc(u)} <span class="badge ${u===e?"b-ok":"b-outline"}">${S.d.materi.filter(b=>b.Jenjang===u&&(u!=="Dewasa"||Store.inScope(b))).length}</span></button>`).join("")}</div>
+      ${Dokumen.panel(e)}
+      ${e==="Caberawit"?`<div class="chips mb-3" role="tablist" aria-label="Filter kelas materi">
+        <button class="chip ${s==="ALL"?"active":""}" onclick="S.ui.kur.kelas='ALL';Pages.kurikulum.render()"><i class="bi bi-mortarboard"></i> Semua Kelas <span class="count">${S.d.materi.filter(u=>u.Jenjang==="Caberawit").length}</span></button>
+        ${KELAS.map(u=>`<button class="chip ${s===u?"active":""}" onclick="S.ui.kur.kelas='${u}';Pages.kurikulum.render()">Kelas ${u} <span class="count">${S.d.materi.filter(b=>b.Jenjang==="Caberawit"&&(!b.Kelas||b.Kelas===u)).length}</span></button>`).join("")}</div>`:""}
+      <div class="note ${i?"gold":""} mb-3"><i class="bi ${i?"bi-people":"bi-shield-check"}"></i><div>${i?`<b>Jenjang Dewasa</b> memakai kajian tematik mandiri. Materi disusun oleh <b>Admin Kelompok</b> untuk kelompoknya sendiri, <b>tanpa target pencapaian</b>.${a?" Anda (Master Admin) dapat melihat dan menghapus materi semua kelompok.":""}`:`Dikelola <b>Master Admin / Admin PPG (Pusat)</b> · ${d.length} materi · ${r(e)} target aktif.${a?"":t?" Guru dapat memilih materi ini saat membuat sesi dan mencatat capaiannya.":" Admin Kelompok dapat memilih materi ini saat membuat kegiatan."}`}</div></div>
+      ${d.length?`<div class="grid-3">${d.map(p).join("")}</div>`:`<div class="card">${emptyState("bi-journal-x",i&&a?"Belum ada materi Dewasa dari kelompok.":"Belum ada materi untuk jenjang ini.")}</div>`}${k}`},canEks(e){return Store.isAdm()?e.Jenjang!=="Dewasa"||Store.isMaster():!Store.isGuru()||!Store.guruJJ().includes(e.Jenjang)?!1:Store.guruSemua()||String(e.ID_Kelompok)===Store.myKel()},materiForm(e,a){const i=e?S.idx.mat.get(e):null,t=i?i.Jenjang:S.ui.kur.jenjang,s=i?i.Pengelola==="Ekskul":!!a,l=UI.modal({title:(i?"Ubah":"Tambah")+(s?" Materi Ekstrakurikuler — ":" Materi — ")+t,body:`<form id="matForm" class="form-grid two">
+        <label class="field"><span class="field-label">${s?"Bidang ekstrakurikuler":'Kategori <span class="req">*</span>'}</span><input class="input" name="Kategori" list="katList" maxlength="60" value="${attr(i?i.Kategori:s?"Ekstrakurikuler":"")}" placeholder="${s?"mis. Tahfidz, Kaligrafi, Pencak Silat, Hadroh":"mis. Al-Qur'an, Hadits, Fiqih"}"><datalist id="katList">${[...new Set(S.d.materi.map(n=>n.Kategori))].map(n=>`<option value="${attr(n)}">`).join("")}</datalist></label>
+        ${t==="Caberawit"?`<label class="field span-2"><span class="field-label">Kelas</span><select class="select" name="Kelas">${opt("","Semua kelas (A1–A6)",i?i.Kelas:S.ui.kur.kelas==="ALL"?"":S.ui.kur.kelas)}${KELAS.map(n=>opt(n,"Kelas "+n,i?i.Kelas:S.ui.kur.kelas==="ALL"?"":S.ui.kur.kelas)).join("")}</select><span class="field-help">Pilih satu kelas bila materi hanya diajarkan di kelas itu.</span></label>`:""}
+        <label class="field"><span class="field-label">Urutan / Semester</span><input class="input" type="number" min="0" max="999" name="Urutan" value="${attr(i?i.Urutan:S.d.materi.filter(n=>n.Jenjang===t).length+1)}"></label>
+        <label class="field span-2"><span class="field-label">Nama materi <span class="req">*</span></span><input class="input" name="Nama_Materi" maxlength="150" value="${attr(i?i.Nama_Materi:"")}"></label>
+        <label class="field span-2"><span class="field-label">Deskripsi</span><textarea class="textarea" name="Deskripsi" maxlength="500">${esc(i?i.Deskripsi:"")}</textarea></label>
+        <label class="field"><span class="field-label">Status</span><select class="select" name="Status_Aktif">${opt("Aktif","Aktif",i?i.Status_Aktif:"Aktif")}${opt("Nonaktif","Nonaktif",i&&i.Status_Aktif)}</select></label>
+        <div id="matErr" class="form-error span-2" hidden></div></form>`,foot:'<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="matSave"><i class="bi bi-check2"></i> Simpan</button>'});$("#matSave",l.el).onclick=()=>{const n=Object.fromEntries(new FormData($("#matForm",l.el)).entries());if(!s&&!n.Kategori.trim()||!n.Nama_Materi.trim()){const c=$("#matErr",l.el);c.textContent=s?"Nama materi wajib diisi.":"Kategori dan nama materi wajib diisi.",c.hidden=!1;return}s&&!n.Kategori.trim()&&(n.Kategori="Ekstrakurikuler");const o=Object.assign(s?{ID_Materi:i?i.ID_Materi:uid("EKS"),Jenjang:t,Pengelola:"Ekskul",ID_Kelompok:i?i.ID_Kelompok:Store.isAdm()||Store.guruSemua()?KEL_SEMUA:Store.myKel()}:{ID_Materi:i?i.ID_Materi:uid("MAT"),Jenjang:t,Pengelola:t==="Dewasa"?"Kelompok":"Pusat",ID_Kelompok:t==="Dewasa"?Store.myKel():""},n,{Kelas:t==="Caberawit"&&n.Kelas||""});l.close();const d=S.d.materi;App.mutate({apply:()=>Store.upsert("materi",o,"ID_Materi"),rollback:()=>{S.d.materi=d},call:()=>API.run("apiSaveMateri",o),okMsg:"Materi disimpan.",onSaved:c=>Store.upsert("materi",c,"ID_Materi")}).catch(()=>{})}},async removeMateri(e){const a=S.idx.mat.get(e);if(!a)return;const i=new Set(S.d.target.filter(c=>c.ID_Materi===e).map(c=>c.ID_Target)),t=S.d.kegiatan.filter(c=>[c.ID_Materi,c.ID_Materi_2,c.ID_Materi_3].includes(e)).length,s=[i.size?`<b>${i.size} target</b> beserta capaian jamaahnya ikut terhapus`:"",t?`<b>${t} sesi kegiatan</b> dilepas dari materi ini`:""].filter(Boolean).join(", ");if(!await UI.confirm(`Hapus materi <b>${esc(a.Nama_Materi)}</b>${a.Kelas?" (Kelas "+esc(a.Kelas)+")":""}?${s?" "+s+".":""} Tindakan ini tidak bisa dikembalikan. Untuk menyembunyikan saja, ubah status menjadi Nonaktif.`,{ok:"Hapus Materi",danger:!0}))return;const l=S.d.materi,n=S.d.target,o=S.d.capaian,d=S.d.kegiatan;App.mutate({apply:()=>{S.d.materi=l.filter(c=>c.ID_Materi!==e),S.d.target=n.filter(c=>c.ID_Materi!==e),S.d.capaian=o.filter(c=>!i.has(c[1])),S.d.kegiatan=d.map(c=>{const r={};return["ID_Materi","ID_Materi_2","ID_Materi_3"].forEach(p=>{c[p]===e&&(r[p]="")}),Object.keys(r).length?Object.assign({},c,r):c})},rollback:()=>{S.d.materi=l,S.d.target=n,S.d.capaian=o,S.d.kegiatan=d},call:()=>API.run("apiDeleteMateri",e),okMsg:"Materi dihapus."}).catch(()=>{})},targetForm(e,a){const i=e?S.idx.tgt.get(e):null,t=S.idx.mat.get(i?i.ID_Materi:a),s=UI.modal({title:(i?"Ubah":"Tambah")+" Target Pencapaian",body:`<p class="muted small mb-3">Materi: <b>${esc(t.Nama_Materi)}</b> · ${esc(t.Jenjang)}</p><form id="tgForm" class="form-grid">
+        <label class="field"><span class="field-label">Deskripsi target <span class="req">*</span></span><input class="input" name="Deskripsi_Target" maxlength="200" value="${attr(i?i.Deskripsi_Target:"")}" placeholder="mis. Hafal 10 surat pendek"></label>
+        <label class="field"><span class="field-label">Indikator capaian</span><input class="input" name="Indikator" maxlength="300" value="${attr(i?i.Indikator:"")}" placeholder="mis. Setoran lancar tanpa melihat"></label>
+        <div class="form-grid two"><label class="field"><span class="field-label">Batas waktu / semester</span><input class="input" name="Batas_Waktu" maxlength="60" value="${attr(i?i.Batas_Waktu:"Semester Ganjil")}"></label>
+        <label class="field"><span class="field-label">Status</span><select class="select" name="Status_Aktif">${opt("Aktif","Aktif",i?i.Status_Aktif:"Aktif")}${opt("Nonaktif","Nonaktif",i&&i.Status_Aktif)}</select></label></div>
+        <div id="tgErr" class="form-error" hidden></div></form>`,foot:'<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="tgSave"><i class="bi bi-check2"></i> Simpan</button>'});$("#tgSave",s.el).onclick=()=>{const l=Object.fromEntries(new FormData($("#tgForm",s.el)).entries());if(!l.Deskripsi_Target.trim()){const d=$("#tgErr",s.el);d.textContent="Deskripsi target wajib diisi.",d.hidden=!1;return}const n=Object.assign({ID_Target:i?i.ID_Target:uid("TGT"),ID_Materi:t.ID_Materi,Jenjang:t.Jenjang},l);s.close();const o=S.d.target;App.mutate({apply:()=>Store.upsert("target",n,"ID_Target"),rollback:()=>{S.d.target=o},call:()=>API.run("apiSaveTarget",n),okMsg:"Target disimpan.",onSaved:d=>Store.upsert("target",d,"ID_Target")}).catch(()=>{})}}};const JadwalWA={item(e){return{Tanggal:e.Tanggal,Waktu_Mulai:e.Waktu_Mulai,Waktu_Selesai:e.Waktu_Selesai,Nama:e.Nama_Kegiatan,Tempat:e.Tempat||"",Ket:e.Keterangan||"",Peserta:isGab(e)?gabJenis(e)[2]:"Jenjang "+e.Jenjang+(e.Kelas?" kelas "+e.Kelas:"")+" · "+Store.kelName(e.ID_Kelompok),Materi:kegMateri(e).map(a=>({m:a.mat?a.mat.Nama_Materi:"",p:a.guru||"",d:a.durasi||0})).filter(a=>a.m||a.p)}},text(e,a){const i=new Map;e.slice().sort((s,l)=>(s.Tanggal+s.Waktu_Mulai).localeCompare(l.Tanggal+l.Waktu_Mulai)).forEach(s=>{i.has(s.Tanggal)||i.set(s.Tanggal,[]),i.get(s.Tanggal).push(s)});const t=["*"+(a||"JADWAL PENGAJIAN")+"*","_"+IdCard.org()+"_",""];return i.forEach((s,l)=>{t.push("📅 *"+D.dayLong(l)+"*"),s.forEach(n=>{t.push("• "+n.Waktu_Mulai+"–"+n.Waktu_Selesai+" WIB — *"+n.Nama+"*"),n.Tempat&&t.push("   📍 "+n.Tempat),n.Peserta&&t.push("   👥 "+n.Peserta),n.Materi.forEach((o,d)=>t.push("   📖 "+(n.Materi.length>1?d+1+". ":"")+[o.m,o.p].filter(Boolean).join(" — ")+(o.d?" ("+o.d+" mnt)":""))),n.Ket&&t.push("   📝 "+n.Ket)}),t.push("")}),t.push("Mohon hadir tepat waktu. Jazakumullahu khoiro."),t.join(`
+`)},url(e){return WA_BASE+"?text="+encodeURIComponent(e)},open(e){const a=Array.isArray(e)&&e.length,i=D.today(),t=[["7","7 hari ke depan"],["hari","Hari ini"],["besok","Besok"],["bulan","Sisa bulan ini"],["30","30 hari ke depan"]],s=(r,p)=>{const m=r==="hari"?i:r==="besok"?D.addDays(i,1):r==="bulan"?D.ym(new Date)+"-31":D.addDays(i,r==="30"?30:7),k=r==="besok"?D.addDays(i,1):i;return Store.kegScope().filter(u=>u.Tanggal>=k&&u.Tanggal<=m&&(p==="ALL"||(p===GABUNGAN?isGab(u):u.Jenjang===p)))},l=UI.modal({title:"Kirim Jadwal via WhatsApp",size:"lg",body:`${a?"":`<div class="toolbar" style="padding:0;margin-bottom:12px">
+          <label class="field" style="flex:1 1 200px"><span class="field-label tiny muted">Rentang</span><select class="select" id="waRange">${t.map(([r,p])=>opt(r,p,"7")).join("")}</select></label>
+          <label class="field" style="flex:1 1 200px"><span class="field-label tiny muted">Jenjang</span><select class="select" id="waJJ">${opt("ALL","Semua jenjang","ALL")}${Store.jj().map(r=>opt(r,r,"ALL")).join("")}${opt(GABUNGAN,"Pengajian Gabungan","ALL")}</select></label></div>`}
         <label class="field"><span class="field-label">Pesan <span class="tiny muted" id="waInfo"></span></span><textarea class="textarea mono" id="waText" rows="14" style="font-size:13px;line-height:1.5"></textarea>
-          <span class="field-help">Teks bisa disunting sebelum dikirim. <b>Buka WhatsApp</b> lalu pilih kontak atau grup tujuan.</span></label>`,
-      foot: `<button class="btn btn-light" data-close>Tutup</button><button class="btn btn-light" id="waCopy"><i class="bi bi-clipboard"></i> Salin Teks</button><a class="btn btn-primary" id="waGo" target="_blank" rel="noopener"><i class="bi bi-whatsapp"></i> Buka WhatsApp</a>` });
-    const ta = $('#waText', m.el), go = $('#waGo', m.el);
-    const sync = () => { go.href = JadwalWA.url(ta.value); $('#waInfo', m.el).textContent = ta.value.length > 3500 ? '· pesan panjang, sebaiknya gunakan Salin Teks' : ''; };
-    const build = () => {
-      const list = single ? ids.map(id => S.idx.keg.get(id)).filter(Boolean) : pick($('#waRange', m.el).value, $('#waJJ', m.el).value);
-      ta.value = list.length ? JadwalWA.text(list.map(JadwalWA.item)) : 'Belum ada jadwal pengajian pada rentang ini.';
-      sync();
-    };
-    ta.oninput = sync;
-    if (!single) { $('#waRange', m.el).onchange = build; $('#waJJ', m.el).onchange = build; }
-    $('#waCopy', m.el).onclick = async () => {
-      try { await navigator.clipboard.writeText(ta.value); UI.toast('Teks jadwal disalin. Tempel di WhatsApp.', 'ok'); }
-      catch (e) { ta.select(); try { document.execCommand('copy'); UI.toast('Teks jadwal disalin.', 'ok'); } catch (x) { UI.toast('Salin manual: tekan lama teks lalu pilih Salin.', 'warn'); } }
-    };
-    build();
-  }
-};
-
-Pages.kegiatan = {
-  absStatus(k) {
-    const m = S.idx.abs.get(k.ID_Kegiatan);
-    const n = m ? m.size : 0, h = m ? Array.from(m.values()).filter(v => v.s === 'H').length : 0;
-    if (!n && !Store.absKnown(k.Tanggal)) return k.Status_Absensi === 'Terkunci' ? '<span class="badge b-ok"><i class="bi bi-lock-fill"></i> Terkunci</span>' : '<span class="badge b-outline" title="Riwayat lama — buka Absensi untuk melihat">Arsip</span>';
-    if (k.Status_Absensi === 'Terkunci') return `<span class="badge b-ok"><i class="bi bi-lock-fill"></i> Terkunci · ${h}/${n}</span>`;
-    if (n) return `<span class="badge b-warn"><span class="dot"></span>Tersimpan · ${h}/${n}</span>`;
-    return k.Tanggal > D.today() ? '<span class="badge b-outline">Terjadwal</span>' : '<span class="badge b-bad"><span class="dot"></span>Belum diabsen</span>';
-  },
-  render() {
-    const f = S.ui.keg, today = D.today(), q = f.q.trim().toLowerCase();
-    const list = Store.kegScope().filter(k =>
-      (f.bulan === 'ALL' || String(k.Tanggal).slice(0, 7) === f.bulan) && (f.jenjang === 'ALL' || k.Jenjang === f.jenjang) &&
-      (f.status === 'ALL' || (f.status === 'up' ? k.Tanggal >= today : f.status === 'todo' ? (k.Tanggal <= today && Store.absKnown(k.Tanggal) && !S.idx.abs.get(k.ID_Kegiatan)) : k.Status_Absensi === 'Terkunci')) &&
-      (!q || (k.Nama_Kegiatan + ' ' + k.Tempat + ' ' + k.Pengajar + ' ' + (k.Kelas || '')).toLowerCase().includes(q)));
-    const up = list.filter(k => k.Tanggal >= today).sort((a, b) => (a.Tanggal + a.Waktu_Mulai).localeCompare(b.Tanggal + b.Waktu_Mulai));
-    const past = list.filter(k => k.Tanggal < today).sort((a, b) => (b.Tanggal + b.Waktu_Mulai).localeCompare(a.Tanggal + a.Waktu_Mulai));
-    const all = Stats.kegMonth(f.bulan === 'ALL' ? D.ym(new Date()) : f.bulan);
-    const todo = Store.kegScope().filter(k => k.Tanggal <= today && Store.absKnown(k.Tanggal) && !S.idx.abs.get(k.ID_Kegiatan)).length;
-
-    const row = k => {
-      const mat = S.idx.mat.get(k.ID_Materi);
-      const isToday = k.Tanggal === today;
-      return `<tr>
-        <td class="td-main"><div class="cell-strong">${isToday ? '<span class="badge b-primary">Hari Ini</span> ' : ''}${D.day(k.Tanggal)}, ${D.short(k.Tanggal)}</div><div class="cell-sub mono">${esc(k.Waktu_Mulai)} – ${esc(k.Waktu_Selesai)} WIB</div></td>
-        <td data-label="Kegiatan"><div class="cell-strong">${esc(k.Nama_Kegiatan)}</div>${(k.Jenjang === 'Dewasa' && kegMateri(k).length > 1) || susunan(k).length ? kegMateri(k).map((x, i) => `<div class="cell-sub"><i class="bi bi-${i + 1}-circle"></i> ${esc(x.mat ? x.mat.Nama_Materi : '–')} · <b>${esc(x.guru || '–')}</b>${x.durasi ? ' · ' + menit(x.durasi) : ''}</div>`).join('') : isGab(k) ? '<div class="cell-sub">Materi belum diisi</div>' : `<div class="cell-sub">${mat ? '<i class="bi bi-book"></i> ' + esc(mat.Nama_Materi) : 'Tanpa materi kurikulum'}</div>`}</td>
-        <td data-label="Jenjang">${jjBadge(k.Jenjang)}${isGab(k) ? `<div class="tiny muted mt-1"><i class="bi ${gabJenis(k)[3]}"></i> ${esc(gabJenis(k)[2])}${tambahan(k).length ? ' + ' + tambahan(k).length + ' tambahan' : ''}</div>` : ''}${k.Jenjang === 'Caberawit' ? `<div class="mt-1">${k.Kelas ? kelasBadge(k.Kelas) : '<span class="tiny faint">Semua kelas</span>'}</div>` : ''}</td>
-        <td data-label="Kelompok"><div class="cell-strong">${esc(Store.kelName(k.ID_Kelompok))}</div><div class="cell-sub">${esc(k.Tempat || '')}</div></td>
-        <td data-label="Pengajar">${esc(kegMateri(k).map(x => x.guru).filter(Boolean).join(', ') || '–')}</td>
-        <td data-label="Absensi">${Pages.kegiatan.absStatus(k)}</td>
-        <td class="actions"><button class="btn btn-soft btn-sm" onclick="S.ui.abs.kegId='${k.ID_Kegiatan}';Router.go('absensi')"><i class="bi bi-clipboard-check"></i> Absensi</button><button class="icon-btn sm" aria-label="Kirim jadwal sesi ini via WhatsApp" title="Kirim via WA" onclick="JadwalWA.open(['${k.ID_Kegiatan}'])"><i class="bi bi-whatsapp" style="color:#25D366"></i></button>
-          ${(isGab(k) ? !Store.canGab() : Store.isPenerobos() || (Store.isGuru() && !Store.guruJJ().includes(k.Jenjang))) ? '' : `<button class="icon-btn sm" aria-label="Ubah kegiatan" onclick="Pages.kegiatan.form('${k.ID_Kegiatan}')"><i class="bi bi-pencil"></i></button><button class="icon-btn sm" aria-label="Hapus sesi" title="Hapus sesi" onclick="Pages.kegiatan.remove('${k.ID_Kegiatan}')"><i class="bi bi-trash3" style="color:var(--bad)"></i></button>`}</td></tr>`;
-    };
-    const table = (title, rows, icon) => `<div class="card flush section-gap"><div class="card-head" style="padding:18px 20px 0"><div class="card-title"><i class="bi ${icon}"></i> ${title} <span class="badge b-outline">${rows.length}</span></div></div>
-      ${rows.length ? `<div class="table-wrap"><table class="table stack"><thead><tr><th>Tanggal & Waktu</th><th>Kegiatan & Materi</th><th>Jenjang</th><th>Kelompok & Tempat</th><th>Pengajar</th><th>Absensi</th><th class="actions">Aksi</th></tr></thead><tbody>${rows.map(row).join('')}</tbody></table></div>` : emptyState('bi-calendar', 'Tidak ada kegiatan.')}</div>`;
-
-    $('#page-kegiatan').innerHTML = pageHead('Pembinaan & Kegiatan <i class="bi bi-chevron-right"></i> <b>Kegiatan & Jadwal</b>', 'Kegiatan & Jadwal Pengajian',
-      'Jadwal sesi pengajian per jenjang dan kelompok, lengkap dengan materi yang diajarkan.',
-      (Store.canGab() ? `<button class="btn btn-gold" onclick="S.ui.kegGab=true;Pages.kegiatan.form()"><i class="bi bi-people-fill"></i> Pengajian Gabungan</button>` : '') +
-      (Store.canPK() ? `<button class="btn btn-light" onclick="S.ui.kegPK=true;Pages.kegiatan.form()"><i class="bi bi-house-door"></i> Pengajian Kelompok</button>` : '') +
-      `<button class="btn btn-light" onclick="JadwalWA.open()"><i class="bi bi-whatsapp" style="color:#25D366"></i> Kirim Jadwal via WA</button>${Store.isPenerobos() ? '' : '<button class="btn btn-primary" onclick="Pages.kegiatan.form()"><i class="bi bi-plus-lg"></i> Sesi Baru</button>'}`) + `
+          <span class="field-help">Teks bisa disunting sebelum dikirim. <b>Buka WhatsApp</b> lalu pilih kontak atau grup tujuan.</span></label>`,foot:'<button class="btn btn-light" data-close>Tutup</button><button class="btn btn-light" id="waCopy"><i class="bi bi-clipboard"></i> Salin Teks</button><a class="btn btn-primary" id="waGo" target="_blank" rel="noopener"><i class="bi bi-whatsapp"></i> Buka WhatsApp</a>'}),n=$("#waText",l.el),o=$("#waGo",l.el),d=()=>{o.href=JadwalWA.url(n.value),$("#waInfo",l.el).textContent=n.value.length>3500?"· pesan panjang, sebaiknya gunakan Salin Teks":""},c=()=>{const r=a?e.map(p=>S.idx.keg.get(p)).filter(Boolean):s($("#waRange",l.el).value,$("#waJJ",l.el).value);n.value=r.length?JadwalWA.text(r.map(JadwalWA.item)):"Belum ada jadwal pengajian pada rentang ini.",d()};n.oninput=d,a||($("#waRange",l.el).onchange=c,$("#waJJ",l.el).onchange=c),$("#waCopy",l.el).onclick=async()=>{try{await navigator.clipboard.writeText(n.value),UI.toast("Teks jadwal disalin. Tempel di WhatsApp.","ok")}catch{n.select();try{document.execCommand("copy"),UI.toast("Teks jadwal disalin.","ok")}catch{UI.toast("Salin manual: tekan lama teks lalu pilih Salin.","warn")}}},c()}};Pages.kegiatan={absStatus(e){const a=S.idx.abs.get(e.ID_Kegiatan),i=a?a.size:0,t=a?Array.from(a.values()).filter(s=>s.s==="H").length:0;return!i&&!Store.absKnown(e.Tanggal)?e.Status_Absensi==="Terkunci"?'<span class="badge b-ok"><i class="bi bi-lock-fill"></i> Terkunci</span>':'<span class="badge b-outline" title="Riwayat lama — buka Absensi untuk melihat">Arsip</span>':e.Status_Absensi==="Terkunci"?`<span class="badge b-ok"><i class="bi bi-lock-fill"></i> Terkunci · ${t}/${i}</span>`:i?`<span class="badge b-warn"><span class="dot"></span>Tersimpan · ${t}/${i}</span>`:e.Tanggal>D.today()?'<span class="badge b-outline">Terjadwal</span>':'<span class="badge b-bad"><span class="dot"></span>Belum diabsen</span>'},render(){const e=S.ui.keg,a=D.today(),i=e.q.trim().toLowerCase(),t=Store.kegScope().filter(r=>(e.bulan==="ALL"||String(r.Tanggal).slice(0,7)===e.bulan)&&(e.jenjang==="ALL"||r.Jenjang===e.jenjang)&&(e.status==="ALL"||(e.status==="up"?r.Tanggal>=a:e.status==="todo"?r.Tanggal<=a&&Store.absKnown(r.Tanggal)&&!S.idx.abs.get(r.ID_Kegiatan):r.Status_Absensi==="Terkunci"))&&(!i||(r.Nama_Kegiatan+" "+r.Tempat+" "+r.Pengajar+" "+(r.Kelas||"")).toLowerCase().includes(i))),s=t.filter(r=>r.Tanggal>=a).sort((r,p)=>(r.Tanggal+r.Waktu_Mulai).localeCompare(p.Tanggal+p.Waktu_Mulai)),l=t.filter(r=>r.Tanggal<a).sort((r,p)=>(p.Tanggal+p.Waktu_Mulai).localeCompare(r.Tanggal+r.Waktu_Mulai)),n=Stats.kegMonth(e.bulan==="ALL"?D.ym(new Date):e.bulan),o=Store.kegScope().filter(r=>r.Tanggal<=a&&Store.absKnown(r.Tanggal)&&!S.idx.abs.get(r.ID_Kegiatan)).length,d=r=>{const p=S.idx.mat.get(r.ID_Materi);return`<tr>
+        <td class="td-main"><div class="cell-strong">${r.Tanggal===a?'<span class="badge b-primary">Hari Ini</span> ':""}${D.day(r.Tanggal)}, ${D.short(r.Tanggal)}</div><div class="cell-sub mono">${esc(r.Waktu_Mulai)} – ${esc(r.Waktu_Selesai)} WIB</div></td>
+        <td data-label="Kegiatan"><div class="cell-strong">${esc(r.Nama_Kegiatan)}</div>${r.Jenjang==="Dewasa"&&kegMateri(r).length>1||susunan(r).length?kegMateri(r).map((k,u)=>`<div class="cell-sub"><i class="bi bi-${u+1}-circle"></i> ${esc(k.mat?k.mat.Nama_Materi:"–")} · <b>${esc(k.guru||"–")}</b>${k.durasi?" · "+menit(k.durasi):""}</div>`).join(""):isGab(r)?'<div class="cell-sub">Materi belum diisi</div>':`<div class="cell-sub">${p?'<i class="bi bi-book"></i> '+esc(p.Nama_Materi):"Tanpa materi kurikulum"}</div>`}</td>
+        <td data-label="Jenjang">${jjBadge(r.Jenjang)}${isGab(r)?`<div class="tiny muted mt-1"><i class="bi ${gabJenis(r)[3]}"></i> ${esc(gabJenis(r)[2])}${tambahan(r).length?" + "+tambahan(r).length+" tambahan":""}</div>`:""}${r.Jenjang==="Caberawit"?`<div class="mt-1">${r.Kelas?kelasBadge(r.Kelas):'<span class="tiny faint">Semua kelas</span>'}</div>`:""}</td>
+        <td data-label="Kelompok"><div class="cell-strong">${esc(Store.kelName(r.ID_Kelompok))}</div><div class="cell-sub">${esc(r.Tempat||"")}</div></td>
+        <td data-label="Pengajar">${esc(kegMateri(r).map(k=>k.guru).filter(Boolean).join(", ")||"–")}</td>
+        <td data-label="Absensi">${Pages.kegiatan.absStatus(r)}</td>
+        <td class="actions"><button class="btn btn-soft btn-sm" onclick="S.ui.abs.kegId='${r.ID_Kegiatan}';Router.go('absensi')"><i class="bi bi-clipboard-check"></i> Absensi</button><button class="icon-btn sm" aria-label="Kirim jadwal sesi ini via WhatsApp" title="Kirim via WA" onclick="JadwalWA.open(['${r.ID_Kegiatan}'])"><i class="bi bi-whatsapp" style="color:#25D366"></i></button>
+          ${(isGab(r)?!Store.canGab():Store.isPenerobos()||Store.isGuru()&&!Store.guruJJ().includes(r.Jenjang))?"":`<button class="icon-btn sm" aria-label="Ubah kegiatan" onclick="Pages.kegiatan.form('${r.ID_Kegiatan}')"><i class="bi bi-pencil"></i></button><button class="icon-btn sm" aria-label="Hapus sesi" title="Hapus sesi" onclick="Pages.kegiatan.remove('${r.ID_Kegiatan}')"><i class="bi bi-trash3" style="color:var(--bad)"></i></button>`}</td></tr>`},c=(r,p,m)=>`<div class="card flush section-gap"><div class="card-head" style="padding:18px 20px 0"><div class="card-title"><i class="bi ${m}"></i> ${r} <span class="badge b-outline">${p.length}</span></div></div>
+      ${p.length?`<div class="table-wrap"><table class="table stack"><thead><tr><th>Tanggal & Waktu</th><th>Kegiatan & Materi</th><th>Jenjang</th><th>Kelompok & Tempat</th><th>Pengajar</th><th>Absensi</th><th class="actions">Aksi</th></tr></thead><tbody>${p.map(d).join("")}</tbody></table></div>`:emptyState("bi-calendar","Tidak ada kegiatan.")}</div>`;$("#page-kegiatan").innerHTML=pageHead('Pembinaan & Kegiatan <i class="bi bi-chevron-right"></i> <b>Kegiatan & Jadwal</b>',"Kegiatan & Jadwal Pengajian","Jadwal sesi pengajian per jenjang dan kelompok, lengkap dengan materi yang diajarkan.",(Store.canGab()?'<button class="btn btn-gold" onclick="S.ui.kegGab=true;Pages.kegiatan.form()"><i class="bi bi-people-fill"></i> Pengajian Gabungan</button>':"")+(Store.canPK()?'<button class="btn btn-light" onclick="S.ui.kegPK=true;Pages.kegiatan.form()"><i class="bi bi-house-door"></i> Pengajian Kelompok</button>':"")+`<button class="btn btn-light" onclick="JadwalWA.open()"><i class="bi bi-whatsapp" style="color:#25D366"></i> Kirim Jadwal via WA</button>${Store.isPenerobos()?"":'<button class="btn btn-primary" onclick="Pages.kegiatan.form()"><i class="bi bi-plus-lg"></i> Sesi Baru</button>'}`)+`
       <div class="grid-4">
-        <div class="card kpi compact"><div class="kpi-label">Sesi Periode Ini</div><div class="kpi-icon"><i class="bi bi-calendar3"></i></div><div class="kpi-value">${all.length}</div><div class="kpi-foot"><span>${Stats.held(all).length} terlaksana</span><span>${all.length - Stats.held(all).length} terjadwal</span></div></div>
-        <div class="card kpi compact"><div class="kpi-label">Jadwal Mendatang</div><div class="kpi-icon"><i class="bi bi-calendar-plus"></i></div><div class="kpi-value">${Store.kegScope().filter(k => k.Tanggal >= today).length}</div><div class="kpi-foot"><span>Mulai hari ini</span></div></div>
-        <div class="card kpi compact"><div class="kpi-label">Belum Diabsen</div><div class="kpi-icon ${todo ? 'bad' : ''}"><i class="bi bi-clipboard-x"></i></div><div class="kpi-value">${todo}</div><div class="kpi-foot"><button class="btn btn-light btn-sm" onclick="S.ui.keg.status='todo';S.ui.keg.bulan='ALL';Pages.kegiatan.render()">Tampilkan</button></div></div>
-        <div class="card kpi compact"><div class="kpi-label">Kehadiran Periode</div><div class="kpi-icon gold"><i class="bi bi-check2-circle"></i></div><div class="kpi-value">${F.pct(Stats.att(Stats.held(all)).pct)}</div><div class="kpi-foot"><span>${esc(f.bulan === 'ALL' ? D.monthLabel(D.ym(new Date())) : D.monthLabel(f.bulan))}</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Sesi Periode Ini</div><div class="kpi-icon"><i class="bi bi-calendar3"></i></div><div class="kpi-value">${n.length}</div><div class="kpi-foot"><span>${Stats.held(n).length} terlaksana</span><span>${n.length-Stats.held(n).length} terjadwal</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Jadwal Mendatang</div><div class="kpi-icon"><i class="bi bi-calendar-plus"></i></div><div class="kpi-value">${Store.kegScope().filter(r=>r.Tanggal>=a).length}</div><div class="kpi-foot"><span>Mulai hari ini</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Belum Diabsen</div><div class="kpi-icon ${o?"bad":""}"><i class="bi bi-clipboard-x"></i></div><div class="kpi-value">${o}</div><div class="kpi-foot"><button class="btn btn-light btn-sm" onclick="S.ui.keg.status='todo';S.ui.keg.bulan='ALL';Pages.kegiatan.render()">Tampilkan</button></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Kehadiran Periode</div><div class="kpi-icon gold"><i class="bi bi-check2-circle"></i></div><div class="kpi-value">${F.pct(Stats.att(Stats.held(n)).pct)}</div><div class="kpi-foot"><span>${esc(e.bulan==="ALL"?D.monthLabel(D.ym(new Date)):D.monthLabel(e.bulan))}</span></div></div>
       </div>
       <div class="card section-gap"><div class="toolbar">
-        <label class="search-input"><i class="bi bi-search"></i><input class="input" id="kgSearch" placeholder="Cari kegiatan, tempat, pengajar…" value="${attr(f.q)}"></label>
-        <select class="select" onchange="S.ui.keg.bulan=this.value;Pages.kegiatan.render()" aria-label="Bulan">${opt('ALL', 'Semua Bulan', f.bulan)}${monthOptions(f.bulan)}</select>
-        <select class="select" onchange="S.ui.keg.jenjang=this.value;Pages.kegiatan.render()" aria-label="Jenjang">${opt('ALL', 'Semua Jenjang', f.jenjang)}${Store.jjAbs().concat(Store.canPK() ? [PK] : [], [GABUNGAN]).map(j => opt(j, j, f.jenjang)).join('')}</select>
-        <select class="select" onchange="S.ui.keg.status=this.value;Pages.kegiatan.render()" aria-label="Status">${opt('ALL', 'Semua Status', f.status)}${opt('up', 'Mendatang', f.status)}${opt('todo', 'Belum diabsen', f.status)}${opt('lock', 'Terkunci', f.status)}</select>
+        <label class="search-input"><i class="bi bi-search"></i><input class="input" id="kgSearch" placeholder="Cari kegiatan, tempat, pengajar…" value="${attr(e.q)}"></label>
+        <select class="select" onchange="S.ui.keg.bulan=this.value;Pages.kegiatan.render()" aria-label="Bulan">${opt("ALL","Semua Bulan",e.bulan)}${monthOptions(e.bulan)}</select>
+        <select class="select" onchange="S.ui.keg.jenjang=this.value;Pages.kegiatan.render()" aria-label="Jenjang">${opt("ALL","Semua Jenjang",e.jenjang)}${Store.jjAbs().concat(Store.canPK()?[PK]:[],[GABUNGAN]).map(r=>opt(r,r,e.jenjang)).join("")}</select>
+        <select class="select" onchange="S.ui.keg.status=this.value;Pages.kegiatan.render()" aria-label="Status">${opt("ALL","Semua Status",e.status)}${opt("up","Mendatang",e.status)}${opt("todo","Belum diabsen",e.status)}${opt("lock","Terkunci",e.status)}</select>
       </div></div>
-      ${up.length || f.status === 'up' ? table('Jadwal Mendatang', up, 'bi-calendar-event') : ''}
-      ${f.status !== 'up' ? table('Sesi Terlaksana', past, 'bi-calendar-check') : ''}`;
-    $('#kgSearch').addEventListener('input', debounce(e => { S.ui.keg.q = e.target.value; const pos = e.target.selectionStart; Pages.kegiatan.render(); const i = $('#kgSearch'); i.focus(); i.setSelectionRange(pos, pos); }, 250));
-  },
-
-  async remove(id) {
-    const k = S.idx.keg.get(id);
-    if (!k) return;
-    if (k.Status_Absensi === 'Terkunci' && !Store.isAdm() && !(isGab(k) && Store.canGab())) { UI.toast('Absensi sesi ini sudah dikunci. Minta Master Admin / Admin PPG membuka kunci sebelum menghapus.', 'warn'); return; }
-    const nAbs = (S.idx.abs.get(id) || new Map()).size, inf = S.idx.infKeg.get(id);
-    const info = [nAbs ? `<b>${nAbs} data absensi</b>` : !Store.absKnown(k.Tanggal) ? '<b>seluruh data absensi</b>' : '', inf ? `<b>infaq ${F.rp(inf.Jumlah)}</b>` : ''].filter(Boolean).join(' dan ');
-    if (!(await UI.confirm(`Hapus sesi <b>${esc(k.Nama_Kegiatan)}</b> (${D.short(k.Tanggal)} ${esc(k.Waktu_Mulai)})?${info ? ' ' + info + ' sesi ini ikut terhapus.' : ''} Tindakan ini tidak bisa dikembalikan.`, { ok: 'Hapus Sesi', danger: true }))) return;
-    const pk = S.d.kegiatan, pa = S.d.absensi, pi = S.d.infaq;
-    App.mutate({
-      apply: () => {
-        S.d.kegiatan = pk.filter(x => x.ID_Kegiatan !== id); S.d.absensi = pa.filter(a => a[0] !== id); S.d.infaq = pi.filter(i => i.ID_Kegiatan !== id);
-        LS.del('an_draft_' + id); delete S.absDraft[id];
-        if (S.ui.abs.kegId === id) S.ui.abs.kegId = null;
-      },
-      rollback: () => { S.d.kegiatan = pk; S.d.absensi = pa; S.d.infaq = pi; },
-      call: () => API.run('apiDeleteKegiatan', id),
-      okMsg: 'Sesi pengajian dihapus.'
-    }).catch(() => {});
-  },
-
-  form(id) {
-    const k0 = id ? S.idx.keg.get(id) : null;
-    const master = Store.allKel(), pusat = Store.canGab();
-    const defKel = k0 ? k0.ID_Kelompok : (Store.scopeKel() !== 'ALL' ? Store.scopeKel() : (S.d.kelompok[0] || {}).ID_Kelompok);
-    const m = UI.modal({
-      title: k0 ? 'Ubah Sesi Pengajian' : 'Buat Sesi Pengajian', size: 'lg',
-      body: `<form id="kgForm" class="form-grid two" novalidate>
-        <label class="field"><span class="field-label">Jenjang <span class="req">*</span></span><select class="select" name="Jenjang">${((k0 && isGab(k0)) || Store.isPenerobos() ? [GABUNGAN] : k0 && isPK(k0) ? [PK] : Store.jj().concat(Store.canPK() && !k0 ? [PK] : [], pusat && !k0 ? [GABUNGAN] : [])).map(j => opt(j, j === GABUNGAN ? 'Pengajian Gabungan (pilih jenis)' : j === PK ? 'Pengajian Kelompok (Pra Remaja–Dewasa)' : j, k0 ? k0.Jenjang : (S.ui.kegGab ? GABUNGAN : S.ui.kegPK ? PK : 'Caberawit'))).join('')}</select></label>
-        <label class="field" id="kgKelField"><span class="field-label">Kelompok <span class="req">*</span></span>${master ? `<select class="select" name="ID_Kelompok">${kelOptions(defKel)}</select>` : `<input class="input" readonly value="${attr(Store.kelName(Store.myKel()))}">`}</label>
-        <label class="field span-2" id="kgKelasField" ${(k0 ? k0.Jenjang : 'Caberawit') === 'Caberawit' ? '' : 'hidden'}><span class="field-label">Kelas Caberawit</span><select class="select" name="Kelas">${opt('', 'Semua kelas (A1–A6)', k0 ? k0.Kelas : '')}${KELAS.map(x => opt(x, 'Kelas ' + x, k0 ? k0.Kelas : '')).join('')}</select><span class="field-help">Pilih satu kelas agar daftar absensi hanya berisi jamaah kelas tersebut.</span></label>
+      ${s.length||e.status==="up"?c("Jadwal Mendatang",s,"bi-calendar-event"):""}
+      ${e.status!=="up"?c("Sesi Terlaksana",l,"bi-calendar-check"):""}`,$("#kgSearch").addEventListener("input",debounce(r=>{S.ui.keg.q=r.target.value;const p=r.target.selectionStart;Pages.kegiatan.render();const m=$("#kgSearch");m.focus(),m.setSelectionRange(p,p)},250))},async remove(e){const a=S.idx.keg.get(e);if(!a)return;if(a.Status_Absensi==="Terkunci"&&!Store.isAdm()&&!(isGab(a)&&Store.canGab())){UI.toast("Absensi sesi ini sudah dikunci. Minta Master Admin / Admin PPG membuka kunci sebelum menghapus.","warn");return}const i=(S.idx.abs.get(e)||new Map).size,t=S.idx.infKeg.get(e),s=[i?`<b>${i} data absensi</b>`:Store.absKnown(a.Tanggal)?"":"<b>seluruh data absensi</b>",t?`<b>infaq ${F.rp(t.Jumlah)}</b>`:""].filter(Boolean).join(" dan ");if(!await UI.confirm(`Hapus sesi <b>${esc(a.Nama_Kegiatan)}</b> (${D.short(a.Tanggal)} ${esc(a.Waktu_Mulai)})?${s?" "+s+" sesi ini ikut terhapus.":""} Tindakan ini tidak bisa dikembalikan.`,{ok:"Hapus Sesi",danger:!0}))return;const l=S.d.kegiatan,n=S.d.absensi,o=S.d.infaq;App.mutate({apply:()=>{S.d.kegiatan=l.filter(d=>d.ID_Kegiatan!==e),S.d.absensi=n.filter(d=>d[0]!==e),S.d.infaq=o.filter(d=>d.ID_Kegiatan!==e),LS.del("an_draft_"+e),delete S.absDraft[e],S.ui.abs.kegId===e&&(S.ui.abs.kegId=null)},rollback:()=>{S.d.kegiatan=l,S.d.absensi=n,S.d.infaq=o},call:()=>API.run("apiDeleteKegiatan",e),okMsg:"Sesi pengajian dihapus."}).catch(()=>{})},form(e){const a=e?S.idx.keg.get(e):null,i=Store.allKel(),t=Store.canGab(),s=a?a.ID_Kelompok:Store.scopeKel()!=="ALL"?Store.scopeKel():(S.d.kelompok[0]||{}).ID_Kelompok,l=UI.modal({title:a?"Ubah Sesi Pengajian":"Buat Sesi Pengajian",size:"lg",body:`<form id="kgForm" class="form-grid two" novalidate>
+        <label class="field"><span class="field-label">Jenjang <span class="req">*</span></span><select class="select" name="Jenjang">${(a&&isGab(a)||Store.isPenerobos()?[GABUNGAN]:a&&isPK(a)?[PK]:Store.jj().concat(Store.canPK()&&!a?[PK]:[],t&&!a?[GABUNGAN]:[])).map(g=>opt(g,g===GABUNGAN?"Pengajian Gabungan (pilih jenis)":g===PK?"Pengajian Kelompok (Pra Remaja–Dewasa)":g,a?a.Jenjang:S.ui.kegGab?GABUNGAN:S.ui.kegPK?PK:"Caberawit")).join("")}</select></label>
+        <label class="field" id="kgKelField"><span class="field-label">Kelompok <span class="req">*</span></span>${i?`<select class="select" name="ID_Kelompok">${kelOptions(s)}</select>`:`<input class="input" readonly value="${attr(Store.kelName(Store.myKel()))}">`}</label>
+        <label class="field span-2" id="kgKelasField" ${(a?a.Jenjang:"Caberawit")==="Caberawit"?"":"hidden"}><span class="field-label">Kelas Caberawit</span><select class="select" name="Kelas">${opt("","Semua kelas (A1–A6)",a?a.Kelas:"")}${KELAS.map(g=>opt(g,"Kelas "+g,a?a.Kelas:"")).join("")}</select><span class="field-help">Pilih satu kelas agar daftar absensi hanya berisi jamaah kelas tersebut.</span></label>
         <div class="field span-2" id="kgGabField" hidden><span class="field-label">Nama / jenis pengajian gabungan <span class="req">*</span></span>
-          <div class="gab-pick">${GAB_JENIS.map(([v, l, ket, ic]) => `<label class="gab-opt"><input type="radio" name="Jenis_Gabungan" value="${v}" ${(k0 ? (k0.Jenis_Gabungan || 'UMUM') : 'MUDAMUDI') === v ? 'checked' : ''}><span class="gab-ic"><i class="bi ${ic}"></i></span><span class="grow"><b>${esc(l)}</b><small>${esc(ket)}</small></span><span class="gab-n" data-n="${v}"></span></label>`).join('')}</div>
+          <div class="gab-pick">${GAB_JENIS.map(([g,v,j,f])=>`<label class="gab-opt"><input type="radio" name="Jenis_Gabungan" value="${g}" ${(a?a.Jenis_Gabungan||"UMUM":"MUDAMUDI")===g?"checked":""}><span class="gab-ic"><i class="bi ${f}"></i></span><span class="grow"><b>${esc(v)}</b><small>${esc(j)}</small></span><span class="gab-n" data-n="${g}"></span></label>`).join("")}</div>
           <span class="field-help">Daftar absen otomatis hanya berisi peserta sesuai jenisnya (jamaah aktif semua kelompok). Tanpa infaq kelompok.</span>
           <div class="pt-box mt-3"><div class="row" style="margin-bottom:6px"><span class="field-label grow" style="margin:0"><i class="bi bi-person-plus"></i> Peserta tambahan <span class="tiny muted">(opsional · di luar kriteria jenis)</span></span><span class="tiny muted" id="kgPtN"></span></div>
             <div class="pt-search"><label class="search-input"><i class="bi bi-search"></i><input class="input" id="kgPtQ" placeholder="Cari nama atau ID jamaah untuk ditambahkan…" autocomplete="off"></label><div class="pt-res" id="kgPtRes" hidden></div></div>
@@ -2325,926 +333,233 @@ Pages.kegiatan = {
           <button type="button" class="btn btn-light btn-sm mt-2" id="kgSusAdd"><i class="bi bi-plus-lg"></i> Tambah Materi</button>
           <span class="field-help">Diisi manual. Urutan materi = urutan penyampaian; total durasi sebaiknya tidak melebihi waktu sesi.</span></div>
         <div class="span-2" id="kgDwsField" hidden><div class="field-label mb-2">Materi pengajian umum (Dewasa) — maks. 3 materi, guru berbeda</div>
-          ${[1, 2, 3].map(n => { const sfx = n === 1 ? '' : '_' + n; return `<div class="form-grid two mb-2"><label class="field"><span class="field-label small">Materi ${n}${n === 1 ? ' <span class="req">*</span>' : ''}</span><select class="select" name="DM${n}" data-cur="${attr(k0 ? (k0['ID_Materi' + sfx] || '') : '')}"></select></label>
-            <label class="field"><span class="field-label small">Guru materi ${n}${n === 1 ? ' <span class="req">*</span>' : ''}</span><input class="input" name="DP${n}" maxlength="100" list="pjList" value="${attr(k0 && k0.Jenjang === 'Dewasa' ? (k0['Pengajar' + sfx] || '') : '')}" placeholder="Nama guru / ustadz"></label></div>`; }).join('')}
+          ${[1,2,3].map(g=>{const v=g===1?"":"_"+g;return`<div class="form-grid two mb-2"><label class="field"><span class="field-label small">Materi ${g}${g===1?' <span class="req">*</span>':""}</span><select class="select" name="DM${g}" data-cur="${attr(a&&a["ID_Materi"+v]||"")}"></select></label>
+            <label class="field"><span class="field-label small">Guru materi ${g}${g===1?' <span class="req">*</span>':""}</span><input class="input" name="DP${g}" maxlength="100" list="pjList" value="${attr(a&&a.Jenjang==="Dewasa"&&a["Pengajar"+v]||"")}" placeholder="Nama guru / ustadz"></label></div>`}).join("")}
         </div>
         <label class="field span-2" id="kgMatField"><span class="field-label">Materi kurikulum</span><select class="select" name="ID_Materi" id="kgMateri"></select><span class="field-help" id="kgMatHelp"></span></label>
-        <label class="field span-2" id="kgNamaField"><span class="field-label">Nama kegiatan <span class="req">*</span></span><input class="input" name="Nama_Kegiatan" maxlength="150" value="${attr(k0 ? k0.Nama_Kegiatan : '')}" placeholder="mis. Halaqah Caberawit Sore — Tahsin Juz 30"></label>
-        <label class="field"><span class="field-label">Tanggal <span class="req">*</span></span><input class="input" type="date" name="Tanggal" value="${attr(k0 ? k0.Tanggal : D.today())}"></label>
-        <div class="form-grid two"><label class="field"><span class="field-label">Mulai <span class="req">*</span></span><input class="input" type="time" name="Waktu_Mulai" value="${attr(k0 ? k0.Waktu_Mulai : '16:00')}"></label>
-          <label class="field"><span class="field-label">Selesai <span class="req">*</span></span><input class="input" type="time" name="Waktu_Selesai" value="${attr(k0 ? k0.Waktu_Selesai : '17:30')}"></label></div>
-        <label class="field"><span class="field-label">Tempat</span><input class="input" name="Tempat" maxlength="150" list="tmpList" value="${attr(k0 ? k0.Tempat : '')}"><datalist id="tmpList">${[...new Set(S.d.kegiatan.map(x => x.Tempat).filter(Boolean))].map(x => `<option value="${attr(x)}">`).join('')}</datalist></label>
-        <label class="field" id="kgPjField"><span class="field-label">Pengajar</span><input class="input" name="Pengajar" maxlength="100" list="pjList" value="${attr(k0 ? k0.Pengajar : '')}"><datalist id="pjList">${[...new Set(S.d.kegiatan.map(x => x.Pengajar).filter(Boolean))].map(x => `<option value="${attr(x)}">`).join('')}</datalist></label>
-        <label class="field span-2"><span class="field-label">Keterangan</span><textarea class="textarea" name="Keterangan" maxlength="500" rows="2">${esc(k0 ? k0.Keterangan : '')}</textarea></label>
-        <div id="kgErr" class="form-error span-2" hidden></div></form>`,
-      foot: `<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="kgSave"><i class="bi bi-check2"></i> Simpan Sesi</button>`
-    });
-    const form = $('#kgForm', m.el);
-    let autoName = !k0;
-    const fillMateri = () => {
-      const jj = form.Jenjang.value, kel = master ? form.ID_Kelompok.value : Store.myKel();
-      const kl = jj === 'Caberawit' ? form.Kelas.value : '';
-      const mats = S.d.materi.filter(x => x.Jenjang === jj && x.Status_Aktif !== 'Nonaktif' && (jj !== 'Dewasa' || x.ID_Kelompok === kel) && (!kl || !x.Kelas || x.Kelas === kl)
-        && (x.Pengelola !== 'Ekskul' || !x.ID_Kelompok || x.ID_Kelompok === KEL_SEMUA || x.ID_Kelompok === kel));
-      const pusat = mats.filter(x => x.Pengelola !== 'Ekskul'), eks = mats.filter(x => x.Pengelola === 'Ekskul');
-      const og = (label, arr) => arr.length ? `<optgroup label="${attr(label)}">${arr.map(x => opt(x.ID_Materi, `${x.Kategori} · ${x.Nama_Materi}`, k0 ? k0.ID_Materi : '')).join('')}</optgroup>` : '';
-      $('#kgMateri', m.el).innerHTML = opt('', '— Tanpa materi kurikulum —', '') + (eks.length ? og('Kurikulum pusat', pusat) + og('Ekstrakurikuler', eks) : pusat.map(x => opt(x.ID_Materi, `${x.Kategori} · ${x.Nama_Materi}`, k0 ? k0.ID_Materi : '')).join(''));
-      if (jj === 'Dewasa') [1, 2, 3].forEach(n => { const sel = form['DM' + n]; const cur = sel.value || sel.dataset.cur; sel.innerHTML = opt('', n === 1 ? '— Pilih materi —' : '— Tidak ada —', '') + mats.map(x => opt(x.ID_Materi, `${x.Kategori} · ${x.Nama_Materi}`, cur)).join(''); });
-      $('#kgMatHelp', m.el).textContent = jj === 'Dewasa' ? 'Materi Dewasa berasal dari kurikulum kelompok.' : 'Materi dari kurikulum pusat atau ekstrakurikuler.';
-    };
-    const autoFill = () => {
-      if (!autoName) return;
-      const mat = S.idx.mat.get(form.Jenjang.value === 'Dewasa' ? form.DM1.value : form.ID_Materi.value);
-      const kl = form.Jenjang.value === 'Caberawit' && form.Kelas.value ? ' ' + form.Kelas.value : '';
-      if (form.Jenjang.value === GABUNGAN) { const g = GAB_JENIS.find(x => x[0] === (form.Jenis_Gabungan.value || 'UMUM')); form.Nama_Kegiatan.value = g[1]; return; }
-      if (form.Jenjang.value === 'Dewasa') { form.Nama_Kegiatan.value = 'Pengajian Umum Dewasa'; return; }
-      if (form.Jenjang.value === PK) { form.Nama_Kegiatan.value = 'Pengajian Kelompok'; return; }
-      form.Nama_Kegiatan.value = (form.Jenjang.value === 'Dewasa' ? 'Kajian Dewasa' : 'Halaqah ' + form.Jenjang.value + kl) + (mat ? ' — ' + mat.Nama_Materi : '');
-    };
-    form.Nama_Kegiatan.addEventListener('input', () => { autoName = false; });
-    const toggleKelas = () => {
-      const g = form.Jenjang.value === GABUNGAN;
-      $('#kgKelasField', m.el).hidden = form.Jenjang.value !== 'Caberawit';
-      const dw = form.Jenjang.value === 'Dewasa', pk = form.Jenjang.value === PK;
-      $('#kgKelField', m.el).hidden = g; $('#kgMatField', m.el).hidden = g || dw || pk; $('#kgGabField', m.el).hidden = !g; $('#kgSusField', m.el).hidden = !(g || pk);
-      $('#kgPkNote', m.el).hidden = !pk;
-      if (pk) { const kel = master ? form.ID_Kelompok.value : Store.myKel(); $('#kgPkN', m.el).textContent = '(' + S.d.jamaah.filter(j => j.ID_Kelompok === kel && j.Status_Aktif === 'Aktif' && PK_JJ.includes(j.Jenjang)).length + ' orang)'; }
-      if (g || pk) $('#kgPjField', m.el).hidden = true;
-      // nama mengikuti jenis gabungan (kecuali gabungan umum yang boleh diberi nama sendiri)
-      $('#kgNamaField', m.el).hidden = g && form.Jenis_Gabungan.value !== 'UMUM';
-      $('#kgDwsField', m.el).hidden = !dw; if (!g && !pk) $('#kgPjField', m.el).hidden = dw;
-    };
-    form.Jenjang.addEventListener('change', () => { toggleKelas(); fillMateri(); autoFill(); });
-    form.Kelas.addEventListener('change', () => { fillMateri(); autoFill(); });
-    if (master) form.ID_Kelompok.addEventListener('change', () => { fillMateri(); autoFill(); toggleKelas(); });
-    form.ID_Materi.addEventListener('change', autoFill);
-    form.DM1.addEventListener('change', autoFill);
-    // susunan materi manual (gabungan)
-    const susRows = $('#kgSusRows', m.el);
-    const susTot = () => {
-      const tot = $$('.sus-row', susRows).reduce((a, r) => a + (parseInt(r.querySelector('[data-f=d]').value, 10) || 0), 0);
-      const ses = durasiSesi({ Waktu_Mulai: form.Waktu_Mulai.value, Waktu_Selesai: form.Waktu_Selesai.value });
-      const el = $('#kgSusTot', m.el); el.innerHTML = `Total <b>${menit(tot)}</b> · waktu sesi ${menit(ses)}`;
-      el.style.color = tot > ses && ses ? 'var(--bad)' : 'var(--muted)';
-      $$('.sus-row', susRows).forEach((r, i) => { r.querySelector('.sus-no').textContent = i + 1; });
-    };
-    const susAdd = (x = {}) => {
-      if ($$('.sus-row', susRows).length >= 8) { UI.toast('Maksimal 8 materi per sesi.', 'warn'); return; }
-      const r = document.createElement('div'); r.className = 'sus-row';
-      r.innerHTML = `<span class="sus-no"></span><input class="input" data-f="m" maxlength="150" placeholder="mis. Nasehat Kefahaman Agama" aria-label="Materi pengajian" value="${attr(x.m || '')}">
-        <input class="input" data-f="p" maxlength="100" list="pjList" placeholder="Nama pengajar / ustadz" aria-label="Pengajar" value="${attr(x.p || '')}">
-        <input class="input" data-f="d" type="number" min="5" max="600" step="5" inputmode="numeric" placeholder="30" aria-label="Durasi menit" value="${attr(x.d || '')}">
-        <button type="button" class="icon-btn sm" aria-label="Hapus materi"><i class="bi bi-trash3" style="color:var(--bad)"></i></button>`;
-      r.querySelector('button').onclick = () => { r.remove(); if (!$$('.sus-row', susRows).length) susAdd(); susTot(); };
-      r.querySelector('[data-f=d]').addEventListener('input', susTot);
-      susRows.appendChild(r); susTot();
-    };
-    (susunan(k0).length ? susunan(k0) : [{}]).forEach(x => susAdd(x));
-    $('#kgSusAdd', m.el).onclick = () => { susAdd(); const l = $$('.sus-row', susRows).pop(); l && l.querySelector('input').focus(); };
-    [form.Waktu_Mulai, form.Waktu_Selesai].forEach(i => i.addEventListener('change', susTot));
-    // peserta tambahan manual (gabungan)
-    let pt = tambahan(k0);
-    const ptDraw = () => {
-      const jenis = form.Jenis_Gabungan.value || 'UMUM';
-      $('#kgPtChips', m.el).innerHTML = pt.length ? pt.map(id => { const j = S.idx.jam.get(id); return `<span class="pt-chip">${esc(j ? j.Nama_Lengkap : id)}<small>${esc(j ? j.Jenjang + ' · ' + Store.kelName(j.ID_Kelompok) : 'tidak ditemukan')}</small>${j && gabCocok(jenis, j) ? '<small class="pt-dup">sudah termasuk</small>' : ''}<button type="button" aria-label="Hapus ${attr(j ? j.Nama_Lengkap : id)}" data-rm="${attr(id)}">×</button></span>`; }).join('') : '<span class="tiny muted">Belum ada peserta tambahan.</span>';
-      $('#kgPtN', m.el).textContent = pt.length ? pt.length + ' ditambahkan' : '';
-      $$('[data-rm]', m.el).forEach(b => b.onclick = () => { pt = pt.filter(x => x !== b.dataset.rm); ptDraw(); });
-    };
-    const ptQ = $('#kgPtQ', m.el), ptRes = $('#kgPtRes', m.el);
-    ptQ.addEventListener('input', debounce(() => {
-      const q = ptQ.value.trim().toLowerCase(), jenis = form.Jenis_Gabungan.value || 'UMUM';
-      if (q.length < 2) { ptRes.hidden = true; return; }
-      const hits = S.d.jamaah.filter(j => j.Status_Aktif === 'Aktif' && !pt.includes(j.ID_Jamaah) && (j.Nama_Lengkap + ' ' + j.ID_Jamaah).toLowerCase().includes(q)).slice(0, 8);
-      ptRes.innerHTML = hits.length ? hits.map(j => `<button type="button" class="pt-hit" data-add="${attr(j.ID_Jamaah)}"><b>${esc(j.Nama_Lengkap)}</b><span>${esc(j.ID_Jamaah)} · ${esc(j.Jenjang)} · ${esc(Store.kelName(j.ID_Kelompok))}${gabCocok(jenis, j) ? ' · sudah termasuk' : ''}</span></button>`).join('') : '<div class="tiny muted" style="padding:10px">Tidak ditemukan.</div>';
-      ptRes.hidden = false;
-      $$('[data-add]', ptRes).forEach(b => b.onclick = () => { pt.push(b.dataset.add); ptQ.value = ''; ptRes.hidden = true; ptDraw(); ptQ.focus(); });
-    }, 150));
-    ptQ.addEventListener('keydown', e => { if (e.key === 'Escape') ptRes.hidden = true; if (e.key === 'Enter') { e.preventDefault(); const f = $('[data-add]', ptRes); if (f) f.click(); } });
-    ptDraw();
-    $$('[name=Jenis_Gabungan]', m.el).forEach(r => r.addEventListener('change', ptDraw));
-    $$('[name=Jenis_Gabungan]', m.el).forEach(r => r.addEventListener('change', () => { if (form.Jenis_Gabungan.value !== 'UMUM') autoName = true; toggleKelas(); autoFill(); }));
-    { const aktif = S.d.jamaah.filter(j => j.Status_Aktif === 'Aktif'); $$('.gab-n', m.el).forEach(el => { const n = aktif.filter(j => gabCocok(el.dataset.n, j)).length; el.textContent = n + ' peserta'; }); }
-    fillMateri(); toggleKelas(); if (!k0) autoFill();
-    S.ui.kegGab = false; S.ui.kegPK = false;
-
-    $('#kgSave', m.el).onclick = () => {
-      const fd = Object.fromEntries(new FormData(form).entries());
-      const e = $('#kgErr', m.el);
-      const bad = !fd.Nama_Kegiatan.trim() ? 'Nama kegiatan wajib diisi.' : !fd.Tanggal ? 'Tanggal wajib diisi.' : (!fd.Waktu_Mulai || !fd.Waktu_Selesai) ? 'Waktu wajib diisi.' : fd.Waktu_Selesai <= fd.Waktu_Mulai ? 'Waktu selesai harus setelah waktu mulai.' : '';
-      let dws = null;
-      if (!bad && fd.Jenjang === 'Dewasa') {
-        dws = [1, 2, 3].map(n => ({ m: fd['DM' + n] || '', p: (fd['DP' + n] || '').trim() })).filter(s => s.m || s.p);
-        const gs = dws.map(s => s.p.toLowerCase());
-        const err = !dws.length ? 'Isi minimal Materi 1 beserta gurunya.' : dws.some(s => !s.m || !s.p) ? 'Setiap materi yang diisi wajib punya materi dan guru.'
-          : new Set(gs).size !== gs.length ? 'Setiap materi harus dibawakan guru yang berbeda.' : new Set(dws.map(s => s.m)).size !== dws.length ? 'Materi yang sama dipilih lebih dari sekali.' : '';
-        if (err) { e.textContent = err; e.hidden = false; return; }
-      }
-      if (bad) { e.textContent = bad; e.hidden = false; return; }
-      let sus = null;
-      if (fd.Jenjang === GABUNGAN || fd.Jenjang === PK) {
-        sus = $$('.sus-row', susRows).map(r => ({ m: r.querySelector('[data-f=m]').value.replace(/\s+/g, ' ').trim(), p: r.querySelector('[data-f=p]').value.replace(/\s+/g, ' ').trim(), d: parseInt(r.querySelector('[data-f=d]').value, 10) || 0 })).filter(x => x.m || x.p || x.d);
-        const i = sus.findIndex(x => !x.m || !x.p || x.d < 5 || x.d > 600);
-        const err = !sus.length ? 'Isi minimal satu materi pengajian beserta pengajar dan durasinya.' : i >= 0 ? `Materi ${i + 1}: isi nama materi, pengajar, dan durasi (5–600 menit).` : '';
-        if (err) { e.textContent = err; e.hidden = false; const r = $$('.sus-row', susRows)[Math.max(0, i)]; r && r.querySelector('input').focus(); return; }
-      }
-      ['DM1', 'DM2', 'DM3', 'DP1', 'DP2', 'DP3'].forEach(x => delete fd[x]);
-      if (dws) { const sl = i => dws[i] || { m: '', p: '' }; Object.assign(fd, { ID_Materi: sl(0).m, Pengajar: sl(0).p, ID_Materi_2: sl(1).m, Pengajar_2: sl(1).p, ID_Materi_3: sl(2).m, Pengajar_3: sl(2).p }); }
-      else Object.assign(fd, { ID_Materi_2: '', Pengajar_2: '', ID_Materi_3: '', Pengajar_3: '' });
-      const rec = Object.assign({ ID_Kegiatan: k0 ? k0.ID_Kegiatan : uid('KGT'), Status_Absensi: k0 ? k0.Status_Absensi : 'Terbuka' }, fd, { ID_Kelompok: fd.Jenjang === GABUNGAN ? KEL_SEMUA : master ? fd.ID_Kelompok : Store.myKel(), Kelas: fd.Jenjang === 'Caberawit' ? (fd.Kelas || '') : '' });
-      if (fd.Jenjang === GABUNGAN) { rec.ID_Materi = ''; rec.Jenis_Gabungan = form.Jenis_Gabungan.value || 'UMUM'; rec.Susunan_Materi = JSON.stringify(sus); rec.Peserta_Tambahan = pt.join(','); rec.Pengajar = [...new Set(sus.map(x => x.p))].join(', ').slice(0, 100); if (rec.Jenis_Gabungan !== 'UMUM') rec.Nama_Kegiatan = gabJenis(rec)[1]; }
-      else if (fd.Jenjang === PK) { rec.ID_Materi = ''; rec.Kelas = ''; rec.Jenis_Gabungan = ''; rec.Susunan_Materi = JSON.stringify(sus); rec.Peserta_Tambahan = ''; rec.Pengajar = [...new Set(sus.map(x => x.p))].join(', ').slice(0, 100); }
-      else { rec.Jenis_Gabungan = ''; rec.Susunan_Materi = ''; rec.Peserta_Tambahan = ''; }
-      m.close();
-      const prev = S.d.kegiatan;
-      App.mutate({
-        apply: () => Store.upsert('kegiatan', rec, 'ID_Kegiatan'), rollback: () => { S.d.kegiatan = prev; },
-        call: () => API.run('apiSaveKegiatan', rec), okMsg: k0 ? 'Sesi diperbarui.' : 'Sesi pengajian dibuat.', onSaved: r => Store.upsert('kegiatan', r, 'ID_Kegiatan')
-      }).catch(() => {});
-    };
-  }
-};
-/* ───────────────────────── ABSENSI CEPAT ───────────────────────── */
-Pages.absensi = {
-  pickDefault() {
-    const list = Store.kegScope();
-    if (!list.length) return null;
-    const today = D.today();
-    const t = list.filter(k => k.Tanggal === today).sort((a, b) => a.Waktu_Mulai.localeCompare(b.Waktu_Mulai));
-    if (t.length) return t[0].ID_Kegiatan;
-    const pastOpen = list.filter(k => k.Tanggal < today && k.Status_Absensi !== 'Terkunci').sort((a, b) => b.Tanggal.localeCompare(a.Tanggal));
-    if (pastOpen.length) return pastOpen[0].ID_Kegiatan;
-    const up = list.filter(k => k.Tanggal > today).sort((a, b) => a.Tanggal.localeCompare(b.Tanggal));
-    return (up[0] || list.sort((a, b) => b.Tanggal.localeCompare(a.Tanggal))[0]).ID_Kegiatan;
-  },
-  roster(k) {
-    const m = S.idx.abs.get(k.ID_Kegiatan) || new Map();
-    if (isGab(k)) { // gabungan: semua jamaah aktif (admin kelompok hanya melihat jamaahnya)
-      const gk = S.ui.abs.gk || 'ALL', gj = S.ui.abs.gj || 'ALL';
-      const jenis = k.Jenis_Gabungan || 'UMUM';
-      return S.d.jamaah.filter(j => ((j.Status_Aktif === 'Aktif' && gabPeserta(k, j)) || m.has(j.ID_Jamaah)) && (Store.allKel() || j.ID_Kelompok === Store.myKel()))
-        .filter(j => (gk === 'ALL' || j.ID_Kelompok === gk) && (gj === 'ALL' || j.Jenjang === gj))
-        .sort((a, b) => Store.kelName(a.ID_Kelompok).localeCompare(Store.kelName(b.ID_Kelompok)) || JENJANG.indexOf(a.Jenjang) - JENJANG.indexOf(b.Jenjang) || a.Nama_Lengkap.localeCompare(b.Nama_Lengkap));
-    }
-    if (isPK(k)) { // pengajian kelompok: Pra Remaja–Dewasa satu kelompok (bisa disaring per jenjang)
-      const gj = PK_JJ.includes(S.ui.abs.gj) ? S.ui.abs.gj : 'ALL';
-      return S.d.jamaah.filter(j => j.ID_Kelompok === k.ID_Kelompok && ((j.Status_Aktif === 'Aktif' && PK_JJ.includes(j.Jenjang)) || m.has(j.ID_Jamaah)) && (gj === 'ALL' || j.Jenjang === gj))
-        .sort((a, b) => JENJANG.indexOf(a.Jenjang) - JENJANG.indexOf(b.Jenjang) || a.Nama_Lengkap.localeCompare(b.Nama_Lengkap));
-    }
-    return S.d.jamaah.filter(j => j.ID_Kelompok === k.ID_Kelompok && ((j.Jenjang === k.Jenjang && j.Status_Aktif === 'Aktif' && (!k.Kelas || j.Kelas === k.Kelas)) || m.has(j.ID_Jamaah)))
-      .sort((a, b) => a.Nama_Lengkap.localeCompare(b.Nama_Lengkap));
-  },
-  /** Draf lokal per kegiatan (autosave localStorage) — tidak hilang saat pindah halaman/refresh. */
-  /** Draf = data server terbaru (termasuk absen mandiri yang masuk) + perubahan lokal yang belum dikirim. */
-  draft(k) {
-    const prev = S.absDraft[k.ID_Kegiatan];
-    const m = S.idx.abs.get(k.ID_Kegiatan) || new Map();
-    const d = {};
-    m.forEach((v, jid) => { d[jid] = { s: v.s, c: v.c || '', m: v.m }; });
-    if (prev) Object.keys(prev).forEach(jid => { if (prev[jid].dirty) d[jid] = prev[jid]; });
-    else { const saved = LS.json('an_draft_' + k.ID_Kegiatan); if (saved) Object.keys(saved).forEach(jid => { d[jid] = Object.assign({ dirty: true }, saved[jid]); }); }
-    S.absDraft[k.ID_Kegiatan] = d;
-    return d;
-  },
-  /** Layar penuh berisi kode absen untuk ditayangkan di lokasi (proyektor/HP pengurus). */
-  showKode(id) {
-    const k = S.idx.keg.get(id);
-    UI.modal({ title: 'Kode Absen Mandiri', size: 'lg',
-      body: `<div class="center"><div class="muted">${esc(k.Nama_Kegiatan)} · ${esc(D.long(k.Tanggal))} ${esc(k.Waktu_Mulai)}</div>
-        <div class="kode-big mono">${esc(k.Kode_Absen)}</div>
+        <label class="field span-2" id="kgNamaField"><span class="field-label">Nama kegiatan <span class="req">*</span></span><input class="input" name="Nama_Kegiatan" maxlength="150" value="${attr(a?a.Nama_Kegiatan:"")}" placeholder="mis. Halaqah Caberawit Sore — Tahsin Juz 30"></label>
+        <label class="field"><span class="field-label">Tanggal <span class="req">*</span></span><input class="input" type="date" name="Tanggal" value="${attr(a?a.Tanggal:D.today())}"></label>
+        <div class="form-grid two"><label class="field"><span class="field-label">Mulai <span class="req">*</span></span><input class="input" type="time" name="Waktu_Mulai" value="${attr(a?a.Waktu_Mulai:"16:00")}"></label>
+          <label class="field"><span class="field-label">Selesai <span class="req">*</span></span><input class="input" type="time" name="Waktu_Selesai" value="${attr(a?a.Waktu_Selesai:"17:30")}"></label></div>
+        <label class="field"><span class="field-label">Tempat</span><input class="input" name="Tempat" maxlength="150" list="tmpList" value="${attr(a?a.Tempat:"")}"><datalist id="tmpList">${[...new Set(S.d.kegiatan.map(g=>g.Tempat).filter(Boolean))].map(g=>`<option value="${attr(g)}">`).join("")}</datalist></label>
+        <label class="field" id="kgPjField"><span class="field-label">Pengajar</span><input class="input" name="Pengajar" maxlength="100" list="pjList" value="${attr(a?a.Pengajar:"")}"><datalist id="pjList">${[...new Set(S.d.kegiatan.map(g=>g.Pengajar).filter(Boolean))].map(g=>`<option value="${attr(g)}">`).join("")}</datalist></label>
+        <label class="field span-2"><span class="field-label">Keterangan</span><textarea class="textarea" name="Keterangan" maxlength="500" rows="2">${esc(a?a.Keterangan:"")}</textarea></label>
+        <div id="kgErr" class="form-error span-2" hidden></div></form>`,foot:'<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="kgSave"><i class="bi bi-check2"></i> Simpan Sesi</button>'}),n=$("#kgForm",l.el);let o=!a;const d=()=>{const g=n.Jenjang.value,v=i?n.ID_Kelompok.value:Store.myKel(),j=g==="Caberawit"?n.Kelas.value:"",f=S.d.materi.filter(y=>y.Jenjang===g&&y.Status_Aktif!=="Nonaktif"&&(g!=="Dewasa"||y.ID_Kelompok===v)&&(!j||!y.Kelas||y.Kelas===j)&&(y.Pengelola!=="Ekskul"||!y.ID_Kelompok||y.ID_Kelompok===KEL_SEMUA||y.ID_Kelompok===v)),K=f.filter(y=>y.Pengelola!=="Ekskul"),I=f.filter(y=>y.Pengelola==="Ekskul"),P=(y,A)=>A.length?`<optgroup label="${attr(y)}">${A.map(w=>opt(w.ID_Materi,`${w.Kategori} · ${w.Nama_Materi}`,a?a.ID_Materi:"")).join("")}</optgroup>`:"";$("#kgMateri",l.el).innerHTML=opt("","— Tanpa materi kurikulum —","")+(I.length?P("Kurikulum pusat",K)+P("Ekstrakurikuler",I):K.map(y=>opt(y.ID_Materi,`${y.Kategori} · ${y.Nama_Materi}`,a?a.ID_Materi:"")).join("")),g==="Dewasa"&&[1,2,3].forEach(y=>{const A=n["DM"+y],w=A.value||A.dataset.cur;A.innerHTML=opt("",y===1?"— Pilih materi —":"— Tidak ada —","")+f.map(L=>opt(L.ID_Materi,`${L.Kategori} · ${L.Nama_Materi}`,w)).join("")}),$("#kgMatHelp",l.el).textContent=g==="Dewasa"?"Materi Dewasa berasal dari kurikulum kelompok.":"Materi dari kurikulum pusat atau ekstrakurikuler."},c=()=>{if(!o)return;const g=S.idx.mat.get(n.Jenjang.value==="Dewasa"?n.DM1.value:n.ID_Materi.value),v=n.Jenjang.value==="Caberawit"&&n.Kelas.value?" "+n.Kelas.value:"";if(n.Jenjang.value===GABUNGAN){const j=GAB_JENIS.find(f=>f[0]===(n.Jenis_Gabungan.value||"UMUM"));n.Nama_Kegiatan.value=j[1];return}if(n.Jenjang.value==="Dewasa"){n.Nama_Kegiatan.value="Pengajian Umum Dewasa";return}if(n.Jenjang.value===PK){n.Nama_Kegiatan.value="Pengajian Kelompok";return}n.Nama_Kegiatan.value=(n.Jenjang.value==="Dewasa"?"Kajian Dewasa":"Halaqah "+n.Jenjang.value+v)+(g?" — "+g.Nama_Materi:"")};n.Nama_Kegiatan.addEventListener("input",()=>{o=!1});const r=()=>{const g=n.Jenjang.value===GABUNGAN;$("#kgKelasField",l.el).hidden=n.Jenjang.value!=="Caberawit";const v=n.Jenjang.value==="Dewasa",j=n.Jenjang.value===PK;if($("#kgKelField",l.el).hidden=g,$("#kgMatField",l.el).hidden=g||v||j,$("#kgGabField",l.el).hidden=!g,$("#kgSusField",l.el).hidden=!(g||j),$("#kgPkNote",l.el).hidden=!j,j){const f=i?n.ID_Kelompok.value:Store.myKel();$("#kgPkN",l.el).textContent="("+S.d.jamaah.filter(K=>K.ID_Kelompok===f&&K.Status_Aktif==="Aktif"&&PK_JJ.includes(K.Jenjang)).length+" orang)"}(g||j)&&($("#kgPjField",l.el).hidden=!0),$("#kgNamaField",l.el).hidden=g&&n.Jenis_Gabungan.value!=="UMUM",$("#kgDwsField",l.el).hidden=!v,!g&&!j&&($("#kgPjField",l.el).hidden=v)};n.Jenjang.addEventListener("change",()=>{r(),d(),c()}),n.Kelas.addEventListener("change",()=>{d(),c()}),i&&n.ID_Kelompok.addEventListener("change",()=>{d(),c(),r()}),n.ID_Materi.addEventListener("change",c),n.DM1.addEventListener("change",c);const p=$("#kgSusRows",l.el),m=()=>{const g=$$(".sus-row",p).reduce((f,K)=>f+(parseInt(K.querySelector("[data-f=d]").value,10)||0),0),v=durasiSesi({Waktu_Mulai:n.Waktu_Mulai.value,Waktu_Selesai:n.Waktu_Selesai.value}),j=$("#kgSusTot",l.el);j.innerHTML=`Total <b>${menit(g)}</b> · waktu sesi ${menit(v)}`,j.style.color=g>v&&v?"var(--bad)":"var(--muted)",$$(".sus-row",p).forEach((f,K)=>{f.querySelector(".sus-no").textContent=K+1})},k=(g={})=>{if($$(".sus-row",p).length>=8){UI.toast("Maksimal 8 materi per sesi.","warn");return}const v=document.createElement("div");v.className="sus-row",v.innerHTML=`<span class="sus-no"></span><input class="input" data-f="m" maxlength="150" placeholder="mis. Nasehat Kefahaman Agama" aria-label="Materi pengajian" value="${attr(g.m||"")}">
+        <input class="input" data-f="p" maxlength="100" list="pjList" placeholder="Nama pengajar / ustadz" aria-label="Pengajar" value="${attr(g.p||"")}">
+        <input class="input" data-f="d" type="number" min="5" max="600" step="5" inputmode="numeric" placeholder="30" aria-label="Durasi menit" value="${attr(g.d||"")}">
+        <button type="button" class="icon-btn sm" aria-label="Hapus materi"><i class="bi bi-trash3" style="color:var(--bad)"></i></button>`,v.querySelector("button").onclick=()=>{v.remove(),$$(".sus-row",p).length||k(),m()},v.querySelector("[data-f=d]").addEventListener("input",m),p.appendChild(v),m()};(susunan(a).length?susunan(a):[{}]).forEach(g=>k(g)),$("#kgSusAdd",l.el).onclick=()=>{k();const g=$$(".sus-row",p).pop();g&&g.querySelector("input").focus()},[n.Waktu_Mulai,n.Waktu_Selesai].forEach(g=>g.addEventListener("change",m));let u=tambahan(a);const b=()=>{const g=n.Jenis_Gabungan.value||"UMUM";$("#kgPtChips",l.el).innerHTML=u.length?u.map(v=>{const j=S.idx.jam.get(v);return`<span class="pt-chip">${esc(j?j.Nama_Lengkap:v)}<small>${esc(j?j.Jenjang+" · "+Store.kelName(j.ID_Kelompok):"tidak ditemukan")}</small>${j&&gabCocok(g,j)?'<small class="pt-dup">sudah termasuk</small>':""}<button type="button" aria-label="Hapus ${attr(j?j.Nama_Lengkap:v)}" data-rm="${attr(v)}">×</button></span>`}).join(""):'<span class="tiny muted">Belum ada peserta tambahan.</span>',$("#kgPtN",l.el).textContent=u.length?u.length+" ditambahkan":"",$$("[data-rm]",l.el).forEach(v=>v.onclick=()=>{u=u.filter(j=>j!==v.dataset.rm),b()})},h=$("#kgPtQ",l.el),_=$("#kgPtRes",l.el);h.addEventListener("input",debounce(()=>{const g=h.value.trim().toLowerCase(),v=n.Jenis_Gabungan.value||"UMUM";if(g.length<2){_.hidden=!0;return}const j=S.d.jamaah.filter(f=>f.Status_Aktif==="Aktif"&&!u.includes(f.ID_Jamaah)&&(f.Nama_Lengkap+" "+f.ID_Jamaah).toLowerCase().includes(g)).slice(0,8);_.innerHTML=j.length?j.map(f=>`<button type="button" class="pt-hit" data-add="${attr(f.ID_Jamaah)}"><b>${esc(f.Nama_Lengkap)}</b><span>${esc(f.ID_Jamaah)} · ${esc(f.Jenjang)} · ${esc(Store.kelName(f.ID_Kelompok))}${gabCocok(v,f)?" · sudah termasuk":""}</span></button>`).join(""):'<div class="tiny muted" style="padding:10px">Tidak ditemukan.</div>',_.hidden=!1,$$("[data-add]",_).forEach(f=>f.onclick=()=>{u.push(f.dataset.add),h.value="",_.hidden=!0,b(),h.focus()})},150)),h.addEventListener("keydown",g=>{if(g.key==="Escape"&&(_.hidden=!0),g.key==="Enter"){g.preventDefault();const v=$("[data-add]",_);v&&v.click()}}),b(),$$("[name=Jenis_Gabungan]",l.el).forEach(g=>g.addEventListener("change",b)),$$("[name=Jenis_Gabungan]",l.el).forEach(g=>g.addEventListener("change",()=>{n.Jenis_Gabungan.value!=="UMUM"&&(o=!0),r(),c()}));{const g=S.d.jamaah.filter(v=>v.Status_Aktif==="Aktif");$$(".gab-n",l.el).forEach(v=>{const j=g.filter(f=>gabCocok(v.dataset.n,f)).length;v.textContent=j+" peserta"})}d(),r(),a||c(),S.ui.kegGab=!1,S.ui.kegPK=!1,$("#kgSave",l.el).onclick=()=>{const g=Object.fromEntries(new FormData(n).entries()),v=$("#kgErr",l.el),j=g.Nama_Kegiatan.trim()?g.Tanggal?!g.Waktu_Mulai||!g.Waktu_Selesai?"Waktu wajib diisi.":g.Waktu_Selesai<=g.Waktu_Mulai?"Waktu selesai harus setelah waktu mulai.":"":"Tanggal wajib diisi.":"Nama kegiatan wajib diisi.";let f=null;if(!j&&g.Jenjang==="Dewasa"){f=[1,2,3].map(w=>({m:g["DM"+w]||"",p:(g["DP"+w]||"").trim()})).filter(w=>w.m||w.p);const y=f.map(w=>w.p.toLowerCase()),A=f.length?f.some(w=>!w.m||!w.p)?"Setiap materi yang diisi wajib punya materi dan guru.":new Set(y).size!==y.length?"Setiap materi harus dibawakan guru yang berbeda.":new Set(f.map(w=>w.m)).size!==f.length?"Materi yang sama dipilih lebih dari sekali.":"":"Isi minimal Materi 1 beserta gurunya.";if(A){v.textContent=A,v.hidden=!1;return}}if(j){v.textContent=j,v.hidden=!1;return}let K=null;if(g.Jenjang===GABUNGAN||g.Jenjang===PK){K=$$(".sus-row",p).map(w=>({m:w.querySelector("[data-f=m]").value.replace(/\s+/g," ").trim(),p:w.querySelector("[data-f=p]").value.replace(/\s+/g," ").trim(),d:parseInt(w.querySelector("[data-f=d]").value,10)||0})).filter(w=>w.m||w.p||w.d);const y=K.findIndex(w=>!w.m||!w.p||w.d<5||w.d>600),A=K.length?y>=0?`Materi ${y+1}: isi nama materi, pengajar, dan durasi (5–600 menit).`:"":"Isi minimal satu materi pengajian beserta pengajar dan durasinya.";if(A){v.textContent=A,v.hidden=!1;const w=$$(".sus-row",p)[Math.max(0,y)];w&&w.querySelector("input").focus();return}}if(["DM1","DM2","DM3","DP1","DP2","DP3"].forEach(y=>delete g[y]),f){const y=A=>f[A]||{m:"",p:""};Object.assign(g,{ID_Materi:y(0).m,Pengajar:y(0).p,ID_Materi_2:y(1).m,Pengajar_2:y(1).p,ID_Materi_3:y(2).m,Pengajar_3:y(2).p})}else Object.assign(g,{ID_Materi_2:"",Pengajar_2:"",ID_Materi_3:"",Pengajar_3:""});const I=Object.assign({ID_Kegiatan:a?a.ID_Kegiatan:uid("KGT"),Status_Absensi:a?a.Status_Absensi:"Terbuka"},g,{ID_Kelompok:g.Jenjang===GABUNGAN?KEL_SEMUA:i?g.ID_Kelompok:Store.myKel(),Kelas:g.Jenjang==="Caberawit"&&g.Kelas||""});g.Jenjang===GABUNGAN?(I.ID_Materi="",I.Jenis_Gabungan=n.Jenis_Gabungan.value||"UMUM",I.Susunan_Materi=JSON.stringify(K),I.Peserta_Tambahan=u.join(","),I.Pengajar=[...new Set(K.map(y=>y.p))].join(", ").slice(0,100),I.Jenis_Gabungan!=="UMUM"&&(I.Nama_Kegiatan=gabJenis(I)[1])):g.Jenjang===PK?(I.ID_Materi="",I.Kelas="",I.Jenis_Gabungan="",I.Susunan_Materi=JSON.stringify(K),I.Peserta_Tambahan="",I.Pengajar=[...new Set(K.map(y=>y.p))].join(", ").slice(0,100)):(I.Jenis_Gabungan="",I.Susunan_Materi="",I.Peserta_Tambahan=""),l.close();const P=S.d.kegiatan;App.mutate({apply:()=>Store.upsert("kegiatan",I,"ID_Kegiatan"),rollback:()=>{S.d.kegiatan=P},call:()=>API.run("apiSaveKegiatan",I),okMsg:a?"Sesi diperbarui.":"Sesi pengajian dibuat.",onSaved:y=>Store.upsert("kegiatan",y,"ID_Kegiatan")}).catch(()=>{})}}},Pages.absensi={pickDefault(){const e=Store.kegScope();if(!e.length)return null;const a=D.today(),i=e.filter(l=>l.Tanggal===a).sort((l,n)=>l.Waktu_Mulai.localeCompare(n.Waktu_Mulai));if(i.length)return i[0].ID_Kegiatan;const t=e.filter(l=>l.Tanggal<a&&l.Status_Absensi!=="Terkunci").sort((l,n)=>n.Tanggal.localeCompare(l.Tanggal));return t.length?t[0].ID_Kegiatan:(e.filter(l=>l.Tanggal>a).sort((l,n)=>l.Tanggal.localeCompare(n.Tanggal))[0]||e.sort((l,n)=>n.Tanggal.localeCompare(l.Tanggal))[0]).ID_Kegiatan},roster(e){const a=S.idx.abs.get(e.ID_Kegiatan)||new Map;if(isGab(e)){const i=S.ui.abs.gk||"ALL",t=S.ui.abs.gj||"ALL",s=e.Jenis_Gabungan||"UMUM";return S.d.jamaah.filter(l=>(l.Status_Aktif==="Aktif"&&gabPeserta(e,l)||a.has(l.ID_Jamaah))&&(Store.allKel()||l.ID_Kelompok===Store.myKel())).filter(l=>(i==="ALL"||l.ID_Kelompok===i)&&(t==="ALL"||l.Jenjang===t)).sort((l,n)=>Store.kelName(l.ID_Kelompok).localeCompare(Store.kelName(n.ID_Kelompok))||JENJANG.indexOf(l.Jenjang)-JENJANG.indexOf(n.Jenjang)||l.Nama_Lengkap.localeCompare(n.Nama_Lengkap))}if(isPK(e)){const i=PK_JJ.includes(S.ui.abs.gj)?S.ui.abs.gj:"ALL";return S.d.jamaah.filter(t=>t.ID_Kelompok===e.ID_Kelompok&&(t.Status_Aktif==="Aktif"&&PK_JJ.includes(t.Jenjang)||a.has(t.ID_Jamaah))&&(i==="ALL"||t.Jenjang===i)).sort((t,s)=>JENJANG.indexOf(t.Jenjang)-JENJANG.indexOf(s.Jenjang)||t.Nama_Lengkap.localeCompare(s.Nama_Lengkap))}return S.d.jamaah.filter(i=>i.ID_Kelompok===e.ID_Kelompok&&(i.Jenjang===e.Jenjang&&i.Status_Aktif==="Aktif"&&(!e.Kelas||i.Kelas===e.Kelas)||a.has(i.ID_Jamaah))).sort((i,t)=>i.Nama_Lengkap.localeCompare(t.Nama_Lengkap))},draft(e){const a=S.absDraft[e.ID_Kegiatan],i=S.idx.abs.get(e.ID_Kegiatan)||new Map,t={};if(i.forEach((s,l)=>{t[l]={s:s.s,c:s.c||"",m:s.m}}),a)Object.keys(a).forEach(s=>{a[s].dirty&&(t[s]=a[s])});else{const s=LS.json("an_draft_"+e.ID_Kegiatan);s&&Object.keys(s).forEach(l=>{t[l]=Object.assign({dirty:!0},s[l])})}return S.absDraft[e.ID_Kegiatan]=t,t},showKode(e){const a=S.idx.keg.get(e);UI.modal({title:"Kode Absen Mandiri",size:"lg",body:`<div class="center"><div class="muted">${esc(a.Nama_Kegiatan)} · ${esc(D.long(a.Tanggal))} ${esc(a.Waktu_Mulai)}</div>
+        <div class="kode-big mono">${esc(a.Kode_Absen)}</div>
         <div class="muted">Buka aplikasi Ayo Ngaji → pilih <b>Jamaah</b> → masuk dengan ID & PIN → masukkan kode di atas.</div>
-        <div class="tiny muted mt-2">Absen dibuka 60 menit sebelum mulai sampai 60 menit setelah selesai.</div></div>`,
-      foot: '<button class="btn btn-primary" data-close>Tutup</button>' });
-  },
-  saveDraftLocal(k) {
-    const d = S.absDraft[k.ID_Kegiatan], dirty = {};
-    Object.keys(d).forEach(j => { if (d[j].dirty) dirty[j] = { s: d[j].s, c: d[j].c }; });
-    if (Object.keys(dirty).length) LS.setJson('an_draft_' + k.ID_Kegiatan, dirty); else LS.del('an_draft_' + k.ID_Kegiatan);
-  },
-  locked(k) { return !Store.isAdm() && !(isGab(k) && Store.isPenerobos()) && k.Status_Absensi === 'Terkunci'; },
-
-  render() {
-    const el = $('#page-absensi');
-    if (!S.ui.abs.kegId || !S.idx.keg.has(S.ui.abs.kegId) || !Store.inScope(S.idx.keg.get(S.ui.abs.kegId))) S.ui.abs.kegId = Pages.absensi.pickDefault();
-    const k = S.idx.keg.get(S.ui.abs.kegId);
-    if (k && !Store.absGate(k.Tanggal, () => { if (S.page === 'absensi') Pages.absensi.render(); }, el)) return;
-    const head = pageHead('Kegiatan <i class="bi bi-chevron-right"></i> <b>Absensi Cepat</b>', 'Kegiatan Pengajian & Lembar Absensi Cepat',
-      'Pencatatan kehadiran jamaah per jenjang & kelompok. Ketuk H/I/S/A — tersimpan sebagai draf di perangkat, lalu kirim sekaligus ke Google Sheets.',
-      k ? `${Jurnal.can(k) ? `<button class="btn btn-light" onclick="Jurnal.form('${k.ID_Kegiatan}')"><i class="bi bi-journal-text"></i> ${S.idx.jur.get(k.ID_Kegiatan) ? 'Ubah' : 'Isi'} Jurnal</button>` : ''}
+        <div class="tiny muted mt-2">Absen dibuka 60 menit sebelum mulai sampai 60 menit setelah selesai.</div></div>`,foot:'<button class="btn btn-primary" data-close>Tutup</button>'})},saveDraftLocal(e){const a=S.absDraft[e.ID_Kegiatan],i={};Object.keys(a).forEach(t=>{a[t].dirty&&(i[t]={s:a[t].s,c:a[t].c})}),Object.keys(i).length?LS.setJson("an_draft_"+e.ID_Kegiatan,i):LS.del("an_draft_"+e.ID_Kegiatan)},locked(e){return!Store.isAdm()&&!(isGab(e)&&Store.isPenerobos())&&e.Status_Absensi==="Terkunci"},render(){const e=$("#page-absensi");(!S.ui.abs.kegId||!S.idx.keg.has(S.ui.abs.kegId)||!Store.inScope(S.idx.keg.get(S.ui.abs.kegId)))&&(S.ui.abs.kegId=Pages.absensi.pickDefault());const a=S.idx.keg.get(S.ui.abs.kegId);if(a&&!Store.absGate(a.Tanggal,()=>{S.page==="absensi"&&Pages.absensi.render()},e))return;const i=pageHead('Kegiatan <i class="bi bi-chevron-right"></i> <b>Absensi Cepat</b>',"Kegiatan Pengajian & Lembar Absensi Cepat","Pencatatan kehadiran jamaah per jenjang & kelompok. Ketuk H/I/S/A — tersimpan sebagai draf di perangkat, lalu kirim sekaligus ke Google Sheets.",a?`${Jurnal.can(a)?`<button class="btn btn-light" onclick="Jurnal.form('${a.ID_Kegiatan}')"><i class="bi bi-journal-text"></i> ${S.idx.jur.get(a.ID_Kegiatan)?"Ubah":"Isi"} Jurnal</button>`:""}
            <button class="btn btn-light" onclick="Pages.absensi.pickSession()"><i class="bi bi-arrow-left-right"></i> Pilih Sesi Lain</button>
-           ${Store.absJK() ? '' : `<button class="btn btn-light" onclick="Pages.laporan.pdf('absensi',{bulan:'${String(k.Tanggal).slice(0, 7)}',Jenjang:'${k.Jenjang}',ID_Kelompok:'${k.ID_Kelompok}'},this)"><i class="bi bi-file-earmark-pdf"></i> Rekap PDF</button>
-           <button class="btn btn-primary" onclick="Pages.kegiatan.form()"><i class="bi bi-plus-circle"></i> Sesi Baru</button>`}` : '',
-      '<span class="badge b-ok"><span class="dot"></span>Mode Batch Attendance</span>');
-    if (!k) { el.innerHTML = head + `<div class="card">${emptyState('bi-calendar-x', Store.absJK() ? 'Belum ada jadwal Pengajian Kelompok. Jadwal dibuat oleh Admin Kelompok.' : 'Belum ada kegiatan. Buat sesi pengajian terlebih dahulu.')}</div>`; return; }
-
-    const mat = S.idx.mat.get(k.ID_Materi);
-    const lockedForMe = Pages.absensi.locked(k);
-    const sessions = Store.kegScope().filter(x => Math.abs(D.parse(x.Tanggal) - D.parse(D.today())) < 86400000 * 45).sort((a, b) => (b.Tanggal + b.Waktu_Mulai).localeCompare(a.Tanggal + a.Waktu_Mulai));
-    if (!sessions.find(x => x.ID_Kegiatan === k.ID_Kegiatan)) sessions.unshift(k);
-    const inf = S.idx.infKeg.get(k.ID_Kegiatan);
-
-    el.innerHTML = head + `
+           ${Store.absJK()?"":`<button class="btn btn-light" onclick="Pages.laporan.pdf('absensi',{bulan:'${String(a.Tanggal).slice(0,7)}',Jenjang:'${a.Jenjang}',ID_Kelompok:'${a.ID_Kelompok}'},this)"><i class="bi bi-file-earmark-pdf"></i> Rekap PDF</button>
+           <button class="btn btn-primary" onclick="Pages.kegiatan.form()"><i class="bi bi-plus-circle"></i> Sesi Baru</button>`}`:"",'<span class="badge b-ok"><span class="dot"></span>Mode Batch Attendance</span>');if(!a){e.innerHTML=i+`<div class="card">${emptyState("bi-calendar-x",Store.absJK()?"Belum ada jadwal Pengajian Kelompok. Jadwal dibuat oleh Admin Kelompok.":"Belum ada kegiatan. Buat sesi pengajian terlebih dahulu.")}</div>`;return}const t=S.idx.mat.get(a.ID_Materi),s=Pages.absensi.locked(a),l=Store.kegScope().filter(o=>Math.abs(D.parse(o.Tanggal)-D.parse(D.today()))<864e5*45).sort((o,d)=>(d.Tanggal+d.Waktu_Mulai).localeCompare(o.Tanggal+o.Waktu_Mulai));l.find(o=>o.ID_Kegiatan===a.ID_Kegiatan)||l.unshift(a);const n=S.idx.infKeg.get(a.ID_Kegiatan);e.innerHTML=i+`
       <div class="card session-card">
         <div class="row-wrap" style="align-items:flex-start;gap:20px">
           <div class="grow" style="min-width:260px">
-            <div class="meta-row">${jjBadge(k.Jenjang)}${kelasBadge(k.Kelas)}<span><i class="bi bi-patch-check"></i> ${esc(Store.kelName(k.ID_Kelompok))}</span><span><i class="bi bi-geo-alt"></i> ${esc(k.Tempat || '–')}</span></div>
-            <h2 style="font-size:22px;margin:10px 0 4px">${esc(k.Nama_Kegiatan)}</h2>
-            ${(k.Jenjang === 'Dewasa' && kegMateri(k).length > 1) || susunan(k).length ? `<div class="small muted">${kegMateri(k).map((x, i) => `<div>Materi ${i + 1}: <b>${esc(x.mat ? x.mat.Nama_Materi : '–')}</b> · Pengajar: <b>${esc(x.guru || '–')}</b>${x.durasi ? ' · <i class="bi bi-hourglass-split"></i> ' + menit(x.durasi) : ''}</div>`).join('')}</div>` : `<div class="small muted">Materi: ${mat ? `<b class="mono" style="color:var(--primary)">${esc(mat.ID_Materi)}</b> ${esc(mat.Nama_Materi)}` : '—'}</div>`}
-            <div class="meta-row mt-2"><span><i class="bi bi-calendar-event"></i> <b>${k.Tanggal === D.today() ? 'Hari ini, ' : ''}${D.day(k.Tanggal)}, ${D.long(k.Tanggal)}</b></span><span><i class="bi bi-clock"></i> ${esc(k.Waktu_Mulai)} – ${esc(k.Waktu_Selesai)} WIB</span><span><i class="bi bi-person-video3"></i> Pengajar: <b>${esc(kegMateri(k).map(x => x.guru).filter(Boolean).join(', ') || '–')}</b></span></div>
+            <div class="meta-row">${jjBadge(a.Jenjang)}${kelasBadge(a.Kelas)}<span><i class="bi bi-patch-check"></i> ${esc(Store.kelName(a.ID_Kelompok))}</span><span><i class="bi bi-geo-alt"></i> ${esc(a.Tempat||"–")}</span></div>
+            <h2 style="font-size:22px;margin:10px 0 4px">${esc(a.Nama_Kegiatan)}</h2>
+            ${a.Jenjang==="Dewasa"&&kegMateri(a).length>1||susunan(a).length?`<div class="small muted">${kegMateri(a).map((o,d)=>`<div>Materi ${d+1}: <b>${esc(o.mat?o.mat.Nama_Materi:"–")}</b> · Pengajar: <b>${esc(o.guru||"–")}</b>${o.durasi?' · <i class="bi bi-hourglass-split"></i> '+menit(o.durasi):""}</div>`).join("")}</div>`:`<div class="small muted">Materi: ${t?`<b class="mono" style="color:var(--primary)">${esc(t.ID_Materi)}</b> ${esc(t.Nama_Materi)}`:"—"}</div>`}
+            <div class="meta-row mt-2"><span><i class="bi bi-calendar-event"></i> <b>${a.Tanggal===D.today()?"Hari ini, ":""}${D.day(a.Tanggal)}, ${D.long(a.Tanggal)}</b></span><span><i class="bi bi-clock"></i> ${esc(a.Waktu_Mulai)} – ${esc(a.Waktu_Selesai)} WIB</span><span><i class="bi bi-person-video3"></i> Pengajar: <b>${esc(kegMateri(a).map(o=>o.guru).filter(Boolean).join(", ")||"–")}</b></span></div>
           </div>
-          ${k.Kode_Absen && k.Tanggal === D.today() ? `<div class="card kode-card"><div class="tiny muted mono" style="letter-spacing:.08em">KODE ABSEN MANDIRI</div>
-            <div class="kode-val mono">${esc(k.Kode_Absen)}</div><div class="tiny muted">${(() => { const n = [...(S.idx.abs.get(k.ID_Kegiatan) || new Map()).values()].filter(v => v.m).length; return n ? n + ' jamaah absen mandiri' : 'Tampilkan di lokasi pengajian'; })()}</div>
-            <button class="btn btn-light btn-sm mt-2" onclick="Pages.absensi.showKode('${k.ID_Kegiatan}')"><i class="bi bi-arrows-fullscreen"></i> Tampilkan Kode</button></div>` : ''}
+          ${a.Kode_Absen&&a.Tanggal===D.today()?`<div class="card kode-card"><div class="tiny muted mono" style="letter-spacing:.08em">KODE ABSEN MANDIRI</div>
+            <div class="kode-val mono">${esc(a.Kode_Absen)}</div><div class="tiny muted">${(()=>{const o=[...(S.idx.abs.get(a.ID_Kegiatan)||new Map).values()].filter(d=>d.m).length;return o?o+" jamaah absen mandiri":"Tampilkan di lokasi pengajian"})()}</div>
+            <button class="btn btn-light btn-sm mt-2" onclick="Pages.absensi.showKode('${a.ID_Kegiatan}')"><i class="bi bi-arrows-fullscreen"></i> Tampilkan Kode</button></div>`:""}
           <div class="card" style="background:var(--surface-2);box-shadow:none;padding:14px;min-width:260px">
             <div class="tiny muted mono" style="letter-spacing:.08em">PILIH PERGANTIAN SESI</div>
-            <select class="select mt-2" aria-label="Pilih sesi" onchange="S.ui.abs.kegId=this.value;S.ui.abs.filter='ALL';S.ui.abs.q='';Pages.absensi.render()">${sessions.map(x => opt(x.ID_Kegiatan, `${D.short(x.Tanggal)} ${x.Waktu_Mulai} · ${x.Jenjang}${x.Kelas ? ' ' + x.Kelas : ''} · ${Store.kelName(x.ID_Kelompok)}`, k.ID_Kegiatan)).join('')}</select>
-            <div class="row mt-2 tiny">${k.Status_Absensi === 'Terkunci' ? '<span class="dot dot-ok"></span> Absensi <b>terkunci</b>' : S.idx.abs.get(k.ID_Kegiatan) ? '<span class="dot dot-warn"></span> Tersimpan, belum dikunci' : '<span class="dot"></span> Belum ada absensi'}<span class="spacer"></span><span class="muted">LockService aktif</span></div>
+            <select class="select mt-2" aria-label="Pilih sesi" onchange="S.ui.abs.kegId=this.value;S.ui.abs.filter='ALL';S.ui.abs.q='';Pages.absensi.render()">${l.map(o=>opt(o.ID_Kegiatan,`${D.short(o.Tanggal)} ${o.Waktu_Mulai} · ${o.Jenjang}${o.Kelas?" "+o.Kelas:""} · ${Store.kelName(o.ID_Kelompok)}`,a.ID_Kegiatan)).join("")}</select>
+            <div class="row mt-2 tiny">${a.Status_Absensi==="Terkunci"?'<span class="dot dot-ok"></span> Absensi <b>terkunci</b>':S.idx.abs.get(a.ID_Kegiatan)?'<span class="dot dot-warn"></span> Tersimpan, belum dikunci':'<span class="dot"></span> Belum ada absensi'}<span class="spacer"></span><span class="muted">LockService aktif</span></div>
           </div>
         </div>
       </div>
-      ${isGab(k) ? `<div class="note gold section-gap"><i class="bi bi-people-fill"></i><div><b>${esc(gabJenis(k)[1])}</b> (pengajian gabungan) — daftar hadir berisi: <b>${esc(gabJenis(k)[2])}</b>${tambahan(k).length ? ` + <b>${tambahan(k).length} peserta tambahan</b>` : ''}. ${Store.allKel() ? 'Gunakan filter kelompok/jenjang untuk mempercepat pengisian; "Tandai Semua Hadir" berlaku untuk daftar yang sedang tampil.' : Store.isGuru() ? `Anda mengabsen peserta dari jenjang yang Anda ajar (${esc(Store.guruJJ().join(', '))}) di ${esc(Store.kelName(Store.myKel()))}. Peserta lain diabsen admin/guru masing-masing.` : `Anda mengabsen peserta dari kelompok <b>${esc(Store.kelName(Store.myKel()))}</b>. Kelompok lain diabsen admin kelompoknya masing-masing.`}${Store.canGab() ? '' : ' Penguncian absensi dilakukan Master Admin / Penerobos Desa.'}</div></div>` : ''}
-      ${Store.absJK() ? `<div class="note section-gap"><i class="bi bi-${Store.absJK() === 'Ikhwan' ? 'gender-male' : 'gender-female'}"></i><div>Akun <b>${esc(S.user.Peran)}</b>: daftar ini hanya berisi jamaah <b>${Store.absJK() === 'Ikhwan' ? 'laki-laki' : 'wanita'}</b>. Jamaah ${Store.absJK() === 'Ikhwan' ? 'wanita diabsen oleh Admin Putri' : 'laki-laki diabsen oleh Admin Putra'}; penguncian absensi oleh Admin Kelompok.</div></div>` : ''}
-      ${k.Status_Absensi === 'Terkunci' ? `<div class="lock-banner section-gap"><i class="bi bi-lock-fill"></i><span class="grow">Absensi sesi ini sudah dikunci${lockedForMe ? '. Hubungi Master Admin / Admin PPG bila perlu koreksi.' : '. Sebagai ' + (Store.isSuper() ? 'Admin PPG' : 'Master Admin') + ' Anda tetap bisa mengoreksi atau membuka kunci.'}</span>${Store.isAdm() || (isGab(k) && Store.isPenerobos()) ? '<button class="btn btn-light btn-sm" onclick="Pages.absensi.unlock()"><i class="bi bi-unlock"></i> Buka Kunci</button>' : ''}</div>` : ''}
+      ${isGab(a)?`<div class="note gold section-gap"><i class="bi bi-people-fill"></i><div><b>${esc(gabJenis(a)[1])}</b> (pengajian gabungan) — daftar hadir berisi: <b>${esc(gabJenis(a)[2])}</b>${tambahan(a).length?` + <b>${tambahan(a).length} peserta tambahan</b>`:""}. ${Store.allKel()?'Gunakan filter kelompok/jenjang untuk mempercepat pengisian; "Tandai Semua Hadir" berlaku untuk daftar yang sedang tampil.':Store.isGuru()?`Anda mengabsen peserta dari jenjang yang Anda ajar (${esc(Store.guruJJ().join(", "))}) di ${esc(Store.kelName(Store.myKel()))}. Peserta lain diabsen admin/guru masing-masing.`:`Anda mengabsen peserta dari kelompok <b>${esc(Store.kelName(Store.myKel()))}</b>. Kelompok lain diabsen admin kelompoknya masing-masing.`}${Store.canGab()?"":" Penguncian absensi dilakukan Master Admin / Penerobos Desa."}</div></div>`:""}
+      ${Store.absJK()?`<div class="note section-gap"><i class="bi bi-${Store.absJK()==="Ikhwan"?"gender-male":"gender-female"}"></i><div>Akun <b>${esc(S.user.Peran)}</b>: daftar ini hanya berisi jamaah <b>${Store.absJK()==="Ikhwan"?"laki-laki":"wanita"}</b>. Jamaah ${Store.absJK()==="Ikhwan"?"wanita diabsen oleh Admin Putri":"laki-laki diabsen oleh Admin Putra"}; penguncian absensi oleh Admin Kelompok.</div></div>`:""}
+      ${a.Status_Absensi==="Terkunci"?`<div class="lock-banner section-gap"><i class="bi bi-lock-fill"></i><span class="grow">Absensi sesi ini sudah dikunci${s?". Hubungi Master Admin / Admin PPG bila perlu koreksi.":". Sebagai "+(Store.isSuper()?"Admin PPG":"Master Admin")+" Anda tetap bisa mengoreksi atau membuka kunci."}</span>${Store.isAdm()||isGab(a)&&Store.isPenerobos()?'<button class="btn btn-light btn-sm" onclick="Pages.absensi.unlock()"><i class="bi bi-unlock"></i> Buka Kunci</button>':""}</div>`:""}
       <div class="grid-5 section-gap" id="absKpi"></div>
       <div class="card section-gap">
         <div class="toolbar">
-          <button class="btn btn-primary" onclick="Scan.open()" ${lockedForMe ? 'disabled' : ''}><i class="bi bi-upc-scan"></i> Scan Kartu</button>
-          <button class="btn btn-mint" onclick="Pages.absensi.allHadir()" ${lockedForMe ? 'disabled' : ''}><i class="bi bi-lightning-charge-fill"></i> Tandai Semua Hadir</button>
+          <button class="btn btn-primary" onclick="Scan.open()" ${s?"disabled":""}><i class="bi bi-upc-scan"></i> Scan Kartu</button>
+          <button class="btn btn-mint" onclick="Pages.absensi.allHadir()" ${s?"disabled":""}><i class="bi bi-lightning-charge-fill"></i> Tandai Semua Hadir</button>
           <label class="search-input"><i class="bi bi-search"></i><input class="input" id="absSearch" placeholder="Cari nama jamaah di sesi ini…" value="${attr(S.ui.abs.q)}"></label>
-          ${isGab(k) ? `${Store.allKel() ? `<select class="select" aria-label="Filter kelompok" onchange="S.ui.abs.gk=this.value;Pages.absensi.refreshParts()">${opt('ALL', 'Semua Kelompok', S.ui.abs.gk || 'ALL')}${S.d.kelompok.map(x => opt(x.ID_Kelompok, x.Nama_Kelompok, S.ui.abs.gk || 'ALL')).join('')}</select>` : ''}
-          <select class="select" aria-label="Filter jenjang" onchange="S.ui.abs.gj=this.value;Pages.absensi.refreshParts()">${opt('ALL', 'Semua Jenjang', S.ui.abs.gj || 'ALL')}${Store.jjAbs().map(x => opt(x, x, S.ui.abs.gj || 'ALL')).join('')}</select>` : ''}
-          ${isPK(k) ? `<select class="select" aria-label="Filter jenjang" onchange="S.ui.abs.gj=this.value;Pages.absensi.refreshParts()">${opt('ALL', 'Semua Jenjang', PK_JJ.includes(S.ui.abs.gj) ? S.ui.abs.gj : 'ALL')}${PK_JJ.map(x => opt(x, x, S.ui.abs.gj || 'ALL')).join('')}</select>` : ''}
+          ${isGab(a)?`${Store.allKel()?`<select class="select" aria-label="Filter kelompok" onchange="S.ui.abs.gk=this.value;Pages.absensi.refreshParts()">${opt("ALL","Semua Kelompok",S.ui.abs.gk||"ALL")}${S.d.kelompok.map(o=>opt(o.ID_Kelompok,o.Nama_Kelompok,S.ui.abs.gk||"ALL")).join("")}</select>`:""}
+          <select class="select" aria-label="Filter jenjang" onchange="S.ui.abs.gj=this.value;Pages.absensi.refreshParts()">${opt("ALL","Semua Jenjang",S.ui.abs.gj||"ALL")}${Store.jjAbs().map(o=>opt(o,o,S.ui.abs.gj||"ALL")).join("")}</select>`:""}
+          ${isPK(a)?`<select class="select" aria-label="Filter jenjang" onchange="S.ui.abs.gj=this.value;Pages.absensi.refreshParts()">${opt("ALL","Semua Jenjang",PK_JJ.includes(S.ui.abs.gj)?S.ui.abs.gj:"ALL")}${PK_JJ.map(o=>opt(o,o,S.ui.abs.gj||"ALL")).join("")}</select>`:""}
           <div class="seg-tabs" id="absTabs"></div>
-          <button class="btn btn-primary" id="absSaveTop" onclick="Pages.absensi.save(false, this)" ${lockedForMe ? 'disabled' : ''}><i class="bi bi-floppy"></i> Simpan Massal</button>
+          <button class="btn btn-primary" id="absSaveTop" onclick="Pages.absensi.save(false, this)" ${s?"disabled":""}><i class="bi bi-floppy"></i> Simpan Massal</button>
         </div>
       </div>
       <div class="card flush section-gap" id="absTable"></div>
       <div class="grid grid-57 section-gap">
-        <div class="card" id="absInfaq">${Pages.absensi.infaqCard(k, inf)}</div>
+        <div class="card" id="absInfaq">${Pages.absensi.infaqCard(a,n)}</div>
         <div class="card" id="absCommit"></div>
-      </div>`;
-    $('#absSearch').addEventListener('input', debounce(e => { S.ui.abs.q = e.target.value; Pages.absensi.table(); }, 150));
-    Pages.absensi.refreshParts();
-  },
-
-  counts(k) {
-    const d = Pages.absensi.draft(k), roster = Pages.absensi.roster(k);
-    const c = { H: 0, I: 0, S: 0, A: 0, none: 0, dirty: 0, total: roster.length };
-    roster.forEach(j => { const v = d[j.ID_Jamaah]; if (v && v.s) c[v.s]++; else c.none++; if (v && v.dirty) c.dirty++; });
-    return c;
-  },
-  refreshParts() {
-    const k = S.idx.keg.get(S.ui.abs.kegId);
-    const c = Pages.absensi.counts(k), t = c.total || 1;
-    const kpi = (lbl, n, cls, icon, color) => `<div class="card kpi-stat"><div class="lbl" style="color:${color}"><span>${lbl}</span><i class="bi ${icon}"></i></div><div class="val" style="color:${color}">${n}<small>${cls}</small></div><div class="progress ${cls === 'Terdaftar' ? 'ink' : ''}" style="--x:1"><span style="width:${cls === 'Terdaftar' ? 100 : pct(n, t)}%;background:${color}"></span></div></div>`;
-    $('#absKpi').innerHTML =
-      kpi('Total Jamaah', c.total, 'Terdaftar', 'bi-people', 'var(--text)') +
-      kpi('Hadir (H)', c.H, F.pct(pct(c.H, t)), 'bi-check-circle', 'var(--primary)') +
-      kpi('Izin (I)', c.I, F.pct(pct(c.I, t)), 'bi-calendar-x', '#8A6A00') +
-      kpi('Sakit (S)', c.S, F.pct(pct(c.S, t)), 'bi-bandaid', 'var(--gold)') +
-      kpi('Alpa (A)', c.A, F.pct(pct(c.A, t)), 'bi-x-circle', 'var(--bad)');
-    const f = S.ui.abs.filter;
-    $('#absTabs').innerHTML = [['ALL', 'Semua', c.total], ['H', 'Hadir', c.H], ['I', 'Izin', c.I], ['S', 'Sakit', c.S], ['A', 'Alpa', c.A], ['none', 'Belum', c.none]]
-      .filter(x => x[0] !== 'none' || x[2]).map(([v, l, n]) => `<button class="${f === v ? 'active' : ''}" onclick="S.ui.abs.filter='${v}';Pages.absensi.refreshParts()">${l} (${n})</button>`).join('');
-    Pages.absensi.table();
-    Pages.absensi.commitCard(k, c);
-  },
-
-  rowHtml(j, k, d, lockedForMe) {
-    const v = d[j.ID_Jamaah] || {};
-    const age = D.age(j.Tanggal_Lahir);
-    // Capaian materi sesi: status target dari materi yang diajarkan
-    let cap = '<span class="badge b-outline">—</span>';
-    const tg = S.d.target.filter(t => t.ID_Materi === k.ID_Materi);
-    if (tg.length) {
-      const m = S.idx.cap.get(j.ID_Jamaah) || new Map();
-      const st = tg.map(t => (m.get(t.ID_Target) || {}).s || 'Belum');
-      cap = st.every(s => s === 'Tercapai') ? '<span class="badge b-mint"><i class="bi bi-check-circle"></i> Tuntas</span>' : st.some(s => s === 'Proses' || s === 'Tercapai') ? '<span class="badge b-gold"><i class="bi bi-hourglass-split"></i> Perlu Pengulangan</span>' : '<span class="badge b-outline"><i class="bi bi-dash-circle"></i> Belum</span>';
-    }
-    return `<tr class="abs-row ${v.dirty ? 'dirty' : ''}" data-j="${j.ID_Jamaah}">
-      <td class="td-main"><div class="cell-person">${avatar(j)}<div class="grow"><div class="row"><span class="nm">${esc(j.Nama_Lengkap)}</span>${jkBadge(j.Jenis_Kelamin)}</div><div class="id">${esc(j.ID_Jamaah)} · ${age} Tahun${j.Kelas ? ' · Kelas ' + esc(j.Kelas) : ''}${v.m && !v.dirty ? (v.s === 'I' ? ` <span class="badge b-gold" title="${attr(v.c || '')}"><i class="bi bi-envelope-paper"></i> Izin via aplikasi</span>` : ' <span class="badge b-mint" title="Absen mandiri oleh jamaah"><i class="bi bi-phone"></i> Mandiri</span>') : ''}</div>${isGab(k) ? `<div class="row mt-1" style="gap:6px">${jjBadge(j.Jenjang)}<span class="tiny muted"><i class="bi bi-people"></i> ${esc(Store.kelName(j.ID_Kelompok))}</span></div>` : ''}</div></div></td>
-      <td data-label="Wali & Kontak"><div class="cell-strong small">${esc(j.Nama_Wali || '–')}</div><div class="cell-sub mono">${esc(j.No_HP || '')}</div></td>
-      <td data-label="Kehadiran"><div class="hisa" role="radiogroup" aria-label="Kehadiran ${attr(j.Nama_Lengkap)}" ${lockedForMe ? 'aria-disabled="true"' : ''}>${['H', 'I', 'S', 'A'].map(s => `<button role="radio" aria-checked="${v.s === s}" title="${ST_LABEL[s]}" class="${v.s === s ? 'on-' + s : ''}" onclick="Pages.absensi.set('${j.ID_Jamaah}','${s}')">${s}</button>`).join('')}</div></td>
-      <td data-label="Catatan"><input class="input sm" style="min-width:160px" maxlength="200" placeholder="Tambah catatan…" value="${attr(v.c || '')}" ${lockedForMe ? 'disabled' : ''} onchange="Pages.absensi.note('${j.ID_Jamaah}',this.value)" aria-label="Catatan ${attr(j.Nama_Lengkap)}"></td>
-      <td data-label="Capaian Materi">${cap}</td></tr>`;
-  },
-  table() {
-    const k = S.idx.keg.get(S.ui.abs.kegId), d = Pages.absensi.draft(k), f = S.ui.abs.filter, q = S.ui.abs.q.trim().toLowerCase();
-    const lockedForMe = Pages.absensi.locked(k);
-    const rows = Pages.absensi.roster(k).filter(j => {
-      const s = (d[j.ID_Jamaah] || {}).s;
-      return (f === 'ALL' || (f === 'none' ? !s : s === f)) && (!q || j.Nama_Lengkap.toLowerCase().includes(q));
-    });
-    $('#absTable').innerHTML = rows.length ? `<div class="table-wrap"><table class="table stack">
+      </div>`,$("#absSearch").addEventListener("input",debounce(o=>{S.ui.abs.q=o.target.value,Pages.absensi.table()},150)),Pages.absensi.refreshParts()},counts(e){const a=Pages.absensi.draft(e),i=Pages.absensi.roster(e),t={H:0,I:0,S:0,A:0,none:0,dirty:0,total:i.length};return i.forEach(s=>{const l=a[s.ID_Jamaah];l&&l.s?t[l.s]++:t.none++,l&&l.dirty&&t.dirty++}),t},refreshParts(){const e=S.idx.keg.get(S.ui.abs.kegId),a=Pages.absensi.counts(e),i=a.total||1,t=(l,n,o,d,c)=>`<div class="card kpi-stat"><div class="lbl" style="color:${c}"><span>${l}</span><i class="bi ${d}"></i></div><div class="val" style="color:${c}">${n}<small>${o}</small></div><div class="progress ${o==="Terdaftar"?"ink":""}" style="--x:1"><span style="width:${o==="Terdaftar"?100:pct(n,i)}%;background:${c}"></span></div></div>`;$("#absKpi").innerHTML=t("Total Jamaah",a.total,"Terdaftar","bi-people","var(--text)")+t("Hadir (H)",a.H,F.pct(pct(a.H,i)),"bi-check-circle","var(--primary)")+t("Izin (I)",a.I,F.pct(pct(a.I,i)),"bi-calendar-x","#8A6A00")+t("Sakit (S)",a.S,F.pct(pct(a.S,i)),"bi-bandaid","var(--gold)")+t("Alpa (A)",a.A,F.pct(pct(a.A,i)),"bi-x-circle","var(--bad)");const s=S.ui.abs.filter;$("#absTabs").innerHTML=[["ALL","Semua",a.total],["H","Hadir",a.H],["I","Izin",a.I],["S","Sakit",a.S],["A","Alpa",a.A],["none","Belum",a.none]].filter(l=>l[0]!=="none"||l[2]).map(([l,n,o])=>`<button class="${s===l?"active":""}" onclick="S.ui.abs.filter='${l}';Pages.absensi.refreshParts()">${n} (${o})</button>`).join(""),Pages.absensi.table(),Pages.absensi.commitCard(e,a)},rowHtml(e,a,i,t){const s=i[e.ID_Jamaah]||{},l=D.age(e.Tanggal_Lahir);let n='<span class="badge b-outline">—</span>';const o=Pages.absensi.tgOf(a);if(o.length){const d=S.idx.cap.get(e.ID_Jamaah)||new Map,c=o.map(r=>(d.get(r.ID_Target)||{}).s||"Belum");n=c.every(r=>r==="Tercapai")?'<span class="badge b-mint"><i class="bi bi-check-circle"></i> Tuntas</span>':c.some(r=>r==="Proses"||r==="Tercapai")?'<span class="badge b-gold"><i class="bi bi-hourglass-split"></i> Perlu Pengulangan</span>':'<span class="badge b-outline"><i class="bi bi-dash-circle"></i> Belum</span>'}return`<tr class="abs-row ${s.dirty?"dirty":""}" data-j="${e.ID_Jamaah}">
+      <td class="td-main"><div class="cell-person">${avatar(e)}<div class="grow"><div class="row"><span class="nm">${esc(e.Nama_Lengkap)}</span>${jkBadge(e.Jenis_Kelamin)}</div><div class="id">${esc(e.ID_Jamaah)} · ${l} Tahun${e.Kelas?" · Kelas "+esc(e.Kelas):""}${s.m&&!s.dirty?s.s==="I"?` <span class="badge b-gold" title="${attr(s.c||"")}"><i class="bi bi-envelope-paper"></i> Izin via aplikasi</span>`:' <span class="badge b-mint" title="Absen mandiri oleh jamaah"><i class="bi bi-phone"></i> Mandiri</span>':""}</div>${isGab(a)?`<div class="row mt-1" style="gap:6px">${jjBadge(e.Jenjang)}<span class="tiny muted"><i class="bi bi-people"></i> ${esc(Store.kelName(e.ID_Kelompok))}</span></div>`:""}</div></div></td>
+      <td data-label="Wali & Kontak"><div class="cell-strong small">${esc(e.Nama_Wali||"–")}</div><div class="cell-sub mono">${esc(e.No_HP||"")}</div></td>
+      <td data-label="Kehadiran"><div class="hisa" role="radiogroup" aria-label="Kehadiran ${attr(e.Nama_Lengkap)}" ${t?'aria-disabled="true"':""}>${["H","I","S","A"].map(d=>`<button role="radio" aria-checked="${s.s===d}" title="${ST_LABEL[d]}" class="${s.s===d?"on-"+d:""}" onclick="Pages.absensi.set('${e.ID_Jamaah}','${d}')">${d}</button>`).join("")}</div></td>
+      <td data-label="Catatan"><input class="input sm" style="min-width:160px" maxlength="200" placeholder="Tambah catatan…" value="${attr(s.c||"")}" ${t?"disabled":""} onchange="Pages.absensi.note('${e.ID_Jamaah}',this.value)" aria-label="Catatan ${attr(e.Nama_Lengkap)}"></td>
+      <td data-label="Capaian Materi">${n}</td></tr>`},tgOf(e){const a=Pages.absensi._tg;if(a&&a.m===e.ID_Materi&&a.t===S.d.target)return a.v;const i=S.d.target.filter(t=>t.ID_Materi===e.ID_Materi);return Pages.absensi._tg={m:e.ID_Materi,t:S.d.target,v:i},i},table(){const e=S.idx.keg.get(S.ui.abs.kegId),a=Pages.absensi.draft(e),i=S.ui.abs.filter,t=S.ui.abs.q.trim().toLowerCase(),s=Pages.absensi.locked(e),l=Pages.absensi.roster(e).filter(n=>{const o=(a[n.ID_Jamaah]||{}).s;return(i==="ALL"||(i==="none"?!o:o===i))&&(!t||n.Nama_Lengkap.toLowerCase().includes(t))});$("#absTable").innerHTML=l.length?`<div class="table-wrap"><table class="table stack">
       <thead><tr><th>Jamaah & Detail</th><th>Wali & Kontak</th><th>Status Kehadiran</th><th>Catatan / Alasan</th><th>Capaian Materi Sesi</th></tr></thead>
-      <tbody>${rows.map(j => Pages.absensi.rowHtml(j, k, d, lockedForMe)).join('')}</tbody></table></div>
-      <div class="table-foot"><span><i class="bi bi-check-circle" style="color:var(--ok)"></i> Menampilkan ${rows.length} dari ${Pages.absensi.roster(k).length} jamaah pada sesi ini</span><span class="tiny">Draf tersimpan otomatis di perangkat ini</span></div>`
-      : emptyState('bi-people', Pages.absensi.roster(k).length ? 'Tidak ada jamaah pada filter ini.' : `Belum ada jamaah aktif jenjang ${k.Jenjang}${k.Kelas ? ' kelas ' + k.Kelas : ''} di ${Store.kelName(k.ID_Kelompok)}.`);
-  },
-  set(jid, s) {
-    const k = S.idx.keg.get(S.ui.abs.kegId);
-    if (Pages.absensi.locked(k)) return;
-    const d = Pages.absensi.draft(k);
-    d[jid] = Object.assign({}, d[jid], { s, dirty: true });
-    Pages.absensi.saveDraftLocal(k);
-    const f = S.ui.abs.filter;
-    if (f !== 'ALL' && f !== s) { Pages.absensi.refreshParts(); return; } // baris keluar dari filter aktif
-    // Instan: ganti satu baris + angka KPI saja, tanpa render ulang tabel
-    const tr = $(`#absTable tr[data-j="${jid}"]`);
-    if (tr) tr.outerHTML = Pages.absensi.rowHtml(S.idx.jam.get(jid), k, d, false);
-    Pages.absensi.refreshPartsLight(k, Pages.absensi.counts(k));
-  },
-  refreshPartsLight(k, c) {
-    const t = c.total || 1;
-    const vals = $$('#absKpi .val'), bars = $$('#absKpi .progress > span');
-    [['H', 1], ['I', 2], ['S', 3], ['A', 4]].forEach(([s, i]) => { if (vals[i]) { vals[i].innerHTML = `${c[s]}<small>${F.pct(pct(c[s], t))}</small>`; bars[i].style.width = pct(c[s], t) + '%'; } });
-    const f = S.ui.abs.filter;
-    $('#absTabs').innerHTML = [['ALL', 'Semua', c.total], ['H', 'Hadir', c.H], ['I', 'Izin', c.I], ['S', 'Sakit', c.S], ['A', 'Alpa', c.A], ['none', 'Belum', c.none]]
-      .filter(x => x[0] !== 'none' || x[2]).map(([v, l, n]) => `<button class="${f === v ? 'active' : ''}" onclick="S.ui.abs.filter='${v}';Pages.absensi.refreshParts()">${l} (${n})</button>`).join('');
-    Pages.absensi.commitCard(k, c);
-  },
-  note(jid, val) {
-    const k = S.idx.keg.get(S.ui.abs.kegId), d = Pages.absensi.draft(k);
-    d[jid] = Object.assign({}, d[jid], { c: val.trim(), dirty: true });
-    Pages.absensi.saveDraftLocal(k);
-    Pages.absensi.commitCard(k, Pages.absensi.counts(k));
-  },
-  allHadir() {
-    const k = S.idx.keg.get(S.ui.abs.kegId), d = Pages.absensi.draft(k);
-    Pages.absensi.roster(k).forEach(j => { if (!d[j.ID_Jamaah] || d[j.ID_Jamaah].s !== 'H') d[j.ID_Jamaah] = Object.assign({}, d[j.ID_Jamaah], { s: 'H', dirty: true }); });
-    Pages.absensi.saveDraftLocal(k);
-    S.ui.abs.filter = 'ALL';
-    Pages.absensi.refreshParts();
-    UI.toast('Semua jamaah ditandai hadir. Koreksi yang tidak hadir, lalu simpan.', 'ok');
-  },
-
-  commitCard(k, c) {
-    const el = $('#absCommit'); if (!el) return;
-    const lockedForMe = Pages.absensi.locked(k);
-    el.innerHTML = `<div class="row"><span class="badge ${k.Status_Absensi === 'Terkunci' ? 'b-ok' : 'b-warn'}"><span class="dot"></span>${k.Status_Absensi === 'Terkunci' ? 'SESI TERKUNCI' : c.dirty ? 'ADA PERUBAHAN BELUM DIKIRIM' : 'VERIFIKASI SESI'}</span><span class="spacer"></span><span class="tiny muted mono">${esc(k.ID_Kegiatan)}</span></div>
+      <tbody>${l.map(n=>Pages.absensi.rowHtml(n,e,a,s)).join("")}</tbody></table></div>
+      <div class="table-foot"><span><i class="bi bi-check-circle" style="color:var(--ok)"></i> Menampilkan ${l.length} dari ${Pages.absensi.roster(e).length} jamaah pada sesi ini</span><span class="tiny">Draf tersimpan otomatis di perangkat ini</span></div>`:emptyState("bi-people",Pages.absensi.roster(e).length?"Tidak ada jamaah pada filter ini.":`Belum ada jamaah aktif jenjang ${e.Jenjang}${e.Kelas?" kelas "+e.Kelas:""} di ${Store.kelName(e.ID_Kelompok)}.`)},set(e,a){const i=S.idx.keg.get(S.ui.abs.kegId);if(Pages.absensi.locked(i))return;const t=Pages.absensi.draft(i);t[e]=Object.assign({},t[e],{s:a,dirty:!0}),Pages.absensi.saveDraftLocal(i);const s=S.ui.abs.filter;if(s!=="ALL"&&s!==a){Pages.absensi.refreshParts();return}const l=$(`#absTable tr[data-j="${e}"]`);l&&(l.outerHTML=Pages.absensi.rowHtml(S.idx.jam.get(e),i,t,!1)),Pages.absensi.refreshPartsLight(i,Pages.absensi.counts(i))},refreshPartsLight(e,a){const i=a.total||1,t=$$("#absKpi .val"),s=$$("#absKpi .progress > span");[["H",1],["I",2],["S",3],["A",4]].forEach(([n,o])=>{t[o]&&(t[o].innerHTML=`${a[n]}<small>${F.pct(pct(a[n],i))}</small>`,s[o].style.width=pct(a[n],i)+"%")});const l=S.ui.abs.filter;$("#absTabs").innerHTML=[["ALL","Semua",a.total],["H","Hadir",a.H],["I","Izin",a.I],["S","Sakit",a.S],["A","Alpa",a.A],["none","Belum",a.none]].filter(n=>n[0]!=="none"||n[2]).map(([n,o,d])=>`<button class="${l===n?"active":""}" onclick="S.ui.abs.filter='${n}';Pages.absensi.refreshParts()">${o} (${d})</button>`).join(""),Pages.absensi.commitCard(e,a)},note(e,a){const i=S.idx.keg.get(S.ui.abs.kegId),t=Pages.absensi.draft(i);t[e]=Object.assign({},t[e],{c:a.trim(),dirty:!0}),Pages.absensi.saveDraftLocal(i),Pages.absensi.commitCard(i,Pages.absensi.counts(i))},allHadir(){const e=S.idx.keg.get(S.ui.abs.kegId),a=Pages.absensi.draft(e);Pages.absensi.roster(e).forEach(i=>{(!a[i.ID_Jamaah]||a[i.ID_Jamaah].s!=="H")&&(a[i.ID_Jamaah]=Object.assign({},a[i.ID_Jamaah],{s:"H",dirty:!0}))}),Pages.absensi.saveDraftLocal(e),S.ui.abs.filter="ALL",Pages.absensi.refreshParts(),UI.toast("Semua jamaah ditandai hadir. Koreksi yang tidak hadir, lalu simpan.","ok")},commitCard(e,a){const i=$("#absCommit");if(!i)return;const t=Pages.absensi.locked(e);i.innerHTML=`<div class="row"><span class="badge ${e.Status_Absensi==="Terkunci"?"b-ok":"b-warn"}"><span class="dot"></span>${e.Status_Absensi==="Terkunci"?"SESI TERKUNCI":a.dirty?"ADA PERUBAHAN BELUM DIKIRIM":"VERIFIKASI SESI"}</span><span class="spacer"></span><span class="tiny muted mono">${esc(e.ID_Kegiatan)}</span></div>
       <h3 style="font-size:20px;margin:10px 0 6px">Kunci dan Rekam Absensi Sesi</h3>
-      <p class="muted small">${c.none ? `<b>${c.none} jamaah</b> belum diisi status kehadirannya. ` : `Semua <b>${c.total} jamaah</b> sudah ditinjau. `}Tombol kirim & kunci menyimpan ke Google Sheets dalam satu proses batch dan mencegah perubahan ganda.</p>
-      <div class="kv mt-3"><div>Perubahan draf<b>${c.dirty} baris</b></div><div>Terakhir sinkron<b>${S.lastSync ? D.rel(new Date(S.lastSync).toISOString()) : '–'}</b></div><div>Mekanisme<b class="ok">Apps Script Lock</b></div></div>
+      <p class="muted small">${a.none?`<b>${a.none} jamaah</b> belum diisi status kehadirannya. `:`Semua <b>${a.total} jamaah</b> sudah ditinjau. `}Tombol kirim & kunci menyimpan ke Google Sheets dalam satu proses batch dan mencegah perubahan ganda.</p>
+      <div class="kv mt-3"><div>Perubahan draf<b>${a.dirty} baris</b></div><div>Terakhir sinkron<b>${S.lastSync?D.rel(new Date(S.lastSync).toISOString()):"–"}</b></div><div>Mekanisme<b class="ok">Apps Script Lock</b></div></div>
       <div class="row-wrap mt-3">
         <button class="btn btn-light" onclick="Pages.absensi.printSheet()"><i class="bi bi-printer"></i> Cetak Lembar Presensi</button>
         <span class="spacer"></span>
-        <button class="btn btn-ghost" onclick="Pages.absensi.save(false,this)" ${lockedForMe ? 'disabled' : ''}><i class="bi bi-floppy"></i> Simpan</button>
-        ${(isGab(k) && !Store.canGab()) || Store.absJK() ? '' : `<button class="btn btn-primary" onclick="Pages.absensi.save(true,this)" ${lockedForMe ? 'disabled' : ''}><i class="bi bi-lock"></i> Kirim & Kunci Absensi</button>`}
-      </div>`;
-  },
-
-  infaqCard(k, inf) {
-    if (isGab(k)) return `<div class="row"><i class="bi bi-cash-stack" style="color:var(--gold);font-size:20px"></i><div class="card-title grow">Infaq Pengajian</div></div><p class="muted small mt-2">Pengajian gabungan tidak dicatat di kas kelompok. Infaq dicatat per sesi kelompok oleh Admin Kelompok.</p>`;
-    const isAdmin = Store.canInfaq() && Store.infOk(k);
-    return `<div class="row"><i class="bi bi-cash-stack" style="color:var(--gold);font-size:20px"></i><div class="card-title grow">Infaq Pengajian Sesi Ini</div><span class="badge b-gold">Kas Kelompok</span></div>
+        <button class="btn btn-ghost" onclick="Pages.absensi.save(false,this)" ${t?"disabled":""}><i class="bi bi-floppy"></i> Simpan</button>
+        ${isGab(e)&&!Store.canGab()||Store.absJK()?"":`<button class="btn btn-primary" onclick="Pages.absensi.save(true,this)" ${t?"disabled":""}><i class="bi bi-lock"></i> Kirim & Kunci Absensi</button>`}
+      </div>`},infaqCard(e,a){return isGab(e)?'<div class="row"><i class="bi bi-cash-stack" style="color:var(--gold);font-size:20px"></i><div class="card-title grow">Infaq Pengajian</div></div><p class="muted small mt-2">Pengajian gabungan tidak dicatat di kas kelompok. Infaq dicatat per sesi kelompok oleh Admin Kelompok.</p>':`<div class="row"><i class="bi bi-cash-stack" style="color:var(--gold);font-size:20px"></i><div class="card-title grow">Infaq Pengajian Sesi Ini</div><span class="badge b-gold">Kas Kelompok</span></div>
       <p class="muted small mt-1">Total infaq yang terkumpul pada sesi ini (bukan per jamaah), disinkronkan ke sheet <i>Infaq Kelompok</i>.</p>
-      ${isAdmin ? `<label class="field mt-3"><span class="field-label">Nominal masuk (IDR)</span><div class="input-money"><span>Rp</span><input class="input" id="absInfAmt" inputmode="numeric" placeholder="0" value="${inf ? F.num(inf.Jumlah) : ''}" oninput="this.value=this.value.replace(/[^\\d]/g,'').replace(/\\B(?=(\\d{3})+(?!\\d))/g,'.')"></div></label>
-        <label class="field mt-2"><span class="field-label">Keterangan</span><input class="input" id="absInfKet" maxlength="200" value="${attr(inf ? inf.Keterangan : 'Infaq kaleng keliling')}"></label>
-        <div class="row mt-3"><span class="tiny muted">${inf ? 'Tercatat ' + F.rp(inf.Jumlah) : 'Belum dicatat'}</span><span class="spacer"></span><button class="btn btn-gold btn-sm" onclick="Pages.absensi.saveInfaq()"><i class="bi bi-check2"></i> Simpan Infaq</button></div>`
-      : `<div class="kpi-value mt-3" style="color:var(--primary)">${inf ? F.rp(inf.Jumlah) : '<span class="muted" style="font-size:16px">Belum dicatat</span>'}</div><p class="tiny muted mt-2"><i class="bi bi-eye"></i> ${Store.isGuru() ? 'Infaq pengajian ' + esc(k.Jenjang) + ' dicatat oleh Admin Kelompok.' : 'Hanya melihat. Infaq dicatat oleh Admin Kelompok / Guru.'}</p>`}`;
-  },
-  saveInfaq() {
-    const k = S.idx.keg.get(S.ui.abs.kegId);
-    const amt = Number(($('#absInfAmt').value || '').replace(/\D/g, ''));
-    if (!amt) { UI.toast('Masukkan nominal infaq.', 'warn'); $('#absInfAmt').focus(); return; }
-    Pages.infaq.commit({ ID_Infaq: (S.idx.infKeg.get(k.ID_Kegiatan) || {}).ID_Infaq || uid('INF'), ID_Kegiatan: k.ID_Kegiatan, Jumlah: amt, Keterangan: $('#absInfKet').value.trim() });
-  },
-
-  async save(kunci, btn, quiet) {
-    const k = S.idx.keg.get(S.ui.abs.kegId), d = Pages.absensi.draft(k), c = Pages.absensi.counts(k);
-    const items = Pages.absensi.roster(k).filter(j => d[j.ID_Jamaah] && d[j.ID_Jamaah].s).map(j => ({ ID_Jamaah: j.ID_Jamaah, Status: d[j.ID_Jamaah].s, Catatan: d[j.ID_Jamaah].c || '' }));
-    if (!items.length) { UI.toast('Belum ada status kehadiran yang diisi.', 'warn'); return; }
-    if (kunci && c.none) { UI.toast(`${c.none} jamaah belum diisi. Lengkapi dulu sebelum mengunci.`, 'warn'); S.ui.abs.filter = 'none'; Pages.absensi.refreshParts(); return; }
-    if (kunci && !(await UI.confirm(`Kirim ${items.length} data kehadiran dan <b>kunci</b> sesi ini? Setelah dikunci, Admin Kelompok tidak dapat mengubahnya lagi.`, { ok: 'Kirim & Kunci' }))) return;
-    if (!kunci && c.none && !quiet && !(await UI.confirm(`${c.none} jamaah belum diisi. Simpan ${items.length} data yang sudah terisi?`, { ok: 'Simpan sebagian' }))) return;
-
-    const prevAbs = S.d.absensi, prevKeg = S.d.kegiatan, prevDraft = JSON.parse(JSON.stringify(d));
-    App.mutate({
-      apply: () => {
-        const set = new Set(items.map(i => i.ID_Jamaah));
-        S.d.absensi = prevAbs.filter(a => !(a[0] === k.ID_Kegiatan && set.has(a[1]))).concat(items.map(i => [k.ID_Kegiatan, i.ID_Jamaah, i.Status, i.Catatan]));
-        Store.upsert('kegiatan', { ID_Kegiatan: k.ID_Kegiatan, Status_Absensi: kunci ? 'Terkunci' : (k.Status_Absensi === 'Terbuka' ? 'Tersimpan' : k.Status_Absensi) }, 'ID_Kegiatan');
-        Object.keys(d).forEach(j => { delete d[j].dirty; });
-        LS.del('an_draft_' + k.ID_Kegiatan);
-      },
-      rollback: () => { S.d.absensi = prevAbs; S.d.kegiatan = prevKeg; S.absDraft[k.ID_Kegiatan] = prevDraft; Pages.absensi.saveDraftLocal(Object.assign({}, k)); },
-      call: () => API.run('apiSaveAbsensi', k.ID_Kegiatan, items, !!kunci),
-      okMsg: kunci ? `Absensi dikirim & dikunci (${c.H} hadir dari ${items.length}).` : `Absensi disimpan (${c.H} hadir dari ${items.length}).`,
-      onSaved: r => Store.upsert('kegiatan', { ID_Kegiatan: k.ID_Kegiatan, Status_Absensi: r.Status_Absensi }, 'ID_Kegiatan'),
-      after: () => { if (S.page === 'absensi') Pages.absensi.commitCard(S.idx.keg.get(k.ID_Kegiatan), Pages.absensi.counts(S.idx.keg.get(k.ID_Kegiatan))); }
-    }).catch(() => {});
-  },
-  async unlock() {
-    const k = S.idx.keg.get(S.ui.abs.kegId);
-    if (!(await UI.confirm('Buka kunci absensi sesi ini agar dapat dikoreksi?', { ok: 'Buka Kunci' }))) return;
-    const prev = S.d.kegiatan;
-    App.mutate({ apply: () => Store.upsert('kegiatan', { ID_Kegiatan: k.ID_Kegiatan, Status_Absensi: 'Tersimpan' }, 'ID_Kegiatan'), rollback: () => { S.d.kegiatan = prev; }, call: () => API.run('apiUnlockAbsensi', k.ID_Kegiatan), okMsg: 'Kunci absensi dibuka.' }).catch(() => {});
-  },
-  pickSession() {
-    const list = Store.kegScope().sort((a, b) => (b.Tanggal + b.Waktu_Mulai).localeCompare(a.Tanggal + a.Waktu_Mulai)).slice(0, 80);
-    const m = UI.modal({
-      title: 'Pilih Sesi Pengajian', size: 'lg',
-      body: `<div class="list">${list.map(k => `<button class="list-item" style="border:none;border-bottom:1px solid var(--border);background:none;text-align:left;width:100%" data-k="${k.ID_Kegiatan}">
-        <div style="min-width:92px"><div class="cell-strong small">${D.short(k.Tanggal)}</div><div class="cell-sub mono">${esc(k.Waktu_Mulai)}</div></div>
-        <div class="grow"><div class="cell-strong">${esc(k.Nama_Kegiatan)}</div><div class="cell-sub">${esc(Store.kelName(k.ID_Kelompok))} · ${esc(k.Tempat)}</div></div>${jjBadge(k.Jenjang)} ${Pages.kegiatan.absStatus(k)}</button>`).join('')}</div>`
-    });
-    m.el.addEventListener('click', e => { const b = e.target.closest('[data-k]'); if (b) { S.ui.abs.kegId = b.dataset.k; S.ui.abs.filter = 'ALL'; m.close(); Pages.absensi.render(); } });
-  },
-  printSheet() {
-    const k = S.idx.keg.get(S.ui.abs.kegId), d = Pages.absensi.draft(k);
-    const rows = Pages.absensi.roster(k);
-    const w = `<div style="font-family:Inter,Arial;padding:8px"><h3 style="color:#0F6B4F;margin:0">Lembar Presensi — ${esc(k.Nama_Kegiatan)}</h3><p style="color:#52606D;margin:4px 0 12px">${D.long(k.Tanggal)} · ${esc(k.Waktu_Mulai)}–${esc(k.Waktu_Selesai)} · ${esc(Store.kelName(k.ID_Kelompok))} · ${esc(k.Tempat)}</p>
-      <table style="width:100%;border-collapse:collapse;font-size:12px"><tr>${['No', 'Nama', 'ID', 'H', 'I', 'S', 'A', 'Paraf'].map(h => `<th style="border:1px solid #ccc;padding:6px;background:#E6F4EE">${h}</th>`).join('')}</tr>
-      ${rows.map((j, i) => { const s = (d[j.ID_Jamaah] || {}).s; return `<tr><td style="border:1px solid #ccc;padding:6px">${i + 1}</td><td style="border:1px solid #ccc;padding:6px">${esc(j.Nama_Lengkap)}</td><td style="border:1px solid #ccc;padding:6px">${esc(j.ID_Jamaah)}</td>${['H', 'I', 'S', 'A'].map(x => `<td style="border:1px solid #ccc;padding:6px;text-align:center">${s === x ? '✓' : ''}</td>`).join('')}<td style="border:1px solid #ccc;padding:6px;width:80px"></td></tr>`; }).join('')}</table></div>`;
-    const m = UI.modal({ title: 'Lembar Presensi Fisik', size: 'lg', body: `<iframe id="prFrame" style="width:100%;height:60vh;border:1px solid var(--border);border-radius:8px;background:#fff"></iframe>`, foot: `<button class="btn btn-light" data-close>Tutup</button><button class="btn btn-primary" id="prBtn"><i class="bi bi-printer"></i> Cetak</button>` });
-    const fr = $('#prFrame', m.el); fr.srcdoc = '<html><body>' + w + '</body></html>';
-    $('#prBtn', m.el).onclick = () => fr.contentWindow.print();
-  }
-};
-
-/* ───────────────────────── CAPAIAN ───────────────────────── */
-Pages.capaian = {
-  list() {
-    const f = S.ui.cap, q = f.q.trim().toLowerCase();
-    const jjOk = JENJANG_TARGET.filter(j => Store.jj().includes(j));
-    if (!jjOk.includes(f.jenjang) && jjOk.length) f.jenjang = jjOk[0];
-    return Store.jamaahScope().filter(j => j.Jenjang === f.jenjang && (f.jenjang !== 'Caberawit' || f.kelas === 'ALL' || j.Kelas === f.kelas) && (!q || (j.Nama_Lengkap + ' ' + j.ID_Jamaah).toLowerCase().includes(q)))
-      .map(j => ({ j, p: Stats.jamProgress(j), a: Stats.jamAttendance(j.ID_Jamaah, 5) }))
-      .filter(x => f.filter === 'ALL' || (f.filter === 'done' ? x.p.pct === 100 : f.filter === 'help' ? (x.p.pct < 50 || x.a.alpaStreak >= 2) : x.p.pct < 100 && x.p.pct >= 50))
-      .sort((a, b) => a.j.Nama_Lengkap.localeCompare(b.j.Nama_Lengkap));
-  },
-  render() {
-    const f = S.ui.cap;
-    if (f.jenjang === 'Dewasa') f.jenjang = 'Caberawit';
-    { const ok = JENJANG_TARGET.filter(j => Store.jj().includes(j)); if (!ok.includes(f.jenjang) && ok.length) f.jenjang = ok[0]; }
-    if (f.jenjang !== 'Caberawit') f.kelas = 'ALL';
-    const jams = Store.jamaahScope().filter(j => j.Jenjang === f.jenjang && (f.kelas === 'ALL' || j.Kelas === f.kelas)).map(j => ({ j, p: Stats.jamProgress(j), a: Stats.jamAttendance(j.ID_Jamaah, 5) }));
-    const avg = jams.length ? Math.round(sum(jams, x => x.p.pct) / jams.length * 10) / 10 : 0;
-    const done = sum(jams, x => x.p.done), proc = sum(jams, x => x.p.proc), total = sum(jams, x => x.p.total);
-    const help = jams.filter(x => x.p.pct < 50 || x.a.alpaStreak >= 2).length;
-    const lunas = jams.filter(x => x.p.pct === 100).length;
-    const mats = S.d.materi.filter(m => m.Jenjang === f.jenjang && m.Status_Aktif !== 'Nonaktif').sort((a, b) => (+a.Urutan || 0) - (+b.Urutan || 0));
-    const tgts = (S.idx.tgtByJenjang[f.jenjang] || []).filter(t => { const m = S.idx.mat.get(t.ID_Materi); return f.kelas === 'ALL' || !m || !m.Kelas || m.Kelas === f.kelas; });
-
-    $('#page-capaian').innerHTML = pageHead('Pembinaan <i class="bi bi-chevron-right"></i> <b>Capaian Jamaah</b>', 'Monitoring Kurikulum & Capaian Jamaah',
-      `Pemantauan progres target kompetensi kurikulum per jamaah dari ${JENJANG_TARGET.length} jenjang berjenjang. Dewasa tidak memakai target.`,
-      `<button class="btn btn-light" onclick="Pages.capaian.exportXlsx()"><i class="bi bi-file-earmark-excel"></i> Unduh Rekap (Excel)</button>${Store.isAdm() ? `<button class="btn btn-primary" onclick="S.ui.kur.jenjang='${f.jenjang}';Router.go('kurikulum')"><i class="bi bi-sliders"></i> Atur Target Kurikulum</button>` : ''}`) + `
-      <div class="chips mb-3">${JENJANG_TARGET.filter(j => Store.jj().includes(j)).map(j => { const c = Stats.jenjangCapaian(j); return `<button class="chip ${f.jenjang === j ? 'active' : ''}" onclick="S.ui.cap.jenjang='${j}';S.ui.cap.page=1;Pages.capaian.render()"><i class="bi bi-mortarboard"></i> ${esc(j)} <span class="count">${F.pct(c.pct, 1)}</span></button>`; }).join('')}
-        ${Store.jj().includes('Dewasa') ? `<button class="chip" onclick="S.ui.kur.jenjang='Dewasa';Router.go('kurikulum')"><i class="bi bi-people"></i> Dewasa <span class="count">tematik</span></button>` : ''}</div>
+      ${Store.canInfaq()&&Store.infOk(e)?`<label class="field mt-3"><span class="field-label">Nominal masuk (IDR)</span><div class="input-money"><span>Rp</span><input class="input" id="absInfAmt" inputmode="numeric" placeholder="0" value="${a?F.num(a.Jumlah):""}" oninput="this.value=this.value.replace(/[^\\d]/g,'').replace(/\\B(?=(\\d{3})+(?!\\d))/g,'.')"></div></label>
+        <label class="field mt-2"><span class="field-label">Keterangan</span><input class="input" id="absInfKet" maxlength="200" value="${attr(a?a.Keterangan:"Infaq kaleng keliling")}"></label>
+        <div class="row mt-3"><span class="tiny muted">${a?"Tercatat "+F.rp(a.Jumlah):"Belum dicatat"}</span><span class="spacer"></span><button class="btn btn-gold btn-sm" onclick="Pages.absensi.saveInfaq()"><i class="bi bi-check2"></i> Simpan Infaq</button></div>`:`<div class="kpi-value mt-3" style="color:var(--primary)">${a?F.rp(a.Jumlah):'<span class="muted" style="font-size:16px">Belum dicatat</span>'}</div><p class="tiny muted mt-2"><i class="bi bi-eye"></i> ${Store.isGuru()?"Infaq pengajian "+esc(e.Jenjang)+" dicatat oleh Admin Kelompok.":"Hanya melihat. Infaq dicatat oleh Admin Kelompok / Guru."}</p>`}`},saveInfaq(){const e=S.idx.keg.get(S.ui.abs.kegId),a=Number(($("#absInfAmt").value||"").replace(/\D/g,""));if(!a){UI.toast("Masukkan nominal infaq.","warn"),$("#absInfAmt").focus();return}Pages.infaq.commit({ID_Infaq:(S.idx.infKeg.get(e.ID_Kegiatan)||{}).ID_Infaq||uid("INF"),ID_Kegiatan:e.ID_Kegiatan,Jumlah:a,Keterangan:$("#absInfKet").value.trim()})},async save(e,a,i){const t=S.idx.keg.get(S.ui.abs.kegId),s=Pages.absensi.draft(t),l=Pages.absensi.counts(t),n=Pages.absensi.roster(t).filter(r=>s[r.ID_Jamaah]&&s[r.ID_Jamaah].s).map(r=>({ID_Jamaah:r.ID_Jamaah,Status:s[r.ID_Jamaah].s,Catatan:s[r.ID_Jamaah].c||""}));if(!n.length){UI.toast("Belum ada status kehadiran yang diisi.","warn");return}if(e&&l.none){UI.toast(`${l.none} jamaah belum diisi. Lengkapi dulu sebelum mengunci.`,"warn"),S.ui.abs.filter="none",Pages.absensi.refreshParts();return}if(e&&!await UI.confirm(`Kirim ${n.length} data kehadiran dan <b>kunci</b> sesi ini? Setelah dikunci, Admin Kelompok tidak dapat mengubahnya lagi.`,{ok:"Kirim & Kunci"})||!e&&l.none&&!i&&!await UI.confirm(`${l.none} jamaah belum diisi. Simpan ${n.length} data yang sudah terisi?`,{ok:"Simpan sebagian"}))return;const o=S.d.absensi,d=S.d.kegiatan,c=JSON.parse(JSON.stringify(s));App.mutate({apply:()=>{const r=new Set(n.map(p=>p.ID_Jamaah));S.d.absensi=o.filter(p=>!(p[0]===t.ID_Kegiatan&&r.has(p[1]))).concat(n.map(p=>[t.ID_Kegiatan,p.ID_Jamaah,p.Status,p.Catatan])),Store.upsert("kegiatan",{ID_Kegiatan:t.ID_Kegiatan,Status_Absensi:e?"Terkunci":t.Status_Absensi==="Terbuka"?"Tersimpan":t.Status_Absensi},"ID_Kegiatan"),Object.keys(s).forEach(p=>{delete s[p].dirty}),LS.del("an_draft_"+t.ID_Kegiatan)},rollback:()=>{S.d.absensi=o,S.d.kegiatan=d,S.absDraft[t.ID_Kegiatan]=c,Pages.absensi.saveDraftLocal(Object.assign({},t))},call:()=>API.run("apiSaveAbsensi",t.ID_Kegiatan,n,!!e),okMsg:e?`Absensi dikirim & dikunci (${l.H} hadir dari ${n.length}).`:`Absensi disimpan (${l.H} hadir dari ${n.length}).`,onSaved:r=>Store.upsert("kegiatan",{ID_Kegiatan:t.ID_Kegiatan,Status_Absensi:r.Status_Absensi},"ID_Kegiatan"),after:()=>{S.page==="absensi"&&Pages.absensi.commitCard(S.idx.keg.get(t.ID_Kegiatan),Pages.absensi.counts(S.idx.keg.get(t.ID_Kegiatan)))}}).catch(()=>{})},async unlock(){const e=S.idx.keg.get(S.ui.abs.kegId);if(!await UI.confirm("Buka kunci absensi sesi ini agar dapat dikoreksi?",{ok:"Buka Kunci"}))return;const a=S.d.kegiatan;App.mutate({apply:()=>Store.upsert("kegiatan",{ID_Kegiatan:e.ID_Kegiatan,Status_Absensi:"Tersimpan"},"ID_Kegiatan"),rollback:()=>{S.d.kegiatan=a},call:()=>API.run("apiUnlockAbsensi",e.ID_Kegiatan),okMsg:"Kunci absensi dibuka."}).catch(()=>{})},pickSession(){const e=Store.kegScope().sort((i,t)=>(t.Tanggal+t.Waktu_Mulai).localeCompare(i.Tanggal+i.Waktu_Mulai)).slice(0,80),a=UI.modal({title:"Pilih Sesi Pengajian",size:"lg",body:`<div class="list">${e.map(i=>`<button class="list-item" style="border:none;border-bottom:1px solid var(--border);background:none;text-align:left;width:100%" data-k="${i.ID_Kegiatan}">
+        <div style="min-width:92px"><div class="cell-strong small">${D.short(i.Tanggal)}</div><div class="cell-sub mono">${esc(i.Waktu_Mulai)}</div></div>
+        <div class="grow"><div class="cell-strong">${esc(i.Nama_Kegiatan)}</div><div class="cell-sub">${esc(Store.kelName(i.ID_Kelompok))} · ${esc(i.Tempat)}</div></div>${jjBadge(i.Jenjang)} ${Pages.kegiatan.absStatus(i)}</button>`).join("")}</div>`});a.el.addEventListener("click",i=>{const t=i.target.closest("[data-k]");t&&(S.ui.abs.kegId=t.dataset.k,S.ui.abs.filter="ALL",a.close(),Pages.absensi.render())})},printSheet(){const e=S.idx.keg.get(S.ui.abs.kegId),a=Pages.absensi.draft(e),i=Pages.absensi.roster(e),t=`<div style="font-family:Inter,Arial;padding:8px"><h3 style="color:#0F6B4F;margin:0">Lembar Presensi — ${esc(e.Nama_Kegiatan)}</h3><p style="color:#52606D;margin:4px 0 12px">${D.long(e.Tanggal)} · ${esc(e.Waktu_Mulai)}–${esc(e.Waktu_Selesai)} · ${esc(Store.kelName(e.ID_Kelompok))} · ${esc(e.Tempat)}</p>
+      <table style="width:100%;border-collapse:collapse;font-size:12px"><tr>${["No","Nama","ID","H","I","S","A","Paraf"].map(n=>`<th style="border:1px solid #ccc;padding:6px;background:#E6F4EE">${n}</th>`).join("")}</tr>
+      ${i.map((n,o)=>{const d=(a[n.ID_Jamaah]||{}).s;return`<tr><td style="border:1px solid #ccc;padding:6px">${o+1}</td><td style="border:1px solid #ccc;padding:6px">${esc(n.Nama_Lengkap)}</td><td style="border:1px solid #ccc;padding:6px">${esc(n.ID_Jamaah)}</td>${["H","I","S","A"].map(c=>`<td style="border:1px solid #ccc;padding:6px;text-align:center">${d===c?"✓":""}</td>`).join("")}<td style="border:1px solid #ccc;padding:6px;width:80px"></td></tr>`}).join("")}</table></div>`,s=UI.modal({title:"Lembar Presensi Fisik",size:"lg",body:'<iframe id="prFrame" style="width:100%;height:60vh;border:1px solid var(--border);border-radius:8px;background:#fff"></iframe>',foot:'<button class="btn btn-light" data-close>Tutup</button><button class="btn btn-primary" id="prBtn"><i class="bi bi-printer"></i> Cetak</button>'}),l=$("#prFrame",s.el);l.srcdoc="<html><body>"+t+"</body></html>",$("#prBtn",s.el).onclick=()=>l.contentWindow.print()}},Pages.capaian={list(){const e=S.ui.cap,a=e.q.trim().toLowerCase(),i=JENJANG_TARGET.filter(t=>Store.jj().includes(t));return!i.includes(e.jenjang)&&i.length&&(e.jenjang=i[0]),Store.jamaahScope().filter(t=>t.Jenjang===e.jenjang&&(e.jenjang!=="Caberawit"||e.kelas==="ALL"||t.Kelas===e.kelas)&&(!a||(t.Nama_Lengkap+" "+t.ID_Jamaah).toLowerCase().includes(a))).map(t=>({j:t,p:Stats.jamProgress(t),a:Stats.jamAttendance(t.ID_Jamaah,5)})).filter(t=>e.filter==="ALL"||(e.filter==="done"?t.p.pct===100:e.filter==="help"?t.p.pct<50||t.a.alpaStreak>=2:t.p.pct<100&&t.p.pct>=50)).sort((t,s)=>t.j.Nama_Lengkap.localeCompare(s.j.Nama_Lengkap))},render(){const e=S.ui.cap;e.jenjang==="Dewasa"&&(e.jenjang="Caberawit");{const r=JENJANG_TARGET.filter(p=>Store.jj().includes(p));!r.includes(e.jenjang)&&r.length&&(e.jenjang=r[0])}e.jenjang!=="Caberawit"&&(e.kelas="ALL");const a=Store.jamaahScope().filter(r=>r.Jenjang===e.jenjang&&(e.kelas==="ALL"||r.Kelas===e.kelas)).map(r=>({j:r,p:Stats.jamProgress(r),a:Stats.jamAttendance(r.ID_Jamaah,5)})),i=a.length?Math.round(sum(a,r=>r.p.pct)/a.length*10)/10:0,t=sum(a,r=>r.p.done),s=sum(a,r=>r.p.proc),l=sum(a,r=>r.p.total),n=a.filter(r=>r.p.pct<50||r.a.alpaStreak>=2).length,o=a.filter(r=>r.p.pct===100).length,d=S.d.materi.filter(r=>r.Jenjang===e.jenjang&&r.Status_Aktif!=="Nonaktif").sort((r,p)=>(+r.Urutan||0)-(+p.Urutan||0)),c=(S.idx.tgtByJenjang[e.jenjang]||[]).filter(r=>{const p=S.idx.mat.get(r.ID_Materi);return e.kelas==="ALL"||!p||!p.Kelas||p.Kelas===e.kelas});$("#page-capaian").innerHTML=pageHead('Pembinaan <i class="bi bi-chevron-right"></i> <b>Capaian Jamaah</b>',"Monitoring Kurikulum & Capaian Jamaah",`Pemantauan progres target kompetensi kurikulum per jamaah dari ${JENJANG_TARGET.length} jenjang berjenjang. Dewasa tidak memakai target.`,`<button class="btn btn-light" onclick="Pages.capaian.exportXlsx()"><i class="bi bi-file-earmark-excel"></i> Unduh Rekap (Excel)</button>${Store.isAdm()?`<button class="btn btn-primary" onclick="S.ui.kur.jenjang='${e.jenjang}';Router.go('kurikulum')"><i class="bi bi-sliders"></i> Atur Target Kurikulum</button>`:""}`)+`
+      <div class="chips mb-3">${JENJANG_TARGET.filter(r=>Store.jj().includes(r)).map(r=>{const p=Stats.jenjangCapaian(r);return`<button class="chip ${e.jenjang===r?"active":""}" onclick="S.ui.cap.jenjang='${r}';S.ui.cap.page=1;Pages.capaian.render()"><i class="bi bi-mortarboard"></i> ${esc(r)} <span class="count">${F.pct(p.pct,1)}</span></button>`}).join("")}
+        ${Store.jj().includes("Dewasa")?`<button class="chip" onclick="S.ui.kur.jenjang='Dewasa';Router.go('kurikulum')"><i class="bi bi-people"></i> Dewasa <span class="count">tematik</span></button>`:""}</div>
       <div class="grid-4">
-        <div class="card kpi compact"><div class="kpi-label">Rata-rata Kelulusan</div><div class="kpi-icon"><i class="bi bi-patch-check"></i></div><div class="kpi-value">${F.pct(avg)}</div><div class="kpi-foot" style="align-items:center"><div class="progress dark grow"><span style="width:${avg}%"></span></div><span>${lunas}/${jams.length} tuntas</span></div></div>
-        <div class="card kpi compact"><div class="kpi-label">Target Tercapai</div><div class="kpi-icon"><i class="bi bi-check2-all"></i></div><div class="kpi-value">${F.num(done)}<small>indikator</small></div><div class="kpi-foot"><span class="badge b-mint">Lulus evaluasi</span><span>dari ${F.num(total)}</span></div></div>
-        <div class="card kpi compact"><div class="kpi-label">Dalam Pembinaan</div><div class="kpi-icon gold"><i class="bi bi-hourglass-split"></i></div><div class="kpi-value">${F.num(proc)}<small>indikator</small></div><div class="kpi-foot"><span class="badge b-gold">Proses pengulangan</span></div></div>
-        <div class="card kpi compact"><div class="kpi-label">Perlu Pendampingan</div><div class="kpi-icon bad"><i class="bi bi-exclamation-triangle"></i></div><div class="kpi-value">${help}<small>jamaah</small></div><div class="kpi-foot"><button class="btn btn-light btn-sm" onclick="S.ui.cap.filter='help';Pages.capaian.render()">Tampilkan</button><span>&lt;50% / alpa ≥2</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Rata-rata Kelulusan</div><div class="kpi-icon"><i class="bi bi-patch-check"></i></div><div class="kpi-value">${F.pct(i)}</div><div class="kpi-foot" style="align-items:center"><div class="progress dark grow"><span style="width:${i}%"></span></div><span>${o}/${a.length} tuntas</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Target Tercapai</div><div class="kpi-icon"><i class="bi bi-check2-all"></i></div><div class="kpi-value">${F.num(t)}<small>indikator</small></div><div class="kpi-foot"><span class="badge b-mint">Lulus evaluasi</span><span>dari ${F.num(l)}</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Dalam Pembinaan</div><div class="kpi-icon gold"><i class="bi bi-hourglass-split"></i></div><div class="kpi-value">${F.num(s)}<small>indikator</small></div><div class="kpi-foot"><span class="badge b-gold">Proses pengulangan</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Perlu Pendampingan</div><div class="kpi-icon bad"><i class="bi bi-exclamation-triangle"></i></div><div class="kpi-value">${n}<small>jamaah</small></div><div class="kpi-foot"><button class="btn btn-light btn-sm" onclick="S.ui.cap.filter='help';Pages.capaian.render()">Tampilkan</button><span>&lt;50% / alpa ≥2</span></div></div>
       </div>
       <div class="grid-side section-gap">
         <div>
           <div class="card mb-3"><div class="row-wrap" style="justify-content:space-between">
-            <div><div class="card-title">Daftar Capaian & Penilaian Indikator</div><div class="card-sub">${esc(f.jenjang)} · ${esc(Store.scopeLabel())}</div></div>
-            <div class="seg-tabs">${[['ALL', 'Semua'], ['done', 'Tuntas'], ['proc', 'Proses'], ['help', 'Pendampingan']].map(([v, l]) => `<button class="${f.filter === v ? 'active' : ''}" onclick="S.ui.cap.filter='${v}';S.ui.cap.page=1;Pages.capaian.render()">${l}</button>`).join('')}</div>
-          </div><div class="toolbar mt-3"><label class="search-input"><i class="bi bi-search"></i><input class="input" id="capSearch" placeholder="Cari jamaah…" value="${attr(f.q)}"></label>
-            ${f.jenjang === 'Caberawit' ? `<select class="select" aria-label="Kelas" onchange="S.ui.cap.kelas=this.value;S.ui.cap.page=1;Pages.capaian.render()">${opt('ALL', 'Semua Kelas', f.kelas)}${KELAS.map(x => opt(x, 'Kelas ' + x, f.kelas)).join('')}</select>` : ''}</div></div>
+            <div><div class="card-title">Daftar Capaian & Penilaian Indikator</div><div class="card-sub">${esc(e.jenjang)} · ${esc(Store.scopeLabel())}</div></div>
+            <div class="seg-tabs">${[["ALL","Semua"],["done","Tuntas"],["proc","Proses"],["help","Pendampingan"]].map(([r,p])=>`<button class="${e.filter===r?"active":""}" onclick="S.ui.cap.filter='${r}';S.ui.cap.page=1;Pages.capaian.render()">${p}</button>`).join("")}</div>
+          </div><div class="toolbar mt-3"><label class="search-input"><i class="bi bi-search"></i><input class="input" id="capSearch" placeholder="Cari jamaah…" value="${attr(e.q)}"></label>
+            ${e.jenjang==="Caberawit"?`<select class="select" aria-label="Kelas" onchange="S.ui.cap.kelas=this.value;S.ui.cap.page=1;Pages.capaian.render()">${opt("ALL","Semua Kelas",e.kelas)}${KELAS.map(r=>opt(r,"Kelas "+r,e.kelas)).join("")}</select>`:""}</div></div>
           <div id="capList" class="grid"></div>
         </div>
         <div class="grid" style="align-content:start">
-          <div class="card"><span class="badge b-mint"><i class="bi bi-shield-check"></i> Dikelola Master Admin Pusat</span><div class="row mt-2"><div class="card-title grow">Kurikulum Semester Ini</div></div><div class="card-sub mb-3">Jenjang: ${esc(f.jenjang)} · ${tgts.length} target</div>
-            ${mats.map(m => { const t = tgts.filter(x => x.ID_Materi === m.ID_Materi); return `<div class="cur-item"><div class="row"><span class="code">${esc(m.ID_Materi)}</span><span class="spacer"></span><span class="tiny muted">${t.length} target</span></div><div class="cell-strong mt-1">${esc(m.Nama_Materi)}</div>${t.length ? `<div class="cell-sub">Target: ${esc(t.map(x => x.Deskripsi_Target).join('; '))}</div>` : ''}</div>`; }).join('') || '<p class="muted small">Belum ada materi.</p>'}
-            <button class="btn btn-light btn-sm btn-block mt-3" onclick="S.ui.kur.jenjang='${f.jenjang}';Router.go('kurikulum')"><i class="bi bi-journal-bookmark"></i> Lihat Silabus Lengkap</button></div>
+          <div class="card"><span class="badge b-mint"><i class="bi bi-shield-check"></i> Dikelola Master Admin Pusat</span><div class="row mt-2"><div class="card-title grow">Kurikulum Semester Ini</div></div><div class="card-sub mb-3">Jenjang: ${esc(e.jenjang)} · ${c.length} target</div>
+            ${d.map(r=>{const p=c.filter(m=>m.ID_Materi===r.ID_Materi);return`<div class="cur-item"><div class="row"><span class="code">${esc(r.ID_Materi)}</span><span class="spacer"></span><span class="tiny muted">${p.length} target</span></div><div class="cell-strong mt-1">${esc(r.Nama_Materi)}</div>${p.length?`<div class="cell-sub">Target: ${esc(p.map(m=>m.Deskripsi_Target).join("; "))}</div>`:""}</div>`}).join("")||'<p class="muted small">Belum ada materi.</p>'}
+            <button class="btn btn-light btn-sm btn-block mt-3" onclick="S.ui.kur.jenjang='${e.jenjang}';Router.go('kurikulum')"><i class="bi bi-journal-bookmark"></i> Lihat Silabus Lengkap</button></div>
           <div class="card" style="background:var(--gold-soft);border-color:transparent"><div class="row"><i class="bi bi-info-circle-fill" style="color:var(--gold);font-size:20px"></i><div class="card-title">Catatan Jenjang Dewasa</div></div>
             <p class="small mt-2" style="color:var(--gold-text)">Jenjang Dewasa <b>tidak menggunakan target capaian</b> per jamaah. Pembinaan berupa kajian tematik mandiri yang disusun Admin Kelompok.</p>
             <button class="btn btn-light btn-sm mt-3" onclick="S.ui.kur.jenjang='Dewasa';Router.go('kurikulum')">Lihat Kajian Dewasa <i class="bi bi-arrow-right"></i></button></div>
           <div class="card"><div class="card-head"><div class="card-title"><i class="bi bi-clipboard-data"></i> Audit Trail Penilaian</div><span class="badge b-ok">Live</span></div>
-            ${(() => { const l = S.d.log.filter(x => x.Aksi === 'UPDATE_CAPAIAN').slice(0, 5); return l.length ? `<ul class="timeline">${l.map(x => { const u = S.d.pengguna.find(p => p.Email === x.Pengguna); return `<li><b>${esc(u ? u.Nama : x.Pengguna)}</b> memperbarui ${esc(x.Keterangan)}<div class="t">${esc(D.rel(x.Waktu))}</div></li>`; }).join('')}</ul>` : '<p class="muted small">Belum ada penilaian tercatat.</p>'; })()}</div>
+            ${(()=>{const r=S.d.log.filter(p=>p.Aksi==="UPDATE_CAPAIAN").slice(0,5);return r.length?`<ul class="timeline">${r.map(p=>{const m=S.d.pengguna.find(k=>k.Email===p.Pengguna);return`<li><b>${esc(m?m.Nama:p.Pengguna)}</b> memperbarui ${esc(p.Keterangan)}<div class="t">${esc(D.rel(p.Waktu))}</div></li>`}).join("")}</ul>`:'<p class="muted small">Belum ada penilaian tercatat.</p>'})()}</div>
         </div>
-      </div>`;
-    $('#capSearch').addEventListener('input', debounce(e => { S.ui.cap.q = e.target.value; S.ui.cap.page = 1; Pages.capaian.cards(); }, 180));
-    Pages.capaian.cards();
-  },
-  page(p) { S.ui.cap.page = p; Pages.capaian.cards(); $('#capList').scrollIntoView({ behavior: 'smooth' }); },
-  cards() {
-    const items = Pages.capaian.list(), f = S.ui.cap, per = 8;
-    const pages = Math.max(1, Math.ceil(items.length / per)); f.page = clamp(f.page, 1, pages);
-    const html = items.slice((f.page - 1) * per, f.page * per).map(({ j, p, a }) => {
-      const tg = Stats.targetsOf(j);
-      const m = S.idx.cap.get(j.ID_Jamaah) || new Map();
-      const alert = a.alpaStreak >= 2 || p.pct < 50;
-      const chips = tg.map(t => ({ t, s: (m.get(t.ID_Target) || {}).s || 'Belum' }))
-        .sort((x, y) => ['Proses', 'Tercapai', 'Belum'].indexOf(x.s) - ['Proses', 'Tercapai', 'Belum'].indexOf(y.s)).slice(0, 4);
-      return `<div class="card cap-card ${alert ? 'alert' : ''}">
-        <div class="cap-head"><span class="avatar lg">${esc(F.initials(j.Nama_Lengkap))}</span>
-          <div class="grow"><div class="row-wrap"><b style="font-size:16px">${esc(j.Nama_Lengkap)}</b><span class="badge b-outline mono">${esc(j.ID_Jamaah)}</span><span class="badge b-mint">${D.age(j.Tanggal_Lahir)} Th · ${esc(jkLabel(j.Jenis_Kelamin))}</span>${kelasBadge(j.Kelas)}${p.pct === 100 ? '<span class="badge b-gold"><i class="bi bi-award-fill"></i> Mumtaz</span>' : ''}${a.alpaStreak >= 2 ? '<span class="badge b-bad"><i class="bi bi-exclamation-circle"></i> Perlu Wali</span>' : ''}</div>
-            <div class="cell-sub mt-1">Target: ${esc([...new Set(tg.map(t => (S.idx.mat.get(t.ID_Materi) || {}).Nama_Materi))].join(' · '))}</div></div>
-          <div class="cap-pct"><b style="color:${p.pct < 50 ? 'var(--bad)' : p.pct < 75 ? 'var(--gold-text)' : 'var(--primary)'}">${p.pct}%</b><small>(${p.done}/${p.total} tuntas)</small><div class="progress mt-2 ${p.pct < 50 ? 'bad' : p.pct < 75 ? 'gold' : 'dark'}"><span style="width:${p.pct}%"></span></div></div></div>
-        <div class="cap-chips">${chips.map(c => `<span class="badge ${c.s === 'Tercapai' ? 'b-ok' : c.s === 'Proses' ? 'b-gold' : 'b-outline'}"><i class="bi ${c.s === 'Tercapai' ? 'bi-check-circle' : c.s === 'Proses' ? 'bi-hourglass-split' : 'bi-circle'}"></i> ${esc(c.t.Deskripsi_Target.length > 48 ? c.t.Deskripsi_Target.slice(0, 46) + '…' : c.t.Deskripsi_Target)}</span>`).join('')}${tg.length > 4 ? `<span class="badge b-outline">+${tg.length - 4} lainnya</span>` : ''}</div>
-        ${a.alpaStreak >= 2 ? `<div class="lock-banner" style="background:var(--bad-bg);color:var(--bad-text)"><i class="bi bi-exclamation-triangle"></i> Alpa ${a.alpaStreak} pertemuan terakhir — progres bisa terhenti. Tindak lanjut: hubungi wali (${esc(j.No_HP || 'no. HP belum ada')}).</div>` : ''}
-        <div class="cap-actions"><span><i class="bi bi-clock-history"></i> ${p.last ? 'Terakhir dinilai: ' + esc(D.rel(p.last)) : 'Belum pernah dinilai'} · Kehadiran 5 sesi: ${a.total ? a.pct + '%' : '–'}</span>
-          <span class="row"><button class="btn btn-light btn-sm" onclick="Pages.capaian.rapor('${j.ID_Jamaah}',this)"><i class="bi bi-printer"></i> Cetak Rapor</button><button class="btn btn-primary btn-sm" onclick="Pages.capaian.edit('${j.ID_Jamaah}')"><i class="bi bi-list-check"></i> Update Status Target</button></span></div>
-      </div>`;
-    }).join('');
-    $('#capList').innerHTML = items.length ? html + `<div class="card table-foot" style="padding:12px 16px"><span><i class="bi bi-cloud-check"></i> Menampilkan ${Math.min(per, items.length - (f.page - 1) * per)} dari ${items.length} jamaah ${esc(f.jenjang)}</span>${UI.pager(items.length, f.page, per, 'Pages.capaian.page')}</div>`
-      : `<div class="card">${emptyState('bi-search', 'Tidak ada jamaah pada filter ini.')}</div>`;
-  },
-
-  edit(jid) {
-    const j = S.idx.jam.get(jid);
-    if (!j || j.Jenjang === 'Dewasa') { UI.toast('Jenjang Dewasa tidak memiliki target capaian.', 'warn'); return; }
-    const tg = Stats.targetsOf(j);
-    const m0 = S.idx.cap.get(jid) || new Map();
-    const state = {};
-    tg.forEach(t => { const c = m0.get(t.ID_Target) || {}; state[t.ID_Target] = { s: c.s || 'Belum', c: c.c || '' }; });
-    const byMat = {};
-    tg.forEach(t => (byMat[t.ID_Materi] = byMat[t.ID_Materi] || []).push(t));
-    const m = UI.modal({
-      title: 'Update Status Target', size: 'lg',
-      body: `<div class="row mb-3">${avatar(j)}<div><b>${esc(j.Nama_Lengkap)}</b><div class="cell-sub">${esc(j.ID_Jamaah)} · ${esc(j.Jenjang)} · ${esc(Store.kelName(j.ID_Kelompok))}</div></div><span class="spacer"></span><button class="btn btn-soft btn-sm" id="capAll"><i class="bi bi-check2-all"></i> Semua Tercapai</button></div>
-        ${Object.keys(byMat).map(mid => `<div class="card-title mt-3 mb-2" style="font-size:14px"><span class="mono" style="color:var(--primary)">${esc(mid)}</span> · ${esc((S.idx.mat.get(mid) || {}).Nama_Materi)}</div>
-          ${byMat[mid].map(t => `<div class="cur-item" data-t="${t.ID_Target}"><div class="row-wrap" style="justify-content:space-between"><div class="grow" style="min-width:200px"><div class="cell-strong">${esc(t.Deskripsi_Target)}</div><div class="cell-sub">${esc(t.Indikator || '')}</div></div>
-            <div class="seg-tabs" role="radiogroup">${['Belum', 'Proses', 'Tercapai'].map(s => `<button type="button" data-s="${s}" class="${state[t.ID_Target].s === s ? 'active' : ''}">${s}</button>`).join('')}</div></div>
-            <input class="input sm mt-2" maxlength="300" placeholder="Catatan pengajar (opsional)" value="${attr(state[t.ID_Target].c)}"></div>`).join('')}`).join('') || emptyState('bi-bullseye', 'Belum ada target untuk jenjang ini.')}`,
-      foot: `<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="capSave"><i class="bi bi-check2"></i> Simpan Penilaian</button>`
-    });
-    m.el.addEventListener('click', e => {
-      const b = e.target.closest('[data-s]'); if (!b) return;
-      const box = b.closest('[data-t]');
-      state[box.dataset.t].s = b.dataset.s;
-      $$('[data-s]', box).forEach(x => x.classList.toggle('active', x === b));
-    });
-    $('#capAll', m.el).onclick = () => { $$('[data-t]', m.el).forEach(box => { state[box.dataset.t].s = 'Tercapai'; $$('[data-s]', box).forEach(x => x.classList.toggle('active', x.dataset.s === 'Tercapai')); }); };
-    $('#capSave', m.el).onclick = () => {
-      $$('[data-t]', m.el).forEach(box => { state[box.dataset.t].c = $('input', box).value.trim(); });
-      const items = tg.map(t => ({ ID_Jamaah: jid, ID_Target: t.ID_Target, Status: state[t.ID_Target].s, Catatan: state[t.ID_Target].c }))
-        .filter(it => { const o = m0.get(it.ID_Target); return !o ? it.Status !== 'Belum' || it.Catatan : o.s !== it.Status || (o.c || '') !== it.Catatan; });
-      m.close();
-      if (!items.length) { UI.toast('Tidak ada perubahan.', 'info'); return; }
-      const prev = S.d.capaian, now = new Date().toISOString().slice(0, 19).replace('T', ' ');
-      App.mutate({
-        apply: () => {
-          const keys = new Set(items.map(i => i.ID_Target));
-          S.d.capaian = prev.filter(c => !(c[0] === jid && keys.has(c[1]))).concat(items.map(i => { const o = m0.get(i.ID_Target) || {}; return [jid, i.ID_Target, i.Status, i.Status === 'Tercapai' ? (o.s === 'Tercapai' ? o.t : D.today()) : '', i.Catatan, now]; }));
-        },
-        rollback: () => { S.d.capaian = prev; },
-        call: () => API.run('apiSaveCapaian', items),
-        okMsg: `Capaian ${j.Nama_Lengkap} diperbarui (${items.length} target).`,
-        onSaved: rows => { const keys = new Set(rows.map(r => r[1])); S.d.capaian = S.d.capaian.filter(c => !(c[0] === jid && keys.has(c[1]))).concat(rows); }
-      }).catch(() => {});
-    };
-  },
-  rapor(jid, btn) { Pages.laporan.pdf('rapor', { ID_Jamaah: jid }, btn); },
-  exportXlsx() {
-    const tg = S.idx.tgtByJenjang[S.ui.cap.jenjang] || [];
-    const rows = Pages.capaian.list().map(({ j, p, a }) => {
-      const m = S.idx.cap.get(j.ID_Jamaah) || new Map();
-      const r = { 'ID Jamaah': j.ID_Jamaah, 'Nama': j.Nama_Lengkap, 'Kelompok': Store.kelName(j.ID_Kelompok), 'Progres (%)': p.pct, 'Tercapai': p.done, 'Total Target': p.total, 'Kehadiran 5 sesi (%)': a.pct };
-      const ok = new Set(Stats.targetsOf(j).map(t => t.ID_Target));
-      tg.forEach(t => { r[t.Deskripsi_Target.slice(0, 40)] = ok.has(t.ID_Target) ? ((m.get(t.ID_Target) || {}).s || 'Belum') : '–'; });
-      return r;
-    });
-    Excel.export('Rekap_Capaian_' + S.ui.cap.jenjang.replace(/\s/g, '_') + '_' + D.today(), [{ name: 'Capaian ' + S.ui.cap.jenjang, rows }]);
-  }
-};
-
-/* ───────────────────────── INFAQ ───────────────────────── */
-Pages.infaq = {
-  render() {
-    const f = S.ui.inf, ym = f.bulan, prev = D.addMonths(ym, -1), master = !Store.canInfaq();
-    const list = Stats.infMonth(ym).sort((a, b) => String(b.Tanggal).localeCompare(String(a.Tanggal)));
-    const total = sum(list, i => i.Jumlah), totalPrev = sum(Stats.infMonth(prev), i => i.Jumlah);
-    const held = Stats.held(Stats.kegMonth(ym)).filter(Store.infOk);
-    const noInf = held.filter(k => !S.idx.infKeg.has(k.ID_Kegiatan));
-    const perKel = {};
-    list.forEach(i => { const p = perKel[i.ID_Kelompok] = perKel[i.ID_Kelompok] || { amt: 0, n: 0 }; p.amt += i.Jumlah; p.n++; });
-    const rank = Object.keys(perKel).map(id => ({ id, ...perKel[id] })).sort((a, b) => b.amt - a.amt);
-    const perJ = Store.jj().map(j => ({ j, amt: sum(list.filter(i => (S.idx.keg.get(i.ID_Kegiatan) || {}).Jenjang === j), i => i.Jumlah) }));
-    const q = f.q.trim().toLowerCase();
-    const rows = list.filter(i => { const k = S.idx.keg.get(i.ID_Kegiatan) || {}; return !q || (i.ID_Infaq + ' ' + k.Nama_Kegiatan + ' ' + Store.kelName(i.ID_Kelompok)).toLowerCase().includes(q); });
-
-    $('#page-infaq').innerHTML = pageHead('Keuangan & Laporan <i class="bi bi-chevron-right"></i> <b>Infaq Pengajian</b>', 'Infaq Pengajian & Rekap',
-      'Pencatatan infaq masuk per kegiatan pengajian kelompok, tersinkron otomatis ke Google Sheets & Drive.',
-      `${Store.isGuru() ? '' : `<button class="btn btn-light" onclick="Pages.laporan.pdf('infaq',{bulan:'${ym}',ID_Kelompok:${Store.allKel() && Store.scopeKel() !== 'ALL' ? `'${Store.scopeKel()}'` : "''"}},this)"><i class="bi bi-file-earmark-pdf"></i> Unduh Rekap PDF</button>`}
+      </div>`,$("#capSearch").addEventListener("input",debounce(r=>{S.ui.cap.q=r.target.value,S.ui.cap.page=1,Pages.capaian.cards()},180)),Pages.capaian.cards()},page(e){S.ui.cap.page=e,Pages.capaian.cards(),$("#capList").scrollIntoView({behavior:"smooth"})},cards(){const e=Pages.capaian.list(),a=S.ui.cap,i=8,t=Math.max(1,Math.ceil(e.length/i));a.page=clamp(a.page,1,t);const s=e.slice((a.page-1)*i,a.page*i).map(({j:l,p:n,a:o})=>{const d=Stats.targetsOf(l),c=S.idx.cap.get(l.ID_Jamaah)||new Map,r=o.alpaStreak>=2||n.pct<50,p=d.map(m=>({t:m,s:(c.get(m.ID_Target)||{}).s||"Belum"})).sort((m,k)=>["Proses","Tercapai","Belum"].indexOf(m.s)-["Proses","Tercapai","Belum"].indexOf(k.s)).slice(0,4);return`<div class="card cap-card ${r?"alert":""}">
+        <div class="cap-head"><span class="avatar lg">${esc(F.initials(l.Nama_Lengkap))}</span>
+          <div class="grow"><div class="row-wrap"><b style="font-size:16px">${esc(l.Nama_Lengkap)}</b><span class="badge b-outline mono">${esc(l.ID_Jamaah)}</span><span class="badge b-mint">${D.age(l.Tanggal_Lahir)} Th · ${esc(jkLabel(l.Jenis_Kelamin))}</span>${kelasBadge(l.Kelas)}${n.pct===100?'<span class="badge b-gold"><i class="bi bi-award-fill"></i> Mumtaz</span>':""}${o.alpaStreak>=2?'<span class="badge b-bad"><i class="bi bi-exclamation-circle"></i> Perlu Wali</span>':""}</div>
+            <div class="cell-sub mt-1">Target: ${esc([...new Set(d.map(m=>(S.idx.mat.get(m.ID_Materi)||{}).Nama_Materi))].join(" · "))}</div></div>
+          <div class="cap-pct"><b style="color:${n.pct<50?"var(--bad)":n.pct<75?"var(--gold-text)":"var(--primary)"}">${n.pct}%</b><small>(${n.done}/${n.total} tuntas)</small><div class="progress mt-2 ${n.pct<50?"bad":n.pct<75?"gold":"dark"}"><span style="width:${n.pct}%"></span></div></div></div>
+        <div class="cap-chips">${p.map(m=>`<span class="badge ${m.s==="Tercapai"?"b-ok":m.s==="Proses"?"b-gold":"b-outline"}"><i class="bi ${m.s==="Tercapai"?"bi-check-circle":m.s==="Proses"?"bi-hourglass-split":"bi-circle"}"></i> ${esc(m.t.Deskripsi_Target.length>48?m.t.Deskripsi_Target.slice(0,46)+"…":m.t.Deskripsi_Target)}</span>`).join("")}${d.length>4?`<span class="badge b-outline">+${d.length-4} lainnya</span>`:""}</div>
+        ${o.alpaStreak>=2?`<div class="lock-banner" style="background:var(--bad-bg);color:var(--bad-text)"><i class="bi bi-exclamation-triangle"></i> Alpa ${o.alpaStreak} pertemuan terakhir — progres bisa terhenti. Tindak lanjut: hubungi wali (${esc(l.No_HP||"no. HP belum ada")}).</div>`:""}
+        <div class="cap-actions"><span><i class="bi bi-clock-history"></i> ${n.last?"Terakhir dinilai: "+esc(D.rel(n.last)):"Belum pernah dinilai"} · Kehadiran 5 sesi: ${o.total?o.pct+"%":"–"}</span>
+          <span class="row"><button class="btn btn-light btn-sm" onclick="Pages.capaian.rapor('${l.ID_Jamaah}',this)"><i class="bi bi-printer"></i> Cetak Rapor</button><button class="btn btn-primary btn-sm" onclick="Pages.capaian.edit('${l.ID_Jamaah}')"><i class="bi bi-list-check"></i> Update Status Target</button></span></div>
+      </div>`}).join("");$("#capList").innerHTML=e.length?s+`<div class="card table-foot" style="padding:12px 16px"><span><i class="bi bi-cloud-check"></i> Menampilkan ${Math.min(i,e.length-(a.page-1)*i)} dari ${e.length} jamaah ${esc(a.jenjang)}</span>${UI.pager(e.length,a.page,i,"Pages.capaian.page")}</div>`:`<div class="card">${emptyState("bi-search","Tidak ada jamaah pada filter ini.")}</div>`},edit(e){const a=S.idx.jam.get(e);if(!a||a.Jenjang==="Dewasa"){UI.toast("Jenjang Dewasa tidak memiliki target capaian.","warn");return}const i=Stats.targetsOf(a),t=S.idx.cap.get(e)||new Map,s={};i.forEach(o=>{const d=t.get(o.ID_Target)||{};s[o.ID_Target]={s:d.s||"Belum",c:d.c||""}});const l={};i.forEach(o=>(l[o.ID_Materi]=l[o.ID_Materi]||[]).push(o));const n=UI.modal({title:"Update Status Target",size:"lg",body:`<div class="row mb-3">${avatar(a)}<div><b>${esc(a.Nama_Lengkap)}</b><div class="cell-sub">${esc(a.ID_Jamaah)} · ${esc(a.Jenjang)} · ${esc(Store.kelName(a.ID_Kelompok))}</div></div><span class="spacer"></span><button class="btn btn-soft btn-sm" id="capAll"><i class="bi bi-check2-all"></i> Semua Tercapai</button></div>
+        ${Object.keys(l).map(o=>`<div class="card-title mt-3 mb-2" style="font-size:14px"><span class="mono" style="color:var(--primary)">${esc(o)}</span> · ${esc((S.idx.mat.get(o)||{}).Nama_Materi)}</div>
+          ${l[o].map(d=>`<div class="cur-item" data-t="${d.ID_Target}"><div class="row-wrap" style="justify-content:space-between"><div class="grow" style="min-width:200px"><div class="cell-strong">${esc(d.Deskripsi_Target)}</div><div class="cell-sub">${esc(d.Indikator||"")}</div></div>
+            <div class="seg-tabs" role="radiogroup">${["Belum","Proses","Tercapai"].map(c=>`<button type="button" data-s="${c}" class="${s[d.ID_Target].s===c?"active":""}">${c}</button>`).join("")}</div></div>
+            <input class="input sm mt-2" maxlength="300" placeholder="Catatan pengajar (opsional)" value="${attr(s[d.ID_Target].c)}"></div>`).join("")}`).join("")||emptyState("bi-bullseye","Belum ada target untuk jenjang ini.")}`,foot:'<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="capSave"><i class="bi bi-check2"></i> Simpan Penilaian</button>'});n.el.addEventListener("click",o=>{const d=o.target.closest("[data-s]");if(!d)return;const c=d.closest("[data-t]");s[c.dataset.t].s=d.dataset.s,$$("[data-s]",c).forEach(r=>r.classList.toggle("active",r===d))}),$("#capAll",n.el).onclick=()=>{$$("[data-t]",n.el).forEach(o=>{s[o.dataset.t].s="Tercapai",$$("[data-s]",o).forEach(d=>d.classList.toggle("active",d.dataset.s==="Tercapai"))})},$("#capSave",n.el).onclick=()=>{$$("[data-t]",n.el).forEach(r=>{s[r.dataset.t].c=$("input",r).value.trim()});const o=i.map(r=>({ID_Jamaah:e,ID_Target:r.ID_Target,Status:s[r.ID_Target].s,Catatan:s[r.ID_Target].c})).filter(r=>{const p=t.get(r.ID_Target);return p?p.s!==r.Status||(p.c||"")!==r.Catatan:r.Status!=="Belum"||r.Catatan});if(n.close(),!o.length){UI.toast("Tidak ada perubahan.","info");return}const d=S.d.capaian,c=new Date().toISOString().slice(0,19).replace("T"," ");App.mutate({apply:()=>{const r=new Set(o.map(p=>p.ID_Target));S.d.capaian=d.filter(p=>!(p[0]===e&&r.has(p[1]))).concat(o.map(p=>{const m=t.get(p.ID_Target)||{};return[e,p.ID_Target,p.Status,p.Status==="Tercapai"?m.s==="Tercapai"?m.t:D.today():"",p.Catatan,c]}))},rollback:()=>{S.d.capaian=d},call:()=>API.run("apiSaveCapaian",o),okMsg:`Capaian ${a.Nama_Lengkap} diperbarui (${o.length} target).`,onSaved:r=>{const p=new Set(r.map(m=>m[1]));S.d.capaian=S.d.capaian.filter(m=>!(m[0]===e&&p.has(m[1]))).concat(r)}}).catch(()=>{})}},rapor(e,a){Pages.laporan.pdf("rapor",{ID_Jamaah:e},a)},exportXlsx(){const e=S.idx.tgtByJenjang[S.ui.cap.jenjang]||[],a=Pages.capaian.list().map(({j:i,p:t,a:s})=>{const l=S.idx.cap.get(i.ID_Jamaah)||new Map,n={"ID Jamaah":i.ID_Jamaah,Nama:i.Nama_Lengkap,Kelompok:Store.kelName(i.ID_Kelompok),"Progres (%)":t.pct,Tercapai:t.done,"Total Target":t.total,"Kehadiran 5 sesi (%)":s.pct},o=new Set(Stats.targetsOf(i).map(d=>d.ID_Target));return e.forEach(d=>{n[d.Deskripsi_Target.slice(0,40)]=o.has(d.ID_Target)?(l.get(d.ID_Target)||{}).s||"Belum":"–"}),n});Excel.export("Rekap_Capaian_"+S.ui.cap.jenjang.replace(/\s/g,"_")+"_"+D.today(),[{name:"Capaian "+S.ui.cap.jenjang,rows:a}])}},Pages.infaq={render(){const e=S.ui.inf,a=e.bulan,i=D.addMonths(a,-1),t=!Store.canInfaq(),s=Stats.infMonth(a).sort((b,h)=>String(h.Tanggal).localeCompare(String(b.Tanggal))),l=sum(s,b=>b.Jumlah),n=sum(Stats.infMonth(i),b=>b.Jumlah),o=Stats.held(Stats.kegMonth(a)).filter(Store.infOk),d=o.filter(b=>!S.idx.infKeg.has(b.ID_Kegiatan)),c={};s.forEach(b=>{const h=c[b.ID_Kelompok]=c[b.ID_Kelompok]||{amt:0,n:0};h.amt+=b.Jumlah,h.n++});const r=Object.keys(c).map(b=>({id:b,...c[b]})).sort((b,h)=>h.amt-b.amt),p=Store.jj().map(b=>({j:b,amt:sum(s.filter(h=>(S.idx.keg.get(h.ID_Kegiatan)||{}).Jenjang===b),h=>h.Jumlah)})),m=e.q.trim().toLowerCase(),k=s.filter(b=>{const h=S.idx.keg.get(b.ID_Kegiatan)||{};return!m||(b.ID_Infaq+" "+h.Nama_Kegiatan+" "+Store.kelName(b.ID_Kelompok)).toLowerCase().includes(m)});$("#page-infaq").innerHTML=pageHead('Keuangan & Laporan <i class="bi bi-chevron-right"></i> <b>Infaq Pengajian</b>',"Infaq Pengajian & Rekap","Pencatatan infaq masuk per kegiatan pengajian kelompok, tersinkron otomatis ke Google Sheets & Drive.",`${Store.isGuru()?"":`<button class="btn btn-light" onclick="Pages.laporan.pdf('infaq',{bulan:'${a}',ID_Kelompok:${Store.allKel()&&Store.scopeKel()!=="ALL"?`'${Store.scopeKel()}'`:"''"}},this)"><i class="bi bi-file-earmark-pdf"></i> Unduh Rekap PDF</button>`}
        <button class="btn btn-light" onclick="Pages.infaq.exportXlsx()"><i class="bi bi-file-earmark-excel"></i> Ekspor Excel</button>
-       ${master ? '' : '<button class="btn btn-primary" onclick="Pages.infaq.form()"><i class="bi bi-plus-circle"></i> Catat Infaq Baru</button>'}`) + `
+       ${t?"":'<button class="btn btn-primary" onclick="Pages.infaq.form()"><i class="bi bi-plus-circle"></i> Catat Infaq Baru</button>'}`)+`
       <div class="card"><div class="toolbar">
-        <label class="field" style="flex:0 1 220px"><span class="field-label tiny muted"><i class="bi bi-calendar3"></i> Periode</span><select class="select" onchange="S.ui.inf.bulan=this.value;Pages.infaq.render()">${monthOptions(ym)}</select></label>
-        <label class="field grow"><span class="field-label tiny muted"><i class="bi bi-search"></i> Cari</span><span class="search-input"><i class="bi bi-search"></i><input class="input" id="infSearch" placeholder="Kode infaq atau nama kegiatan…" value="${attr(f.q)}"></span></label>
-        <div class="tiny muted" style="align-self:flex-end;padding-bottom:10px"><i class="bi bi-arrow-repeat"></i> ${esc(Store.scopeLabel())} · ${master ? 'Mode lihat (Master Admin)' : 'Dicatat oleh Admin Kelompok'}</div>
+        <label class="field" style="flex:0 1 220px"><span class="field-label tiny muted"><i class="bi bi-calendar3"></i> Periode</span><select class="select" onchange="S.ui.inf.bulan=this.value;Pages.infaq.render()">${monthOptions(a)}</select></label>
+        <label class="field grow"><span class="field-label tiny muted"><i class="bi bi-search"></i> Cari</span><span class="search-input"><i class="bi bi-search"></i><input class="input" id="infSearch" placeholder="Kode infaq atau nama kegiatan…" value="${attr(e.q)}"></span></label>
+        <div class="tiny muted" style="align-self:flex-end;padding-bottom:10px"><i class="bi bi-arrow-repeat"></i> ${esc(Store.scopeLabel())} · ${t?"Mode lihat (Master Admin)":"Dicatat oleh Admin Kelompok"}</div>
       </div></div>
       <div class="grid-4 section-gap">
-        <div class="card kpi"><div class="kpi-label">Total Infaq Masuk</div><div class="kpi-icon"><i class="bi bi-wallet2"></i></div><div class="kpi-value">${F.rp(total)}</div><div class="kpi-foot">${trend(total, totalPrev, 'rp')}<span>${F.rp(totalPrev)} (${D.monthShort(prev)})</span></div></div>
-        <div class="card kpi"><div class="kpi-label">Rata-rata per Sesi</div><div class="kpi-icon"><i class="bi bi-graph-up"></i></div><div class="kpi-value">${F.rp(list.length ? total / list.length : 0)}</div><div class="kpi-foot" style="align-items:center"><span>${list.length} sesi tercatat</span><div class="progress dark" style="width:40%"><span style="width:${pct(list.length, held.length || 1)}%"></span></div></div></div>
-        <div class="card kpi"><div class="kpi-label">${master ? 'Kelompok Terbesar' : 'Sesi Tanpa Catatan'}</div><div class="kpi-icon gold"><i class="bi ${master ? 'bi-trophy' : 'bi-clipboard-x'}"></i></div>
-          ${master ? `<div class="cell-strong" style="font-size:18px;color:var(--primary)">${rank[0] ? esc(Store.kelName(rank[0].id)) : '–'}</div><div class="kpi-foot"><span>Akumulasi</span><b>${rank[0] ? F.rp(rank[0].amt) : '–'}</b></div>`
-            : `<div class="kpi-value">${noInf.length}<small>sesi</small></div><div class="kpi-foot"><span>Sudah terlaksana bulan ini</span>${noInf.length ? `<button class="btn btn-light btn-sm" onclick="Pages.infaq.form(null,'${noInf[0].ID_Kegiatan}')">Catat</button>` : ''}</div>`}</div>
-        <div class="card kpi"><div class="kpi-label">Arsip Rekap PDF</div><div class="kpi-icon"><i class="bi bi-folder-check"></i></div><div class="kpi-value">${S.d.log.filter(l => l.Aksi === 'CETAK_LAPORAN' && /Infaq/.test(l.Keterangan)).length}<small>berkas</small></div><div class="kpi-foot"><span class="mono">/Ayo Ngaji/Laporan</span><span class="trend-up">Auto-sync</span></div></div>
+        <div class="card kpi"><div class="kpi-label">Total Infaq Masuk</div><div class="kpi-icon"><i class="bi bi-wallet2"></i></div><div class="kpi-value">${F.rp(l)}</div><div class="kpi-foot">${trend(l,n,"rp")}<span>${F.rp(n)} (${D.monthShort(i)})</span></div></div>
+        <div class="card kpi"><div class="kpi-label">Rata-rata per Sesi</div><div class="kpi-icon"><i class="bi bi-graph-up"></i></div><div class="kpi-value">${F.rp(s.length?l/s.length:0)}</div><div class="kpi-foot" style="align-items:center"><span>${s.length} sesi tercatat</span><div class="progress dark" style="width:40%"><span style="width:${pct(s.length,o.length||1)}%"></span></div></div></div>
+        <div class="card kpi"><div class="kpi-label">${t?"Kelompok Terbesar":"Sesi Tanpa Catatan"}</div><div class="kpi-icon gold"><i class="bi ${t?"bi-trophy":"bi-clipboard-x"}"></i></div>
+          ${t?`<div class="cell-strong" style="font-size:18px;color:var(--primary)">${r[0]?esc(Store.kelName(r[0].id)):"–"}</div><div class="kpi-foot"><span>Akumulasi</span><b>${r[0]?F.rp(r[0].amt):"–"}</b></div>`:`<div class="kpi-value">${d.length}<small>sesi</small></div><div class="kpi-foot"><span>Sudah terlaksana bulan ini</span>${d.length?`<button class="btn btn-light btn-sm" onclick="Pages.infaq.form(null,'${d[0].ID_Kegiatan}')">Catat</button>`:""}</div>`}</div>
+        <div class="card kpi"><div class="kpi-label">Arsip Rekap PDF</div><div class="kpi-icon"><i class="bi bi-folder-check"></i></div><div class="kpi-value">${S.d.log.filter(b=>b.Aksi==="CETAK_LAPORAN"&&/Infaq/.test(b.Keterangan)).length}<small>berkas</small></div><div class="kpi-foot"><span class="mono">/Ayo Ngaji/Laporan</span><span class="trend-up">Auto-sync</span></div></div>
       </div>
       <div class="grid grid-75 section-gap">
-        <div class="card"><div class="card-head"><div><div class="card-title">Tren Pemasukan Infaq Bulanan</div><div class="card-sub">6 bulan terakhir · ${esc(Store.scopeLabel())}</div></div><span class="badge b-outline">${esc(D.monthLabel(ym))}</span></div>
+        <div class="card"><div class="card-head"><div><div class="card-title">Tren Pemasukan Infaq Bulanan</div><div class="card-sub">6 bulan terakhir · ${esc(Store.scopeLabel())}</div></div><span class="badge b-outline">${esc(D.monthLabel(a))}</span></div>
           <div class="chart-box"><canvas id="chInf2" role="img" aria-label="Tren infaq bulanan"></canvas></div>
-          <div class="kv mt-3">${perJ.map(x => `<div>${esc(x.j)}<b>${F.rpShort(x.amt)}</b></div>`).join('')}</div></div>
-        <div class="card"><div class="card-head"><div><div class="card-title">${master ? 'Peringkat Kelompok' : 'Distribusi per Jenjang'}</div><div class="card-sub">Total infaq ${esc(D.monthLabel(ym))}</div></div><i class="bi bi-bar-chart-steps muted"></i></div>
-          ${master ? (rank.length ? rank.map((r, i) => `<div class="rank ${i === 0 ? 'first' : ''}"><span class="no">${i + 1}</span><div class="grow"><div class="cell-strong">${esc(Store.kelName(r.id))}</div><div class="cell-sub">${r.n} sesi</div></div><div class="amt">${F.rp(r.amt)}<div class="tiny muted" style="font-weight:500">${F.pct(pct(r.amt, total))}</div></div></div>`).join('') : emptyState('bi-cash', 'Belum ada infaq bulan ini.'))
-            : perJ.map(x => `<div class="tbar"><div class="tbar-head"><span>${esc(x.j)}</span><span class="pct">${F.rp(x.amt)}</span></div><div class="progress"><span style="width:${pct(x.amt, total || 1)}%;background:${JJ_COLOR[x.j]}"></span></div></div>`).join('')}
+          <div class="kv mt-3">${p.map(b=>`<div>${esc(b.j)}<b>${F.rpShort(b.amt)}</b></div>`).join("")}</div></div>
+        <div class="card"><div class="card-head"><div><div class="card-title">${t?"Peringkat Kelompok":"Distribusi per Jenjang"}</div><div class="card-sub">Total infaq ${esc(D.monthLabel(a))}</div></div><i class="bi bi-bar-chart-steps muted"></i></div>
+          ${t?r.length?r.map((b,h)=>`<div class="rank ${h===0?"first":""}"><span class="no">${h+1}</span><div class="grow"><div class="cell-strong">${esc(Store.kelName(b.id))}</div><div class="cell-sub">${b.n} sesi</div></div><div class="amt">${F.rp(b.amt)}<div class="tiny muted" style="font-weight:500">${F.pct(pct(b.amt,l))}</div></div></div>`).join(""):emptyState("bi-cash","Belum ada infaq bulan ini."):p.map(b=>`<div class="tbar"><div class="tbar-head"><span>${esc(b.j)}</span><span class="pct">${F.rp(b.amt)}</span></div><div class="progress"><span style="width:${pct(b.amt,l||1)}%;background:${JJ_COLOR[b.j]}"></span></div></div>`).join("")}
           <div class="note gold mt-3"><i class="bi bi-info-circle"></i><div><b>Ketentuan:</b> infaq dicatat sebagai pemasukan total per sesi pengajian (kaleng infaq), bukan per jamaah. Pengeluaran & saldo kas di luar cakupan versi ini.</div></div></div>
       </div>
       <div class="card flush section-gap"><div class="card-head" style="padding:18px 20px 0"><div><div class="card-title">Riwayat Pemasukan Infaq Sesi Pengajian</div><div class="card-sub">Tersambung dengan sheet "Infaq Kelompok"</div></div></div>
-        ${rows.length ? `<div class="table-wrap"><table class="table stack"><thead><tr><th>ID & Tanggal</th><th>Kegiatan & Jenjang</th><th>Kelompok & Lokasi</th><th class="right">Nominal</th><th>Pencatat</th><th class="actions">Aksi</th></tr></thead><tbody>
-          ${rows.map(i => { const k = S.idx.keg.get(i.ID_Kegiatan) || {}; const u = S.d.pengguna.find(p => p.Email === i.Dicatat_Oleh); return `<tr>
-            <td class="td-main"><div class="mono cell-strong" style="color:var(--primary)">${esc(i.ID_Infaq)}</div><div class="cell-sub">${D.short(i.Tanggal)}</div></td>
-            <td data-label="Kegiatan"><div class="cell-strong">${esc(k.Nama_Kegiatan || '–')}</div>${jjBadge(k.Jenjang)}</td>
-            <td data-label="Kelompok"><div class="cell-strong">${esc(Store.kelName(i.ID_Kelompok))}</div><div class="cell-sub">${esc(k.Tempat || '')}</div></td>
-            <td data-label="Nominal" class="right"><b class="mono" style="font-size:14px">${F.rp(i.Jumlah)}</b></td>
-            <td data-label="Pencatat"><div class="cell-strong small">${esc(u ? u.Nama : (i.Dicatat_Oleh || '–'))}</div><div class="cell-sub">${esc(i.Keterangan || '')}</div></td>
-            <td class="actions">${master ? '<span class="badge b-ok"><span class="dot"></span>Tercatat</span>' : `<button class="icon-btn sm" aria-label="Ubah" onclick="Pages.infaq.form('${i.ID_Infaq}')"><i class="bi bi-pencil"></i></button><button class="icon-btn sm" aria-label="Hapus" onclick="Pages.infaq.remove('${i.ID_Infaq}')"><i class="bi bi-trash3"></i></button>`}</td></tr>`; }).join('')}
-          </tbody></table></div><div class="table-foot"><span><span class="dot dot-ok"></span> ${rows.length} transaksi · Total ${F.rp(sum(rows, i => i.Jumlah))}</span></div>` : emptyState('bi-cash-coin', 'Belum ada infaq pada periode ini.')}</div>`;
-    $('#infSearch').addEventListener('input', debounce(e => { S.ui.inf.q = e.target.value; const p = e.target.selectionStart; Pages.infaq.render(); const i = $('#infSearch'); i.focus(); i.setSelectionRange(p, p); }, 250));
-    const months = D.months(ym, 6);
-    Charts.make('chInf2', {
-      type: 'bar',
-      data: { labels: months.map(m => D.monthShort(m) + (m === ym ? '*' : '')), datasets: [{ data: months.map(m => sum(Stats.infMonth(m), i => i.Jumlah)), backgroundColor: months.map(m => m === ym ? Charts.css('--primary') : Charts.css('--surface-3')), borderRadius: 8, maxBarThickness: 56 }] },
-      options: { scales: { y: { ticks: { callback: v => F.rpShort(v) } }, x: { grid: { display: false } } }, plugins: { tooltip: { callbacks: { label: c => ' ' + F.rp(c.parsed.y) } } } }
-    });
-  },
-
-  form(id, kegId) {
-    const i0 = id ? S.d.infaq.find(x => x.ID_Infaq === id) : null;
-    const today = D.today();
-    const keg = Store.kegScope().filter(k => k.Tanggal <= today && Store.infOk(k)).sort((a, b) => (b.Tanggal + b.Waktu_Mulai).localeCompare(a.Tanggal + a.Waktu_Mulai)).slice(0, 120);
-    const sel = i0 ? i0.ID_Kegiatan : (kegId || (keg.find(k => !S.idx.infKeg.has(k.ID_Kegiatan)) || {}).ID_Kegiatan || '');
-    const m = UI.modal({
-      title: i0 ? 'Ubah Catatan Infaq' : 'Catat Infaq Pengajian',
-      body: `<form id="infForm" class="form-grid">
-        <label class="field"><span class="field-label">Sesi pengajian <span class="req">*</span></span><select class="select" name="ID_Kegiatan">${keg.map(k => { const ex = S.idx.infKeg.get(k.ID_Kegiatan); return opt(k.ID_Kegiatan, `${D.short(k.Tanggal)} · ${k.Jenjang} · ${k.Nama_Kegiatan}${ex && (!i0 || ex.ID_Infaq !== i0.ID_Infaq) ? ' (sudah ' + F.rpShort(ex.Jumlah) + ')' : ''}`, sel); }).join('')}</select>
+        ${k.length?`<div class="table-wrap"><table class="table stack"><thead><tr><th>ID & Tanggal</th><th>Kegiatan & Jenjang</th><th>Kelompok & Lokasi</th><th class="right">Nominal</th><th>Pencatat</th><th class="actions">Aksi</th></tr></thead><tbody>
+          ${k.map(b=>{const h=S.idx.keg.get(b.ID_Kegiatan)||{},_=S.d.pengguna.find(g=>g.Email===b.Dicatat_Oleh);return`<tr>
+            <td class="td-main"><div class="mono cell-strong" style="color:var(--primary)">${esc(b.ID_Infaq)}</div><div class="cell-sub">${D.short(b.Tanggal)}</div></td>
+            <td data-label="Kegiatan"><div class="cell-strong">${esc(h.Nama_Kegiatan||"–")}</div>${jjBadge(h.Jenjang)}</td>
+            <td data-label="Kelompok"><div class="cell-strong">${esc(Store.kelName(b.ID_Kelompok))}</div><div class="cell-sub">${esc(h.Tempat||"")}</div></td>
+            <td data-label="Nominal" class="right"><b class="mono" style="font-size:14px">${F.rp(b.Jumlah)}</b></td>
+            <td data-label="Pencatat"><div class="cell-strong small">${esc(_?_.Nama:b.Dicatat_Oleh||"–")}</div><div class="cell-sub">${esc(b.Keterangan||"")}</div></td>
+            <td class="actions">${t?'<span class="badge b-ok"><span class="dot"></span>Tercatat</span>':`<button class="icon-btn sm" aria-label="Ubah" onclick="Pages.infaq.form('${b.ID_Infaq}')"><i class="bi bi-pencil"></i></button><button class="icon-btn sm" aria-label="Hapus" onclick="Pages.infaq.remove('${b.ID_Infaq}')"><i class="bi bi-trash3"></i></button>`}</td></tr>`}).join("")}
+          </tbody></table></div><div class="table-foot"><span><span class="dot dot-ok"></span> ${k.length} transaksi · Total ${F.rp(sum(k,b=>b.Jumlah))}</span></div>`:emptyState("bi-cash-coin","Belum ada infaq pada periode ini.")}</div>`,$("#infSearch").addEventListener("input",debounce(b=>{S.ui.inf.q=b.target.value;const h=b.target.selectionStart;Pages.infaq.render();const _=$("#infSearch");_.focus(),_.setSelectionRange(h,h)},250));const u=D.months(a,6);Charts.make("chInf2",{type:"bar",data:{labels:u.map(b=>D.monthShort(b)+(b===a?"*":"")),datasets:[{data:u.map(b=>sum(Stats.infMonth(b),h=>h.Jumlah)),backgroundColor:u.map(b=>b===a?Charts.css("--primary"):Charts.css("--surface-3")),borderRadius:8,maxBarThickness:56}]},options:{scales:{y:{ticks:{callback:b=>F.rpShort(b)}},x:{grid:{display:!1}}},plugins:{tooltip:{callbacks:{label:b=>" "+F.rp(b.parsed.y)}}}}})},form(e,a){const i=e?S.d.infaq.find(d=>d.ID_Infaq===e):null,t=D.today(),s=Store.kegScope().filter(d=>d.Tanggal<=t&&Store.infOk(d)).sort((d,c)=>(c.Tanggal+c.Waktu_Mulai).localeCompare(d.Tanggal+d.Waktu_Mulai)).slice(0,120),l=i?i.ID_Kegiatan:a||(s.find(d=>!S.idx.infKeg.has(d.ID_Kegiatan))||{}).ID_Kegiatan||"",n=UI.modal({title:i?"Ubah Catatan Infaq":"Catat Infaq Pengajian",body:`<form id="infForm" class="form-grid">
+        <label class="field"><span class="field-label">Sesi pengajian <span class="req">*</span></span><select class="select" name="ID_Kegiatan">${s.map(d=>{const c=S.idx.infKeg.get(d.ID_Kegiatan);return opt(d.ID_Kegiatan,`${D.short(d.Tanggal)} · ${d.Jenjang} · ${d.Nama_Kegiatan}${c&&(!i||c.ID_Infaq!==i.ID_Infaq)?" (sudah "+F.rpShort(c.Jumlah)+")":""}`,l)}).join("")}</select>
           <span class="field-help">Satu catatan per sesi. Memilih sesi yang sudah tercatat akan memperbarui nominalnya.</span></label>
-        <label class="field"><span class="field-label">Nominal masuk (IDR) <span class="req">*</span></span><div class="input-money"><span>Rp</span><input class="input" name="Jumlah" inputmode="numeric" placeholder="0" value="${i0 ? F.num(i0.Jumlah) : ''}"></div></label>
-        <label class="field"><span class="field-label">Keterangan / pos infaq</span><input class="input" name="Keterangan" maxlength="200" value="${attr(i0 ? i0.Keterangan : 'Infaq kaleng keliling')}"></label>
-        <div id="infErr" class="form-error" hidden></div></form>`,
-      foot: `<button class="btn btn-light" data-close>Batal</button><button class="btn btn-gold" id="infSave"><i class="bi bi-check2"></i> Simpan Infaq</button>`
-    });
-    const amt = $('[name=Jumlah]', m.el);
-    amt.addEventListener('input', () => { amt.value = amt.value.replace(/\D/g, '').replace(/\B(?=(\d{3})+(?!\d))/g, '.'); });
-    $('#infSave', m.el).onclick = () => {
-      const fd = Object.fromEntries(new FormData($('#infForm', m.el)).entries());
-      const n = Number(fd.Jumlah.replace(/\D/g, ''));
-      if (!fd.ID_Kegiatan || !n) { const e = $('#infErr', m.el); e.textContent = !fd.ID_Kegiatan ? 'Pilih sesi pengajian.' : 'Nominal harus lebih dari 0.'; e.hidden = false; return; }
-      m.close();
-      const ex = S.idx.infKeg.get(fd.ID_Kegiatan);
-      Pages.infaq.commit({ ID_Infaq: i0 ? i0.ID_Infaq : (ex ? ex.ID_Infaq : uid('INF')), ID_Kegiatan: fd.ID_Kegiatan, Jumlah: n, Keterangan: fd.Keterangan.trim() });
-    };
-  },
-  commit(rec) {
-    const k = S.idx.keg.get(rec.ID_Kegiatan);
-    const local = Object.assign({}, rec, { ID_Kelompok: k.ID_Kelompok, Tanggal: k.Tanggal, Dicatat_Oleh: S.user.Email });
-    const prev = S.d.infaq;
-    App.mutate({
-      apply: () => { S.d.infaq = prev.filter(i => i.ID_Kegiatan !== rec.ID_Kegiatan || i.ID_Infaq === rec.ID_Infaq); Store.upsert('infaq', local, 'ID_Infaq'); },
-      rollback: () => { S.d.infaq = prev; },
-      call: () => API.run('apiSaveInfaq', rec),
-      okMsg: `Infaq ${F.rp(rec.Jumlah)} tercatat.`,
-      onSaved: r => { r.Jumlah = Number(r.Jumlah); Store.upsert('infaq', r, 'ID_Infaq'); }
-    }).catch(() => {});
-  },
-  async remove(id) {
-    const i = S.d.infaq.find(x => x.ID_Infaq === id);
-    if (!(await UI.confirm(`Hapus catatan infaq <b>${F.rp(i.Jumlah)}</b> (${esc(id)})?`, { ok: 'Hapus', danger: true }))) return;
-    const prev = S.d.infaq;
-    App.mutate({ apply: () => { S.d.infaq = prev.filter(x => x.ID_Infaq !== id); }, rollback: () => { S.d.infaq = prev; }, call: () => API.run('apiDeleteInfaq', id), okMsg: 'Catatan infaq dihapus.' }).catch(() => {});
-  },
-  exportXlsx() {
-    const ym = S.ui.inf.bulan;
-    const rows = Stats.infMonth(ym).map(i => { const k = S.idx.keg.get(i.ID_Kegiatan) || {}; return { 'ID Infaq': i.ID_Infaq, 'Tanggal': i.Tanggal, 'Kegiatan': k.Nama_Kegiatan, 'Jenjang': k.Jenjang, 'Kelompok': Store.kelName(i.ID_Kelompok), 'Nominal (Rp)': i.Jumlah, 'Keterangan': i.Keterangan, 'Dicatat Oleh': i.Dicatat_Oleh }; });
-    Excel.export('Infaq_' + ym + '_' + Store.scopeLabel().replace(/\W+/g, '_'), [{ name: 'Infaq ' + ym, rows }]);
-  }
-};
-
-/* ───────────────────────── LAPORAN ───────────────────────── */
-Pages.laporan = {
-  render() {
-    const f = S.ui.lap, master = Store.allKel();
-    const jamOpts = Store.jamaahScope().filter(j => j.Jenjang !== 'Dewasa').sort((a, b) => a.Nama_Lengkap.localeCompare(b.Nama_Lengkap));
-    const held = Stats.held(Stats.kegMonth(f.bulan));
-    $('#page-laporan').innerHTML = pageHead('Keuangan & Laporan <i class="bi bi-chevron-right"></i> <b>Laporan & Rekap</b>', 'Pusat Laporan & Rekapitulasi',
-      'Statistik bergrafik dan dokumen resmi yang dibuat otomatis oleh Apps Script. PDF tersimpan di folder Drive "Laporan"; Excel dibuat langsung di perangkat.', '') + `
+        <label class="field"><span class="field-label">Nominal masuk (IDR) <span class="req">*</span></span><div class="input-money"><span>Rp</span><input class="input" name="Jumlah" inputmode="numeric" placeholder="0" value="${i?F.num(i.Jumlah):""}"></div></label>
+        <label class="field"><span class="field-label">Keterangan / pos infaq</span><input class="input" name="Keterangan" maxlength="200" value="${attr(i?i.Keterangan:"Infaq kaleng keliling")}"></label>
+        <div id="infErr" class="form-error" hidden></div></form>`,foot:'<button class="btn btn-light" data-close>Batal</button><button class="btn btn-gold" id="infSave"><i class="bi bi-check2"></i> Simpan Infaq</button>'}),o=$("[name=Jumlah]",n.el);o.addEventListener("input",()=>{o.value=o.value.replace(/\D/g,"").replace(/\B(?=(\d{3})+(?!\d))/g,".")}),$("#infSave",n.el).onclick=()=>{const d=Object.fromEntries(new FormData($("#infForm",n.el)).entries()),c=Number(d.Jumlah.replace(/\D/g,""));if(!d.ID_Kegiatan||!c){const p=$("#infErr",n.el);p.textContent=d.ID_Kegiatan?"Nominal harus lebih dari 0.":"Pilih sesi pengajian.",p.hidden=!1;return}n.close();const r=S.idx.infKeg.get(d.ID_Kegiatan);Pages.infaq.commit({ID_Infaq:i?i.ID_Infaq:r?r.ID_Infaq:uid("INF"),ID_Kegiatan:d.ID_Kegiatan,Jumlah:c,Keterangan:d.Keterangan.trim()})}},commit(e){const a=S.idx.keg.get(e.ID_Kegiatan),i=Object.assign({},e,{ID_Kelompok:a.ID_Kelompok,Tanggal:a.Tanggal,Dicatat_Oleh:S.user.Email}),t=S.d.infaq;App.mutate({apply:()=>{S.d.infaq=t.filter(s=>s.ID_Kegiatan!==e.ID_Kegiatan||s.ID_Infaq===e.ID_Infaq),Store.upsert("infaq",i,"ID_Infaq")},rollback:()=>{S.d.infaq=t},call:()=>API.run("apiSaveInfaq",e),okMsg:`Infaq ${F.rp(e.Jumlah)} tercatat.`,onSaved:s=>{s.Jumlah=Number(s.Jumlah),Store.upsert("infaq",s,"ID_Infaq")}}).catch(()=>{})},async remove(e){const a=S.d.infaq.find(t=>t.ID_Infaq===e);if(!await UI.confirm(`Hapus catatan infaq <b>${F.rp(a.Jumlah)}</b> (${esc(e)})?`,{ok:"Hapus",danger:!0}))return;const i=S.d.infaq;App.mutate({apply:()=>{S.d.infaq=i.filter(t=>t.ID_Infaq!==e)},rollback:()=>{S.d.infaq=i},call:()=>API.run("apiDeleteInfaq",e),okMsg:"Catatan infaq dihapus."}).catch(()=>{})},exportXlsx(){const e=S.ui.inf.bulan,a=Stats.infMonth(e).map(i=>{const t=S.idx.keg.get(i.ID_Kegiatan)||{};return{"ID Infaq":i.ID_Infaq,Tanggal:i.Tanggal,Kegiatan:t.Nama_Kegiatan,Jenjang:t.Jenjang,Kelompok:Store.kelName(i.ID_Kelompok),"Nominal (Rp)":i.Jumlah,Keterangan:i.Keterangan,"Dicatat Oleh":i.Dicatat_Oleh}});Excel.export("Infaq_"+e+"_"+Store.scopeLabel().replace(/\W+/g,"_"),[{name:"Infaq "+e,rows:a}])}},Pages.laporan={render(){const e=S.ui.lap,a=Store.allKel(),i=Store.jamaahScope().filter(d=>d.Jenjang!=="Dewasa").sort((d,c)=>d.Nama_Lengkap.localeCompare(c.Nama_Lengkap)),t=Stats.held(Stats.kegMonth(e.bulan));$("#page-laporan").innerHTML=pageHead('Keuangan & Laporan <i class="bi bi-chevron-right"></i> <b>Laporan & Rekap</b>',"Pusat Laporan & Rekapitulasi",'Statistik bergrafik dan dokumen resmi yang dibuat otomatis oleh Apps Script. PDF tersimpan di folder Drive "Laporan"; Excel dibuat langsung di perangkat.',"")+`
       <div class="card"><div class="toolbar">
-        <label class="field" style="flex:0 1 220px"><span class="field-label tiny muted">Periode</span><select class="select" onchange="S.ui.lap.bulan=this.value;Pages.laporan.render()">${monthOptions(f.bulan)}</select></label>
-        <label class="field" style="flex:0 1 200px"><span class="field-label tiny muted">Jenjang</span><select class="select" onchange="S.ui.lap.jenjang=this.value;Pages.laporan.render()">${opt('', 'Semua Jenjang', f.jenjang)}${Store.jj().map(j => opt(j, j, f.jenjang)).join('')}</select></label>
-        <div class="tiny muted" style="align-self:flex-end;padding-bottom:10px"><i class="bi bi-people"></i> ${esc(Store.scopeLabel())}${master ? ' · ubah lewat "Kelompok Aktif" di menu' : ''}</div>
+        <label class="field" style="flex:0 1 220px"><span class="field-label tiny muted">Periode</span><select class="select" onchange="S.ui.lap.bulan=this.value;Pages.laporan.render()">${monthOptions(e.bulan)}</select></label>
+        <label class="field" style="flex:0 1 200px"><span class="field-label tiny muted">Jenjang</span><select class="select" onchange="S.ui.lap.jenjang=this.value;Pages.laporan.render()">${opt("","Semua Jenjang",e.jenjang)}${Store.jj().map(d=>opt(d,d,e.jenjang)).join("")}</select></label>
+        <div class="tiny muted" style="align-self:flex-end;padding-bottom:10px"><i class="bi bi-people"></i> ${esc(Store.scopeLabel())}${a?' · ubah lewat "Kelompok Aktif" di menu':""}</div>
       </div></div>
       <div class="grid-2 section-gap">
-        <div class="card"><div class="card-head"><div><div class="card-title">Kehadiran per Jenjang</div><div class="card-sub">${esc(D.monthLabel(f.bulan))} · H / I / S / A</div></div></div><div class="chart-box"><canvas id="chLapAtt" role="img" aria-label="Kehadiran per jenjang"></canvas></div></div>
+        <div class="card"><div class="card-head"><div><div class="card-title">Kehadiran per Jenjang</div><div class="card-sub">${esc(D.monthLabel(e.bulan))} · H / I / S / A</div></div></div><div class="chart-box"><canvas id="chLapAtt" role="img" aria-label="Kehadiran per jenjang"></canvas></div></div>
         <div class="card"><div class="card-head"><div><div class="card-title">Progres Target per Jenjang</div><div class="card-sub">Persentase indikator tercapai saat ini</div></div></div><div class="chart-box"><canvas id="chLapCap" role="img" aria-label="Capaian per jenjang"></canvas></div></div>
       </div>
       <div class="grid-3 section-gap">
         <div class="card rep-card"><div class="rep-icon red"><i class="bi bi-file-earmark-pdf"></i></div><div class="card-title">Rekap Absensi Bulanan</div>
-          <p class="muted small">Ringkasan H/I/S/A setiap sesi ${esc(D.monthLabel(f.bulan))}${f.jenjang ? ' · ' + esc(f.jenjang) : ''} (${held.length} sesi), lengkap dengan kolom tanda tangan.</p>
+          <p class="muted small">Ringkasan H/I/S/A setiap sesi ${esc(D.monthLabel(e.bulan))}${e.jenjang?" · "+esc(e.jenjang):""} (${t.length} sesi), lengkap dengan kolom tanda tangan.</p>
           <div class="row mt-2"><button class="btn btn-primary btn-sm grow" onclick="Pages.laporan.pdf('absensi',{bulan:S.ui.lap.bulan,Jenjang:S.ui.lap.jenjang,ID_Kelompok:Pages.laporan.kel()},this)"><i class="bi bi-printer"></i> Pratinjau PDF</button><button class="btn btn-light btn-sm" onclick="Pages.laporan.absXlsx()"><i class="bi bi-file-earmark-excel"></i> Excel</button></div></div>
         <div class="card rep-card"><div class="rep-icon green"><i class="bi bi-award"></i></div><div class="card-title">Rapor Capaian Jamaah</div>
           <p class="muted small">Rapor per jamaah: status setiap target, catatan pengajar, dan persentase kehadiran.</p>
-          <select class="select" id="lapJam" aria-label="Pilih jamaah">${jamOpts.map(j => opt(j.ID_Jamaah, `${j.Nama_Lengkap} · ${j.Jenjang}`, f.jamaah)).join('')}</select>
-          <button class="btn btn-primary btn-sm" onclick="S.ui.lap.jamaah=$('#lapJam').value;Pages.laporan.pdf('rapor',{ID_Jamaah:$('#lapJam').value},this)" ${jamOpts.length ? '' : 'disabled'}><i class="bi bi-printer"></i> Cetak Rapor PDF</button></div>
+          <select class="select" id="lapJam" aria-label="Pilih jamaah">${i.map(d=>opt(d.ID_Jamaah,`${d.Nama_Lengkap} · ${d.Jenjang}`,e.jamaah)).join("")}</select>
+          <button class="btn btn-primary btn-sm" onclick="S.ui.lap.jamaah=$('#lapJam').value;Pages.laporan.pdf('rapor',{ID_Jamaah:$('#lapJam').value},this)" ${i.length?"":"disabled"}><i class="bi bi-printer"></i> Cetak Rapor PDF</button></div>
         <div class="card rep-card"><div class="rep-icon gold"><i class="bi bi-cash-coin"></i></div><div class="card-title">Rekap Infaq Bulanan</div>
-          <p class="muted small">Total infaq ${esc(D.monthLabel(f.bulan))}: <b>${F.rp(sum(Stats.infMonth(f.bulan), i => i.Jumlah))}</b>${master ? ', termasuk ringkasan per kelompok' : ''}.</p>
+          <p class="muted small">Total infaq ${esc(D.monthLabel(e.bulan))}: <b>${F.rp(sum(Stats.infMonth(e.bulan),d=>d.Jumlah))}</b>${a?", termasuk ringkasan per kelompok":""}.</p>
           <div class="row mt-2"><button class="btn btn-primary btn-sm grow" onclick="Pages.laporan.pdf('infaq',{bulan:S.ui.lap.bulan,ID_Kelompok:Pages.laporan.kel()},this)"><i class="bi bi-printer"></i> Pratinjau PDF</button><button class="btn btn-light btn-sm" onclick="S.ui.inf.bulan=S.ui.lap.bulan;Pages.infaq.exportXlsx()"><i class="bi bi-file-earmark-excel"></i> Excel</button></div></div>
       </div>
       <div class="grid-2 section-gap">
         <div class="card rep-card"><div class="rep-icon green"><i class="bi bi-table"></i></div><div class="card-title">Ekspor Database Jamaah</div><p class="muted small">Seluruh data jamaah ${esc(Store.scopeLabel())} beserta persentase kehadiran.</p>
           <button class="btn btn-light btn-sm" onclick="S.ui.jm={q:'',jenjang:'ALL',kelas:'ALL',dapukan:'ALL',status:'ALL',jk:'ALL',page:1,per:10};Pages.jamaah.exportXlsx()"><i class="bi bi-download"></i> Unduh Excel</button></div>
         <div class="card"><div class="card-head"><div class="card-title"><i class="bi bi-shield-check"></i> Log Aktivitas</div><span class="badge b-outline">${S.d.log.length} terbaru</span></div>
-          <div style="max-height:300px;overflow:auto"><ul class="timeline">${S.d.log.slice(0, 25).map(l => `<li><b>${esc((S.d.pengguna.find(p => p.Email === l.Pengguna) || {}).Nama || l.Pengguna)}</b> · ${esc(Pages.dashboard.aksi(l.Aksi))}<br><span class="muted">${esc(l.Keterangan)}</span><div class="t">${esc(l.Waktu)}</div></li>`).join('') || '<p class="muted">Belum ada aktivitas.</p>'}</ul></div></div>
-      </div>`;
-    const kegs = held.filter(k => !f.jenjang || k.Jenjang === f.jenjang);
-    const labels = Store.jj().filter(j => !f.jenjang || j === f.jenjang);
-    const by = labels.map(j => Stats.att(kegs.filter(k => k.Jenjang === j)));
-    Charts.make('chLapAtt', {
-      type: 'bar',
-      data: { labels, datasets: [['H', 'Hadir', Charts.css('--primary')], ['I', 'Izin', '#8A6A00'], ['S', 'Sakit', Charts.css('--gold')], ['A', 'Alpa', Charts.css('--bad')]].map(([s, l, c]) => ({ label: l, data: by.map(b => b[s]), backgroundColor: c, borderRadius: 4, maxBarThickness: 38 })) },
-      options: { scales: { x: { stacked: true, grid: { display: false } }, y: { stacked: true } }, plugins: { legend: { display: true, position: 'bottom', labels: { boxWidth: 10, usePointStyle: true } } } }
-    });
-    const cap = JENJANG_TARGET.map(j => Stats.jenjangCapaian(j).pct);
-    Charts.make('chLapCap', {
-      type: 'bar', data: { labels: JENJANG_TARGET, datasets: [{ data: cap, backgroundColor: JENJANG_TARGET.map(j => JJ_COLOR[j]), borderRadius: 8, maxBarThickness: 30 }] },
-      options: { indexAxis: 'y', scales: { x: { max: 100, ticks: { callback: v => v + '%' } }, y: { grid: { display: false } } }, plugins: { tooltip: { callbacks: { label: c => ' ' + F.pct(c.parsed.x) + ' tercapai' } } } }
-    });
-  },
-  kel() { const k = Store.scopeKel(); return k === 'ALL' ? '' : k; },
-  async pdf(type, params, btn) {
-    UI.busy(btn, true, 'Membuat PDF…');
-    try { const res = await API.run('apiGenerateReport', type, params); UI.pdf(res); }
-    catch (e) { UI.toast(e.message, 'bad'); }
-    finally { UI.busy(btn, false); }
-  },
-  absXlsx() {
-    const f = S.ui.lap;
-    const kegs = Stats.kegMonth(f.bulan).filter(k => !f.jenjang || k.Jenjang === f.jenjang).sort((a, b) => a.Tanggal.localeCompare(b.Tanggal));
-    const ring = kegs.map(k => { const a = Stats.att([k]); return { 'Tanggal': k.Tanggal, 'Waktu': k.Waktu_Mulai + '-' + k.Waktu_Selesai, 'Kegiatan': k.Nama_Kegiatan, 'Jenjang': k.Jenjang, 'Kelompok': Store.kelName(k.ID_Kelompok), 'Hadir': a.H, 'Izin': a.I, 'Sakit': a.S, 'Alpa': a.A, '% Hadir': a.pct, 'Status': k.Status_Absensi }; });
-    const detail = [];
-    kegs.forEach(k => (S.idx.abs.get(k.ID_Kegiatan) || new Map()).forEach((v, jid) => { const j = S.idx.jam.get(jid) || {}; detail.push({ 'Tanggal': k.Tanggal, 'Kegiatan': k.Nama_Kegiatan, 'ID Jamaah': jid, 'Nama': j.Nama_Lengkap, 'Jenjang': k.Jenjang, 'Status': ST_LABEL[v.s], 'Catatan': v.c }); }));
-    Excel.export('Absensi_' + f.bulan + '_' + Store.scopeLabel().replace(/\W+/g, '_'), [{ name: 'Ringkasan Sesi', rows: ring }, { name: 'Detail Kehadiran', rows: detail }]);
-  }
-};
-
-/* ───────────────────────── PENGGUNA (Master) ───────────────────────── */
-/* ───────────────────────── JADWAL KHOTBAH JUM'AT ───────────────────────── */
-const nextFriday = (from) => { const d = D.parse(from || D.today()); const add = (5 - d.getDay() + 7) % 7; d.setDate(d.getDate() + add); return D.iso(d); };
-Pages.jumat = {
-  list() {
-    const f = S.ui.jmt, t = D.today();
-    return S.d.jumat.filter(x => Store.inScope(x) && (f.kel === 'ALL' || x.ID_Kelompok === f.kel) &&
-      (f.per === 'next' ? x.Tanggal >= t : f.per === 'past' ? x.Tanggal < t : x.Tanggal.slice(0, 7) === f.per))
-      .sort((a, b) => f.per === 'past' ? (b.Tanggal + b.Waktu).localeCompare(a.Tanggal + a.Waktu) : (a.Tanggal + a.Waktu).localeCompare(b.Tanggal + b.Waktu));
-  },
-  render() {
-    const f = S.ui.jmt, rows = Pages.jumat.list(), can = Store.canJumat(), t = D.today();
-    const months = D.months(D.ym(new Date()), 6).reverse().concat(D.months(D.ym(new Date(Date.now() + 62 * 864e5)), 2).reverse()).filter((x, i, a) => a.indexOf(x) === i).sort().reverse();
-    const nf = nextFriday(t), nx = S.d.jumat.filter(x => Store.inScope(x) && x.Tanggal >= t).sort((a, b) => (a.Tanggal + a.Waktu).localeCompare(b.Tanggal + b.Waktu));
-    const card = x => { const today = x.Tanggal === t; return `<div class="card jmt-card ${x.Tanggal < t ? 'past' : ''}">
-        <div class="row"><div class="jmt-date"><b>${D.parse(x.Tanggal).getDate()}</b><small>${esc(BULAN[D.parse(x.Tanggal).getMonth()].slice(0, 3))}</small></div>
-          <div class="grow"><div class="cell-strong">${esc(D.dayLong(x.Tanggal))} ${today ? '<span class="badge b-ok">Hari ini</span>' : ''}</div><div class="tiny muted"><i class="bi bi-clock"></i> ${esc(x.Waktu)} WIB · <i class="bi bi-geo-alt"></i> ${esc(x.Tempat || Store.kelName(x.ID_Kelompok))}${Store.allKel() ? ' · ' + esc(Store.kelName(x.ID_Kelompok)) : ''}</div></div>
-          <button class="icon-btn sm" aria-label="Kirim jadwal Jum'at ini via WhatsApp" title="Kirim via WA" onclick="Pages.jumat.wa(['${x.ID_Jumat}'])"><i class="bi bi-whatsapp" style="color:#25D366"></i></button>
-          ${can ? `<button class="icon-btn sm" aria-label="Ubah jadwal" onclick="Pages.jumat.form('${x.ID_Jumat}')"><i class="bi bi-pencil"></i></button><button class="icon-btn sm" aria-label="Hapus jadwal" onclick="Pages.jumat.remove('${x.ID_Jumat}')"><i class="bi bi-trash3" style="color:var(--bad)"></i></button>` : ''}</div>
-        <div class="jmt-roles"><div><small><i class="bi bi-mic"></i> Khotib</small><b>${esc(x.Khotib)}</b></div><div><small><i class="bi bi-person-standing"></i> Imam</small><b>${esc(x.Imam)}</b></div><div><small><i class="bi bi-megaphone"></i> Muadzin</small><b>${esc(x.Muadzin)}</b></div></div>
-        ${x.Keterangan ? `<div class="tiny muted mt-2"><i class="bi bi-info-circle"></i> ${esc(x.Keterangan)}</div>` : ''}
-        ${x.Tanggal <= t ? `<div class="jmt-infaq mt-2"><i class="bi bi-cash-coin"></i><div class="grow"><small>Infaq Jum'atan</small><b>${x.Infaq === '' || x.Infaq === undefined || x.Infaq === null ? '<span class="muted">Belum dicatat</span>' : esc(F.rp(x.Infaq))}</b></div>
-          ${Store.canInfaqJumat() ? `<button class="btn btn-soft btn-sm" onclick="Pages.jumat.infaq('${x.ID_Jumat}')"><i class="bi bi-pencil-square"></i> ${x.Infaq === '' || x.Infaq === undefined || x.Infaq === null ? 'Catat' : 'Ubah'}</button>` : ''}</div>` : ''}</div>`; };
-    const ymNow = D.ym(new Date()), infBln = S.d.jumat.filter(x => Store.inScope(x) && (f.kel === 'ALL' || x.ID_Kelompok === f.kel) && x.Tanggal.slice(0, 7) === ymNow && x.Infaq !== '' && x.Infaq !== undefined && x.Infaq !== null);
-    $('#page-jumat').innerHTML = pageHead('Pembinaan <i class="bi bi-chevron-right"></i> <b>Jadwal Jum\'at</b>', "Jadwal Khotbah Jum'at",
-      'Petugas Jum\'at per kelompok: khotib, imam salat, muadzin & waktu — bisa langsung dikirim via WhatsApp.',
-      `<button class="btn btn-light" onclick="Pages.jumat.wa()"><i class="bi bi-whatsapp" style="color:#25D366"></i> Kirim via WA</button>${can ? `<button class="btn btn-primary" onclick="Pages.jumat.form()"><i class="bi bi-plus-lg"></i> Tambah Jadwal</button>` : ''}`) + `
+          <div style="max-height:300px;overflow:auto"><ul class="timeline">${S.d.log.slice(0,25).map(d=>`<li><b>${esc((S.d.pengguna.find(c=>c.Email===d.Pengguna)||{}).Nama||d.Pengguna)}</b> · ${esc(Pages.dashboard.aksi(d.Aksi))}<br><span class="muted">${esc(d.Keterangan)}</span><div class="t">${esc(d.Waktu)}</div></li>`).join("")||'<p class="muted">Belum ada aktivitas.</p>'}</ul></div></div>
+      </div>`;const s=t.filter(d=>!e.jenjang||d.Jenjang===e.jenjang),l=Store.jj().filter(d=>!e.jenjang||d===e.jenjang),n=l.map(d=>Stats.att(s.filter(c=>c.Jenjang===d)));Charts.make("chLapAtt",{type:"bar",data:{labels:l,datasets:[["H","Hadir",Charts.css("--primary")],["I","Izin","#8A6A00"],["S","Sakit",Charts.css("--gold")],["A","Alpa",Charts.css("--bad")]].map(([d,c,r])=>({label:c,data:n.map(p=>p[d]),backgroundColor:r,borderRadius:4,maxBarThickness:38}))},options:{scales:{x:{stacked:!0,grid:{display:!1}},y:{stacked:!0}},plugins:{legend:{display:!0,position:"bottom",labels:{boxWidth:10,usePointStyle:!0}}}}});const o=JENJANG_TARGET.map(d=>Stats.jenjangCapaian(d).pct);Charts.make("chLapCap",{type:"bar",data:{labels:JENJANG_TARGET,datasets:[{data:o,backgroundColor:JENJANG_TARGET.map(d=>JJ_COLOR[d]),borderRadius:8,maxBarThickness:30}]},options:{indexAxis:"y",scales:{x:{max:100,ticks:{callback:d=>d+"%"}},y:{grid:{display:!1}}},plugins:{tooltip:{callbacks:{label:d=>" "+F.pct(d.parsed.x)+" tercapai"}}}}})},kel(){const e=Store.scopeKel();return e==="ALL"?"":e},async pdf(e,a,i){UI.busy(i,!0,"Membuat PDF…");try{const t=await API.run("apiGenerateReport",e,a);UI.pdf(t)}catch(t){UI.toast(t.message,"bad")}finally{UI.busy(i,!1)}},absXlsx(){const e=S.ui.lap,a=Stats.kegMonth(e.bulan).filter(s=>!e.jenjang||s.Jenjang===e.jenjang).sort((s,l)=>s.Tanggal.localeCompare(l.Tanggal)),i=a.map(s=>{const l=Stats.att([s]);return{Tanggal:s.Tanggal,Waktu:s.Waktu_Mulai+"-"+s.Waktu_Selesai,Kegiatan:s.Nama_Kegiatan,Jenjang:s.Jenjang,Kelompok:Store.kelName(s.ID_Kelompok),Hadir:l.H,Izin:l.I,Sakit:l.S,Alpa:l.A,"% Hadir":l.pct,Status:s.Status_Absensi}}),t=[];a.forEach(s=>(S.idx.abs.get(s.ID_Kegiatan)||new Map).forEach((l,n)=>{const o=S.idx.jam.get(n)||{};t.push({Tanggal:s.Tanggal,Kegiatan:s.Nama_Kegiatan,"ID Jamaah":n,Nama:o.Nama_Lengkap,Jenjang:s.Jenjang,Status:ST_LABEL[l.s],Catatan:l.c})})),Excel.export("Absensi_"+e.bulan+"_"+Store.scopeLabel().replace(/\W+/g,"_"),[{name:"Ringkasan Sesi",rows:i},{name:"Detail Kehadiran",rows:t}])}};const nextFriday=e=>{const a=D.parse(e||D.today()),i=(5-a.getDay()+7)%7;return a.setDate(a.getDate()+i),D.iso(a)};Pages.jumat={list(){const e=S.ui.jmt,a=D.today();return S.d.jumat.filter(i=>Store.inScope(i)&&(e.kel==="ALL"||i.ID_Kelompok===e.kel)&&(e.per==="next"?i.Tanggal>=a:e.per==="past"?i.Tanggal<a:i.Tanggal.slice(0,7)===e.per)).sort((i,t)=>e.per==="past"?(t.Tanggal+t.Waktu).localeCompare(i.Tanggal+i.Waktu):(i.Tanggal+i.Waktu).localeCompare(t.Tanggal+t.Waktu))},render(){const e=S.ui.jmt,a=Pages.jumat.list(),i=Store.canJumat(),t=D.today(),s=D.months(D.ym(new Date),6).reverse().concat(D.months(D.ym(new Date(Date.now()+62*864e5)),2).reverse()).filter((r,p,m)=>m.indexOf(r)===p).sort().reverse(),l=nextFriday(t),n=S.d.jumat.filter(r=>Store.inScope(r)&&r.Tanggal>=t).sort((r,p)=>(r.Tanggal+r.Waktu).localeCompare(p.Tanggal+p.Waktu)),o=r=>{const p=r.Tanggal===t;return`<div class="card jmt-card ${r.Tanggal<t?"past":""}">
+        <div class="row"><div class="jmt-date"><b>${D.parse(r.Tanggal).getDate()}</b><small>${esc(BULAN[D.parse(r.Tanggal).getMonth()].slice(0,3))}</small></div>
+          <div class="grow"><div class="cell-strong">${esc(D.dayLong(r.Tanggal))} ${p?'<span class="badge b-ok">Hari ini</span>':""}</div><div class="tiny muted"><i class="bi bi-clock"></i> ${esc(r.Waktu)} WIB · <i class="bi bi-geo-alt"></i> ${esc(r.Tempat||Store.kelName(r.ID_Kelompok))}${Store.allKel()?" · "+esc(Store.kelName(r.ID_Kelompok)):""}</div></div>
+          <button class="icon-btn sm" aria-label="Kirim jadwal Jum'at ini via WhatsApp" title="Kirim via WA" onclick="Pages.jumat.wa(['${r.ID_Jumat}'])"><i class="bi bi-whatsapp" style="color:#25D366"></i></button>
+          ${i?`<button class="icon-btn sm" aria-label="Ubah jadwal" onclick="Pages.jumat.form('${r.ID_Jumat}')"><i class="bi bi-pencil"></i></button><button class="icon-btn sm" aria-label="Hapus jadwal" onclick="Pages.jumat.remove('${r.ID_Jumat}')"><i class="bi bi-trash3" style="color:var(--bad)"></i></button>`:""}</div>
+        <div class="jmt-roles"><div><small><i class="bi bi-mic"></i> Khotib</small><b>${esc(r.Khotib)}</b></div><div><small><i class="bi bi-person-standing"></i> Imam</small><b>${esc(r.Imam)}</b></div><div><small><i class="bi bi-megaphone"></i> Muadzin</small><b>${esc(r.Muadzin)}</b></div></div>
+        ${r.Keterangan?`<div class="tiny muted mt-2"><i class="bi bi-info-circle"></i> ${esc(r.Keterangan)}</div>`:""}
+        ${r.Tanggal<=t?`<div class="jmt-infaq mt-2"><i class="bi bi-cash-coin"></i><div class="grow"><small>Infaq Jum'atan</small><b>${r.Infaq===""||r.Infaq===void 0||r.Infaq===null?'<span class="muted">Belum dicatat</span>':esc(F.rp(r.Infaq))}</b></div>
+          ${Store.canInfaqJumat()?`<button class="btn btn-soft btn-sm" onclick="Pages.jumat.infaq('${r.ID_Jumat}')"><i class="bi bi-pencil-square"></i> ${r.Infaq===""||r.Infaq===void 0||r.Infaq===null?"Catat":"Ubah"}</button>`:""}</div>`:""}</div>`},d=D.ym(new Date),c=S.d.jumat.filter(r=>Store.inScope(r)&&(e.kel==="ALL"||r.ID_Kelompok===e.kel)&&r.Tanggal.slice(0,7)===d&&r.Infaq!==""&&r.Infaq!==void 0&&r.Infaq!==null);$("#page-jumat").innerHTML=pageHead(`Pembinaan <i class="bi bi-chevron-right"></i> <b>Jadwal Jum'at</b>`,"Jadwal Khotbah Jum'at","Petugas Jum'at per kelompok: khotib, imam salat, muadzin & waktu — bisa langsung dikirim via WhatsApp.",`<button class="btn btn-light" onclick="Pages.jumat.wa()"><i class="bi bi-whatsapp" style="color:#25D366"></i> Kirim via WA</button>${i?'<button class="btn btn-primary" onclick="Pages.jumat.form()"><i class="bi bi-plus-lg"></i> Tambah Jadwal</button>':""}`)+`
       <div class="grid-3 section-gap">
-        <div class="card kpi compact"><div class="kpi-label">Jum'at Terdekat</div><div class="kpi-icon"><i class="bi bi-moon-stars"></i></div><div class="kpi-value" style="font-size:20px">${esc(D.dayLong(nf).replace(/^Jumat, /, ''))}</div><div class="kpi-foot"><span>${nx.filter(x => x.Tanggal === nf).length ? nx.filter(x => x.Tanggal === nf).length + ' jadwal terisi' : '<span style="color:var(--warn-text)">Belum ada petugas</span>'}</span></div></div>
-        <div class="card kpi compact"><div class="kpi-label">Jadwal Mendatang</div><div class="kpi-icon gold"><i class="bi bi-calendar-week"></i></div><div class="kpi-value">${nx.length}</div><div class="kpi-foot"><span>${nx.length ? 's.d. ' + esc(D.short(nx[nx.length - 1].Tanggal)) : 'Belum ada'}</span></div></div>
-        <div class="card kpi compact"><div class="kpi-label">Infaq Jum'at ${esc(D.monthLabel(ymNow))}</div><div class="kpi-icon"><i class="bi bi-cash-coin"></i></div><div class="kpi-value" style="font-size:22px">${esc(F.rp(infBln.reduce((a, x) => a + (Number(x.Infaq) || 0), 0)))}</div><div class="kpi-foot"><span>${infBln.length} Jum'at tercatat</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Jum'at Terdekat</div><div class="kpi-icon"><i class="bi bi-moon-stars"></i></div><div class="kpi-value" style="font-size:20px">${esc(D.dayLong(l).replace(/^Jumat, /,""))}</div><div class="kpi-foot"><span>${n.filter(r=>r.Tanggal===l).length?n.filter(r=>r.Tanggal===l).length+" jadwal terisi":'<span style="color:var(--warn-text)">Belum ada petugas</span>'}</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Jadwal Mendatang</div><div class="kpi-icon gold"><i class="bi bi-calendar-week"></i></div><div class="kpi-value">${n.length}</div><div class="kpi-foot"><span>${n.length?"s.d. "+esc(D.short(n[n.length-1].Tanggal)):"Belum ada"}</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Infaq Jum'at ${esc(D.monthLabel(d))}</div><div class="kpi-icon"><i class="bi bi-cash-coin"></i></div><div class="kpi-value" style="font-size:22px">${esc(F.rp(c.reduce((r,p)=>r+(Number(p.Infaq)||0),0)))}</div><div class="kpi-foot"><span>${c.length} Jum'at tercatat</span></div></div>
       </div>
       <div class="card section-gap"><div class="toolbar">
-        <select class="select" aria-label="Periode" onchange="S.ui.jmt.per=this.value;Pages.jumat.render()">${opt('next', 'Mendatang', f.per)}${opt('past', 'Sudah lewat', f.per)}<optgroup label="Per bulan">${months.map(m => opt(m, D.monthLabel(m), f.per)).join('')}</optgroup></select>
-        ${Store.allKel() ? `<select class="select" aria-label="Kelompok" onchange="S.ui.jmt.kel=this.value;Pages.jumat.render()">${opt('ALL', 'Semua Kelompok', f.kel)}${S.d.kelompok.map(k => opt(k.ID_Kelompok, k.Nama_Kelompok, f.kel)).join('')}</select>` : ''}
-        <span class="tiny muted">${rows.length} jadwal</span></div></div>
-      ${rows.length ? `<div class="jmt-grid section-gap">${rows.map(card).join('')}</div>` : `<div class="card section-gap">${emptyState('bi-moon-stars', f.per === 'next' ? "Belum ada jadwal Jum'at mendatang." : 'Tidak ada jadwal pada periode ini.')}${can && f.per === 'next' ? `<div class="center mt-3"><button class="btn btn-primary" onclick="Pages.jumat.form()"><i class="bi bi-plus-lg"></i> Tambah Jadwal Jum'at</button></div>` : ''}</div>`}`;
-  },
-  form(id) {
-    const x0 = id ? S.d.jumat.find(x => x.ID_Jumat === id) : null;
-    const all = Store.allKel();
-    const kel0 = x0 ? x0.ID_Kelompok : (Store.scopeKel() !== 'ALL' ? Store.scopeKel() : (S.d.kelompok[0] || {}).ID_Kelompok);
-    const last = S.d.jumat.filter(x => x.ID_Kelompok === kel0).sort((a, b) => b.Tanggal.localeCompare(a.Tanggal))[0];
-    const names = [...new Set(S.d.jumat.flatMap(x => [x.Khotib, x.Imam, x.Muadzin]).filter(Boolean))].sort();
-    const m = UI.modal({ title: (x0 ? 'Ubah' : 'Tambah') + " Jadwal Jum'at", size: 'md',
-      body: `<form id="jmtForm" class="form-grid two" novalidate><datalist id="jmtNames">${names.map(n => `<option value="${attr(n)}">`).join('')}</datalist>
-        ${all && !x0 ? `<label class="field span-2"><span class="field-label">Kelompok <span class="req">*</span></span><select class="select" name="ID_Kelompok">${kelOptions(kel0)}</select></label>` : `<label class="field span-2"><span class="field-label">Kelompok</span><input class="input" readonly value="${attr(Store.kelName(kel0))}"></label>`}
-        <label class="field"><span class="field-label">Tanggal (Jumat) <span class="req">*</span></span><input class="input" type="date" name="Tanggal" value="${attr(x0 ? x0.Tanggal : nextFriday())}"><span class="field-help" id="jmtHari"></span></label>
-        <label class="field"><span class="field-label">Waktu <span class="req">*</span></span><input class="input" type="time" name="Waktu" value="${attr(x0 ? x0.Waktu : (last ? last.Waktu : '11:45'))}"><span class="field-help">Jam azan / mulai khotbah</span></label>
-        <label class="field span-2"><span class="field-label">Tempat / masjid</span><input class="input" name="Tempat" maxlength="120" placeholder="mis. Masjid Al-Ikhlas" value="${attr(x0 ? x0.Tempat : (last ? last.Tempat : ''))}"></label>
-        <label class="field span-2"><span class="field-label"><i class="bi bi-mic"></i> Khotib <span class="req">*</span></span><input class="input" name="Khotib" list="jmtNames" maxlength="100" value="${attr(x0 ? x0.Khotib : '')}"></label>
-        <label class="field"><span class="field-label"><i class="bi bi-person-standing"></i> Imam salat <span class="req">*</span></span><input class="input" name="Imam" list="jmtNames" maxlength="100" value="${attr(x0 ? x0.Imam : '')}">
-          <label class="check-row" style="min-height:32px"><input type="checkbox" id="jmtSama" ${x0 && x0.Imam === x0.Khotib ? 'checked' : ''}> <span class="small">Sama dengan khotib</span></label></label>
-        <label class="field"><span class="field-label"><i class="bi bi-megaphone"></i> Muadzin <span class="req">*</span></span><input class="input" name="Muadzin" list="jmtNames" maxlength="100" value="${attr(x0 ? x0.Muadzin : '')}"></label>
-        <label class="field span-2"><span class="field-label">Keterangan</span><input class="input" name="Keterangan" maxlength="300" placeholder="opsional, mis. tema khotbah" value="${attr(x0 ? x0.Keterangan : '')}"></label>
-        <div id="jmtErr" class="form-error span-2" hidden></div></form>`,
-      foot: `<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="jmtSave"><i class="bi bi-check-lg"></i> Simpan</button>` });
-    const form = $('#jmtForm', m.el);
-    const hari = () => { const v = form.Tanggal.value, ok = v && D.parse(v).getDay() === 5; $('#jmtHari', m.el).innerHTML = !v ? '' : ok ? esc(D.dayLong(v)) : `<span style="color:var(--bad)">${esc(D.dayLong(v))} — bukan hari Jumat</span>`; };
-    form.Tanggal.addEventListener('input', hari); hari();
-    const sama = () => { if ($('#jmtSama', m.el).checked) { form.Imam.value = form.Khotib.value; form.Imam.readOnly = true; } else form.Imam.readOnly = false; };
-    $('#jmtSama', m.el).onchange = sama; form.Khotib.addEventListener('input', sama); sama();
-    $('#jmtSave', m.el).onclick = () => {
-      sama();
-      const fd = Object.fromEntries(new FormData(form).entries()), e = $('#jmtErr', m.el);
-      const bad = !fd.Tanggal ? 'Tanggal wajib diisi.' : D.parse(fd.Tanggal).getDay() !== 5 ? 'Tanggal harus hari Jumat.' : !fd.Waktu ? 'Waktu wajib diisi.'
-        : !fd.Khotib.trim() || !fd.Imam.trim() || !fd.Muadzin.trim() ? 'Khotib, imam, dan muadzin wajib diisi.' : '';
-      if (bad) { e.textContent = bad; e.hidden = false; return; }
-      const rec = { ID_Jumat: x0 ? x0.ID_Jumat : uid('JMT'), ID_Kelompok: x0 ? x0.ID_Kelompok : (all ? fd.ID_Kelompok : Store.myKel()), Tanggal: fd.Tanggal, Waktu: fd.Waktu,
-        Tempat: fd.Tempat.trim(), Khotib: fd.Khotib.trim(), Imam: fd.Imam.trim(), Muadzin: fd.Muadzin.trim(), Keterangan: fd.Keterangan.trim() };
-      const prev = S.d.jumat.slice();
-      m.close();
-      App.mutate({
-        apply: () => { S.d.jumat = S.d.jumat.filter(x => x.ID_Jumat !== rec.ID_Jumat).concat([rec]); },
-        rollback: () => { S.d.jumat = prev; },
-        call: () => API.run('apiSaveJumat', rec),
-        onSaved: r => { S.d.jumat = S.d.jumat.filter(x => x.ID_Jumat !== rec.ID_Jumat).concat([r]); },
-        okMsg: "Jadwal Jum'at " + D.short(rec.Tanggal) + ' disimpan.'
-      }).catch(() => {});
-    };
-  },
-  /** Catat infaq Jum'atan (Penerobos Kelompok / Admin Kelompok). */
-  infaq(id) {
-    const x = S.d.jumat.find(r => r.ID_Jumat === id); if (!x) return;
-    const ada = x.Infaq !== '' && x.Infaq !== undefined && x.Infaq !== null;
-    const m = UI.modal({ title: "Infaq Jum'atan", size: 'sm',
-      body: `<div class="muted small mb-3">${esc(D.dayLong(x.Tanggal))} · ${esc(x.Tempat || Store.kelName(x.ID_Kelompok))}</div>
-        <label class="field"><span class="field-label">Jumlah infaq (IDR) <span class="req">*</span></span><div class="input-money"><span>Rp</span><input class="input" id="jiAmt" inputmode="numeric" placeholder="0" value="${ada ? F.num(x.Infaq) : ''}" oninput="this.value=this.value.replace(/[^\\d]/g,'').replace(/\\B(?=(\\d{3})+(?!\\d))/g,'.')"></div></label>
-        <div id="jiErr" class="form-error mt-2" hidden></div>`,
-      foot: `${ada ? '<button class="btn btn-light" id="jiDel" style="margin-right:auto"><i class="bi bi-trash3"></i> Hapus</button>' : ''}<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="jiSave"><i class="bi bi-check-lg"></i> Simpan</button>` });
-    setTimeout(() => { const i = $('#jiAmt', m.el); if (i) i.focus(); }, 50);
-    const save = val => {
-      const prev = { Infaq: x.Infaq, Infaq_Oleh: x.Infaq_Oleh };
-      m.close();
-      App.mutate({
-        apply: () => { x.Infaq = val; },
-        rollback: () => { Object.assign(x, prev); },
-        call: () => API.run('apiSaveInfaqJumat', id, val),
-        onSaved: r => { Object.assign(x, r, { Infaq: r.Infaq === '' ? '' : Number(r.Infaq) || 0 }); },
-        okMsg: val === '' ? "Catatan infaq Jum'at dihapus." : "Infaq Jum'at " + D.short(x.Tanggal) + ' tersimpan: ' + F.rp(val) + '.'
-      }).catch(() => {});
-    };
-    $('#jiSave', m.el).onclick = () => {
-      const v = $('#jiAmt', m.el).value.replace(/[^\d]/g, '');
-      if (!v) { const e = $('#jiErr', m.el); e.textContent = 'Isi jumlah infaq (boleh 0).'; e.hidden = false; return; }
-      save(Number(v));
-    };
-    const del = $('#jiDel', m.el); if (del) del.onclick = () => save('');
-  },
-  remove(id) {
-    const x = S.d.jumat.find(r => r.ID_Jumat === id); if (!x) return;
-    UI.confirm(`Hapus jadwal Jum'at <b>${esc(D.dayLong(x.Tanggal))}</b> (khotib ${esc(x.Khotib)})?`, { title: "Hapus Jadwal Jum'at", ok: 'Hapus' }).then(y => {
-      if (!y) return;
-      const prev = S.d.jumat.slice();
-      App.mutate({ apply: () => { S.d.jumat = S.d.jumat.filter(r => r.ID_Jumat !== id); }, rollback: () => { S.d.jumat = prev; }, call: () => API.run('apiDeleteJumat', id), okMsg: "Jadwal Jum'at dihapus." }).catch(() => {});
-    });
-  },
-  text(list) {
-    const by = new Map();
-    list.slice().sort((a, b) => (a.ID_Kelompok + a.Tanggal + a.Waktu).localeCompare(b.ID_Kelompok + b.Tanggal + b.Waktu)).forEach(x => { if (!by.has(x.ID_Kelompok)) by.set(x.ID_Kelompok, []); by.get(x.ID_Kelompok).push(x); });
-    const out = ["*JADWAL KHOTBAH JUM'AT*", ''];
-    by.forEach((arr, kel) => {
-      out.push('🏠 *Kelompok ' + Store.kelName(kel) + '*');
-      arr.sort((a, b) => (a.Tanggal + a.Waktu).localeCompare(b.Tanggal + b.Waktu)).forEach(x => {
-        out.push('📅 *' + D.dayLong(x.Tanggal) + '* · ' + x.Waktu + ' WIB');
-        if (x.Tempat) out.push('   🕌 ' + x.Tempat);
-        out.push('   🎤 Khotib: ' + x.Khotib, '   🧎 Imam: ' + x.Imam, '   📢 Muadzin: ' + x.Muadzin);
-        if (x.Keterangan) out.push('   📝 ' + x.Keterangan);
-        out.push('');
-      });
-    });
-    out.push('Mohon petugas hadir lebih awal. Jazakumullahu khoiro.');
-    return out.join('\n');
-  },
-  /** Kirim jadwal via WhatsApp (satu jadwal, atau pilih rentang). */
-  wa(ids) {
-    const single = Array.isArray(ids) && ids.length, t = D.today();
-    const pick = rg => S.d.jumat.filter(x => Store.inScope(x) && (S.ui.jmt.kel === 'ALL' || x.ID_Kelompok === S.ui.jmt.kel) && x.Tanggal >= t &&
-      (rg === 'next' ? x.Tanggal === nextFriday(t) : rg === 'bulan' ? x.Tanggal.slice(0, 7) === D.ym(new Date()) : rg === '4' ? x.Tanggal <= D.addDays(t, 28) : true));
-    const m = UI.modal({ title: "Kirim Jadwal Jum'at via WhatsApp", size: 'lg',
-      body: `${single ? '' : `<label class="field" style="max-width:280px;margin-bottom:12px"><span class="field-label tiny muted">Rentang</span><select class="select" id="jwRange">${opt('next', "Jum'at terdekat", 'next')}${opt('4', '4 pekan ke depan', 'next')}${opt('bulan', 'Bulan ini', 'next')}${opt('all', 'Semua mendatang', 'next')}</select></label>`}
-        <label class="field"><span class="field-label">Pesan</span><textarea class="textarea mono" id="jwText" rows="13" style="font-size:13px;line-height:1.5"></textarea><span class="field-help">Teks bisa disunting. <b>Buka WhatsApp</b> lalu pilih kontak atau grup.</span></label>`,
-      foot: `<button class="btn btn-light" data-close>Tutup</button><button class="btn btn-light" id="jwCopy"><i class="bi bi-clipboard"></i> Salin Teks</button><a class="btn btn-primary" id="jwGo" target="_blank" rel="noopener"><i class="bi bi-whatsapp"></i> Buka WhatsApp</a>` });
-    const ta = $('#jwText', m.el), go = $('#jwGo', m.el);
-    const sync = () => { go.href = JadwalWA.url(ta.value); };
-    const build = () => { const list = single ? S.d.jumat.filter(x => ids.includes(x.ID_Jumat)) : pick($('#jwRange', m.el).value); ta.value = list.length ? Pages.jumat.text(list) : "Belum ada jadwal Jum'at pada rentang ini."; sync(); };
-    ta.oninput = sync; if (!single) $('#jwRange', m.el).onchange = build;
-    $('#jwCopy', m.el).onclick = async () => { try { await navigator.clipboard.writeText(ta.value); UI.toast('Teks disalin. Tempel di WhatsApp.', 'ok'); } catch (e) { ta.select(); try { document.execCommand('copy'); UI.toast('Teks disalin.', 'ok'); } catch (x) { UI.toast('Salin manual: tekan lama teks lalu pilih Salin.', 'warn'); } } };
-    build();
-  }
-};
-
-Pages.pengguna = {
-  render() {
-    const us = S.d.pengguna, q = S.ui.usr.q.trim().toLowerCase();
-    const rows = us.filter(u => !q || (u.Nama + ' ' + u.Email + ' ' + Store.kelName(u.ID_Kelompok)).toLowerCase().includes(q)).sort((a, b) => a.Peran.localeCompare(b.Peran) || a.Nama.localeCompare(b.Nama));
-    const nM = us.filter(u => u.Peran === 'Master Admin').length, nS = us.filter(u => u.Peran === 'Admin PPG' || u.Peran === 'Super Admin').length, nG = us.filter(u => u.Peran === 'Guru').length, nA = us.filter(u => u.Peran === 'Admin Kelompok').length, off = us.filter(u => u.Status_Aktif !== 'Aktif').length;
-    $('#page-pengguna').innerHTML = pageHead('Sistem <i class="bi bi-chevron-right"></i> <b>Kelola Pengguna & Hak Akses</b>', 'Kelola Pengguna & Hak Akses (RBAC)',
-      'Akun pengelola dengan pembagian wewenang berdasarkan peran dan kelompok. Pembatasan diverifikasi di server, bukan hanya disembunyikan di tampilan.',
-      `<button class="btn btn-primary" onclick="Pages.pengguna.form()"><i class="bi bi-person-plus"></i> Tambah Pengguna</button>`) + `
+        <select class="select" aria-label="Periode" onchange="S.ui.jmt.per=this.value;Pages.jumat.render()">${opt("next","Mendatang",e.per)}${opt("past","Sudah lewat",e.per)}<optgroup label="Per bulan">${s.map(r=>opt(r,D.monthLabel(r),e.per)).join("")}</optgroup></select>
+        ${Store.allKel()?`<select class="select" aria-label="Kelompok" onchange="S.ui.jmt.kel=this.value;Pages.jumat.render()">${opt("ALL","Semua Kelompok",e.kel)}${S.d.kelompok.map(r=>opt(r.ID_Kelompok,r.Nama_Kelompok,e.kel)).join("")}</select>`:""}
+        <span class="tiny muted">${a.length} jadwal</span></div></div>
+      ${a.length?`<div class="jmt-grid section-gap">${a.map(o).join("")}</div>`:`<div class="card section-gap">${emptyState("bi-moon-stars",e.per==="next"?"Belum ada jadwal Jum'at mendatang.":"Tidak ada jadwal pada periode ini.")}${i&&e.per==="next"?`<div class="center mt-3"><button class="btn btn-primary" onclick="Pages.jumat.form()"><i class="bi bi-plus-lg"></i> Tambah Jadwal Jum'at</button></div>`:""}</div>`}`},form(e){const a=e?S.d.jumat.find(r=>r.ID_Jumat===e):null,i=Store.allKel(),t=a?a.ID_Kelompok:Store.scopeKel()!=="ALL"?Store.scopeKel():(S.d.kelompok[0]||{}).ID_Kelompok,s=S.d.jumat.filter(r=>r.ID_Kelompok===t).sort((r,p)=>p.Tanggal.localeCompare(r.Tanggal))[0],l=[...new Set(S.d.jumat.flatMap(r=>[r.Khotib,r.Imam,r.Muadzin]).filter(Boolean))].sort(),n=UI.modal({title:(a?"Ubah":"Tambah")+" Jadwal Jum'at",size:"md",body:`<form id="jmtForm" class="form-grid two" novalidate><datalist id="jmtNames">${l.map(r=>`<option value="${attr(r)}">`).join("")}</datalist>
+        ${i&&!a?`<label class="field span-2"><span class="field-label">Kelompok <span class="req">*</span></span><select class="select" name="ID_Kelompok">${kelOptions(t)}</select></label>`:`<label class="field span-2"><span class="field-label">Kelompok</span><input class="input" readonly value="${attr(Store.kelName(t))}"></label>`}
+        <label class="field"><span class="field-label">Tanggal (Jumat) <span class="req">*</span></span><input class="input" type="date" name="Tanggal" value="${attr(a?a.Tanggal:nextFriday())}"><span class="field-help" id="jmtHari"></span></label>
+        <label class="field"><span class="field-label">Waktu <span class="req">*</span></span><input class="input" type="time" name="Waktu" value="${attr(a?a.Waktu:s?s.Waktu:"11:45")}"><span class="field-help">Jam azan / mulai khotbah</span></label>
+        <label class="field span-2"><span class="field-label">Tempat / masjid</span><input class="input" name="Tempat" maxlength="120" placeholder="mis. Masjid Al-Ikhlas" value="${attr(a?a.Tempat:s?s.Tempat:"")}"></label>
+        <label class="field span-2"><span class="field-label"><i class="bi bi-mic"></i> Khotib <span class="req">*</span></span><input class="input" name="Khotib" list="jmtNames" maxlength="100" value="${attr(a?a.Khotib:"")}"></label>
+        <label class="field"><span class="field-label"><i class="bi bi-person-standing"></i> Imam salat <span class="req">*</span></span><input class="input" name="Imam" list="jmtNames" maxlength="100" value="${attr(a?a.Imam:"")}">
+          <label class="check-row" style="min-height:32px"><input type="checkbox" id="jmtSama" ${a&&a.Imam===a.Khotib?"checked":""}> <span class="small">Sama dengan khotib</span></label></label>
+        <label class="field"><span class="field-label"><i class="bi bi-megaphone"></i> Muadzin <span class="req">*</span></span><input class="input" name="Muadzin" list="jmtNames" maxlength="100" value="${attr(a?a.Muadzin:"")}"></label>
+        <label class="field span-2"><span class="field-label">Keterangan</span><input class="input" name="Keterangan" maxlength="300" placeholder="opsional, mis. tema khotbah" value="${attr(a?a.Keterangan:"")}"></label>
+        <div id="jmtErr" class="form-error span-2" hidden></div></form>`,foot:'<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="jmtSave"><i class="bi bi-check-lg"></i> Simpan</button>'}),o=$("#jmtForm",n.el),d=()=>{const r=o.Tanggal.value,p=r&&D.parse(r).getDay()===5;$("#jmtHari",n.el).innerHTML=r?p?esc(D.dayLong(r)):`<span style="color:var(--bad)">${esc(D.dayLong(r))} — bukan hari Jumat</span>`:""};o.Tanggal.addEventListener("input",d),d();const c=()=>{$("#jmtSama",n.el).checked?(o.Imam.value=o.Khotib.value,o.Imam.readOnly=!0):o.Imam.readOnly=!1};$("#jmtSama",n.el).onchange=c,o.Khotib.addEventListener("input",c),c(),$("#jmtSave",n.el).onclick=()=>{c();const r=Object.fromEntries(new FormData(o).entries()),p=$("#jmtErr",n.el),m=r.Tanggal?D.parse(r.Tanggal).getDay()!==5?"Tanggal harus hari Jumat.":r.Waktu?!r.Khotib.trim()||!r.Imam.trim()||!r.Muadzin.trim()?"Khotib, imam, dan muadzin wajib diisi.":"":"Waktu wajib diisi.":"Tanggal wajib diisi.";if(m){p.textContent=m,p.hidden=!1;return}const k={ID_Jumat:a?a.ID_Jumat:uid("JMT"),ID_Kelompok:a?a.ID_Kelompok:i?r.ID_Kelompok:Store.myKel(),Tanggal:r.Tanggal,Waktu:r.Waktu,Tempat:r.Tempat.trim(),Khotib:r.Khotib.trim(),Imam:r.Imam.trim(),Muadzin:r.Muadzin.trim(),Keterangan:r.Keterangan.trim()},u=S.d.jumat.slice();n.close(),App.mutate({apply:()=>{S.d.jumat=S.d.jumat.filter(b=>b.ID_Jumat!==k.ID_Jumat).concat([k])},rollback:()=>{S.d.jumat=u},call:()=>API.run("apiSaveJumat",k),onSaved:b=>{S.d.jumat=S.d.jumat.filter(h=>h.ID_Jumat!==k.ID_Jumat).concat([b])},okMsg:"Jadwal Jum'at "+D.short(k.Tanggal)+" disimpan."}).catch(()=>{})}},infaq(e){const a=S.d.jumat.find(n=>n.ID_Jumat===e);if(!a)return;const i=a.Infaq!==""&&a.Infaq!==void 0&&a.Infaq!==null,t=UI.modal({title:"Infaq Jum'atan",size:"sm",body:`<div class="muted small mb-3">${esc(D.dayLong(a.Tanggal))} · ${esc(a.Tempat||Store.kelName(a.ID_Kelompok))}</div>
+        <label class="field"><span class="field-label">Jumlah infaq (IDR) <span class="req">*</span></span><div class="input-money"><span>Rp</span><input class="input" id="jiAmt" inputmode="numeric" placeholder="0" value="${i?F.num(a.Infaq):""}" oninput="this.value=this.value.replace(/[^\\d]/g,'').replace(/\\B(?=(\\d{3})+(?!\\d))/g,'.')"></div></label>
+        <div id="jiErr" class="form-error mt-2" hidden></div>`,foot:`${i?'<button class="btn btn-light" id="jiDel" style="margin-right:auto"><i class="bi bi-trash3"></i> Hapus</button>':""}<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="jiSave"><i class="bi bi-check-lg"></i> Simpan</button>`});setTimeout(()=>{const n=$("#jiAmt",t.el);n&&n.focus()},50);const s=n=>{const o={Infaq:a.Infaq,Infaq_Oleh:a.Infaq_Oleh};t.close(),App.mutate({apply:()=>{a.Infaq=n},rollback:()=>{Object.assign(a,o)},call:()=>API.run("apiSaveInfaqJumat",e,n),onSaved:d=>{Object.assign(a,d,{Infaq:d.Infaq===""?"":Number(d.Infaq)||0})},okMsg:n===""?"Catatan infaq Jum'at dihapus.":"Infaq Jum'at "+D.short(a.Tanggal)+" tersimpan: "+F.rp(n)+"."}).catch(()=>{})};$("#jiSave",t.el).onclick=()=>{const n=$("#jiAmt",t.el).value.replace(/[^\d]/g,"");if(!n){const o=$("#jiErr",t.el);o.textContent="Isi jumlah infaq (boleh 0).",o.hidden=!1;return}s(Number(n))};const l=$("#jiDel",t.el);l&&(l.onclick=()=>s(""))},remove(e){const a=S.d.jumat.find(i=>i.ID_Jumat===e);a&&UI.confirm(`Hapus jadwal Jum'at <b>${esc(D.dayLong(a.Tanggal))}</b> (khotib ${esc(a.Khotib)})?`,{title:"Hapus Jadwal Jum'at",ok:"Hapus"}).then(i=>{if(!i)return;const t=S.d.jumat.slice();App.mutate({apply:()=>{S.d.jumat=S.d.jumat.filter(s=>s.ID_Jumat!==e)},rollback:()=>{S.d.jumat=t},call:()=>API.run("apiDeleteJumat",e),okMsg:"Jadwal Jum'at dihapus."}).catch(()=>{})})},text(e){const a=new Map;e.slice().sort((t,s)=>(t.ID_Kelompok+t.Tanggal+t.Waktu).localeCompare(s.ID_Kelompok+s.Tanggal+s.Waktu)).forEach(t=>{a.has(t.ID_Kelompok)||a.set(t.ID_Kelompok,[]),a.get(t.ID_Kelompok).push(t)});const i=["*JADWAL KHOTBAH JUM'AT*",""];return a.forEach((t,s)=>{i.push("🏠 *Kelompok "+Store.kelName(s)+"*"),t.sort((l,n)=>(l.Tanggal+l.Waktu).localeCompare(n.Tanggal+n.Waktu)).forEach(l=>{i.push("📅 *"+D.dayLong(l.Tanggal)+"* · "+l.Waktu+" WIB"),l.Tempat&&i.push("   🕌 "+l.Tempat),i.push("   🎤 Khotib: "+l.Khotib,"   🧎 Imam: "+l.Imam,"   📢 Muadzin: "+l.Muadzin),l.Keterangan&&i.push("   📝 "+l.Keterangan),i.push("")})}),i.push("Mohon petugas hadir lebih awal. Jazakumullahu khoiro."),i.join(`
+`)},wa(e){const a=Array.isArray(e)&&e.length,i=D.today(),t=c=>S.d.jumat.filter(r=>Store.inScope(r)&&(S.ui.jmt.kel==="ALL"||r.ID_Kelompok===S.ui.jmt.kel)&&r.Tanggal>=i&&(c==="next"?r.Tanggal===nextFriday(i):c==="bulan"?r.Tanggal.slice(0,7)===D.ym(new Date):c==="4"?r.Tanggal<=D.addDays(i,28):!0)),s=UI.modal({title:"Kirim Jadwal Jum'at via WhatsApp",size:"lg",body:`${a?"":`<label class="field" style="max-width:280px;margin-bottom:12px"><span class="field-label tiny muted">Rentang</span><select class="select" id="jwRange">${opt("next","Jum'at terdekat","next")}${opt("4","4 pekan ke depan","next")}${opt("bulan","Bulan ini","next")}${opt("all","Semua mendatang","next")}</select></label>`}
+        <label class="field"><span class="field-label">Pesan</span><textarea class="textarea mono" id="jwText" rows="13" style="font-size:13px;line-height:1.5"></textarea><span class="field-help">Teks bisa disunting. <b>Buka WhatsApp</b> lalu pilih kontak atau grup.</span></label>`,foot:'<button class="btn btn-light" data-close>Tutup</button><button class="btn btn-light" id="jwCopy"><i class="bi bi-clipboard"></i> Salin Teks</button><a class="btn btn-primary" id="jwGo" target="_blank" rel="noopener"><i class="bi bi-whatsapp"></i> Buka WhatsApp</a>'}),l=$("#jwText",s.el),n=$("#jwGo",s.el),o=()=>{n.href=JadwalWA.url(l.value)},d=()=>{const c=a?S.d.jumat.filter(r=>e.includes(r.ID_Jumat)):t($("#jwRange",s.el).value);l.value=c.length?Pages.jumat.text(c):"Belum ada jadwal Jum'at pada rentang ini.",o()};l.oninput=o,a||($("#jwRange",s.el).onchange=d),$("#jwCopy",s.el).onclick=async()=>{try{await navigator.clipboard.writeText(l.value),UI.toast("Teks disalin. Tempel di WhatsApp.","ok")}catch{l.select();try{document.execCommand("copy"),UI.toast("Teks disalin.","ok")}catch{UI.toast("Salin manual: tekan lama teks lalu pilih Salin.","warn")}}},d()}},Pages.pengguna={render(){const e=S.d.pengguna,a=S.ui.usr.q.trim().toLowerCase(),i=e.filter(d=>!a||(d.Nama+" "+d.Email+" "+Store.kelName(d.ID_Kelompok)).toLowerCase().includes(a)).sort((d,c)=>d.Peran.localeCompare(c.Peran)||d.Nama.localeCompare(c.Nama)),t=e.filter(d=>d.Peran==="Master Admin").length,s=e.filter(d=>d.Peran==="Admin PPG"||d.Peran==="Super Admin").length,l=e.filter(d=>d.Peran==="Guru").length,n=e.filter(d=>d.Peran==="Admin Kelompok").length,o=e.filter(d=>d.Status_Aktif!=="Aktif").length;$("#page-pengguna").innerHTML=pageHead('Sistem <i class="bi bi-chevron-right"></i> <b>Kelola Pengguna & Hak Akses</b>',"Kelola Pengguna & Hak Akses (RBAC)","Akun pengelola dengan pembagian wewenang berdasarkan peran dan kelompok. Pembatasan diverifikasi di server, bukan hanya disembunyikan di tampilan.",'<button class="btn btn-primary" onclick="Pages.pengguna.form()"><i class="bi bi-person-plus"></i> Tambah Pengguna</button>')+`
       <div class="grid-4">
-        <div class="card kpi compact"><div class="kpi-label">Total Pengguna</div><div class="kpi-icon"><i class="bi bi-people"></i></div><div class="kpi-value">${us.length}<small>akun</small></div><div class="kpi-foot"><span><span class="dot dot-ok"></span> ${us.length - off} aktif</span><span>${off} nonaktif</span></div></div>
-        <div class="card kpi compact accent-gold"><div class="kpi-label">Master Admin</div><div class="kpi-icon gold"><i class="bi bi-shield-lock"></i></div><div class="kpi-value">${nM}<small>akun</small></div><div class="kpi-foot"><span>Akses penuh lintas kelompok</span>${nS ? `<span>+ ${nS} Super Admin</span>` : ''}</div></div>
-        <div class="card kpi compact accent-top"><div class="kpi-label">Admin Kelompok</div><div class="kpi-icon"><i class="bi bi-person-badge"></i></div><div class="kpi-value">${nA}<small>akun</small></div><div class="kpi-foot"><span>Tersebar di ${new Set(us.filter(u => u.Peran === 'Admin Kelompok' && u.ID_Kelompok).map(u => u.ID_Kelompok)).size} kelompok</span>${nG ? `<span>+ ${nG} Guru</span>` : ''}</div></div>
-        <div class="card kpi compact"><div class="kpi-label">Kelompok Tanpa Admin</div><div class="kpi-icon warn"><i class="bi bi-exclamation-diamond"></i></div><div class="kpi-value">${S.d.kelompok.filter(k => k.Status_Aktif !== 'Nonaktif' && !us.some(u => u.Peran === 'Admin Kelompok' && u.ID_Kelompok === k.ID_Kelompok && u.Status_Aktif === 'Aktif')).length}</div><div class="kpi-foot"><span>Perlu ditugaskan</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Total Pengguna</div><div class="kpi-icon"><i class="bi bi-people"></i></div><div class="kpi-value">${e.length}<small>akun</small></div><div class="kpi-foot"><span><span class="dot dot-ok"></span> ${e.length-o} aktif</span><span>${o} nonaktif</span></div></div>
+        <div class="card kpi compact accent-gold"><div class="kpi-label">Master Admin</div><div class="kpi-icon gold"><i class="bi bi-shield-lock"></i></div><div class="kpi-value">${t}<small>akun</small></div><div class="kpi-foot"><span>Akses penuh lintas kelompok</span>${s?`<span>+ ${s} Super Admin</span>`:""}</div></div>
+        <div class="card kpi compact accent-top"><div class="kpi-label">Admin Kelompok</div><div class="kpi-icon"><i class="bi bi-person-badge"></i></div><div class="kpi-value">${n}<small>akun</small></div><div class="kpi-foot"><span>Tersebar di ${new Set(e.filter(d=>d.Peran==="Admin Kelompok"&&d.ID_Kelompok).map(d=>d.ID_Kelompok)).size} kelompok</span>${l?`<span>+ ${l} Guru</span>`:""}</div></div>
+        <div class="card kpi compact"><div class="kpi-label">Kelompok Tanpa Admin</div><div class="kpi-icon warn"><i class="bi bi-exclamation-diamond"></i></div><div class="kpi-value">${S.d.kelompok.filter(d=>d.Status_Aktif!=="Nonaktif"&&!e.some(c=>c.Peran==="Admin Kelompok"&&c.ID_Kelompok===d.ID_Kelompok&&c.Status_Aktif==="Aktif")).length}</div><div class="kpi-foot"><span>Perlu ditugaskan</span></div></div>
       </div>
       <div class="card section-gap"><div class="card-head"><div><div class="card-title"><i class="bi bi-diagram-3"></i> Matriks Hak Akses</div><div class="card-sub">Batas izin ditentukan oleh peran dan kelompok yang terikat</div></div><span class="badge b-outline">Diverifikasi di server</span></div>
         <div class="grid-2">
@@ -3263,1471 +578,313 @@ Pages.pengguna = {
         </div></div>
       <div class="card flush section-gap"><div style="padding:16px 20px"><label class="search-input"><i class="bi bi-search"></i><input class="input" id="usrSearch" placeholder="Cari nama, email, atau kelompok…" value="${attr(S.ui.usr.q)}"></label></div>
         <div class="table-wrap"><table class="table stack"><thead><tr><th>Pengguna & Akun</th><th>Peran</th><th>Cakupan Akses</th><th>Terakhir Masuk</th><th>Status</th><th class="actions">Aksi</th></tr></thead><tbody>
-        ${rows.map(u => `<tr><td class="td-main"><div class="cell-person"><span class="avatar ${u.Peran === 'Master Admin' || u.Peran === 'Guru' ? 'gold' : ''}">${esc(F.initials(u.Nama))}</span><div><div class="nm">${esc(u.Nama)}${u.Email === S.user.Email ? ' <span class="badge b-outline">Anda</span>' : ''}</div><div class="cell-sub"><i class="bi bi-envelope"></i> ${esc(u.Email)}</div></div></div></td>
-          <td data-label="Peran"><span class="badge ${u.Peran === 'Master Admin' ? 'b-gold' : u.Peran === 'Admin PPG' ? 'b-dark' : u.Peran === 'Guru' ? 'b-primary' : u.Peran === 'Penerobos Desa' || u.Peran === 'Penerobos Kelompok' ? 'b-gold' : u.Peran === 'Admin Putra' || u.Peran === 'Admin Putri' ? 'b-outline' : 'b-mint'}">${esc(u.Peran)}</span></td>
-          <td data-label="Cakupan">${u.Peran === 'Master Admin' ? '<b>Semua Kelompok</b>' : u.Peran === 'Admin PPG' ? '<b>Semua Kelompok</b><div class="cell-sub">Generus (tanpa Dewasa & gabungan)</div>' : u.Peran === 'Penerobos Desa' ? '<b>Semua Kelompok</b><div class="cell-sub">Pengajian gabungan desa</div>' : u.Peran === 'Guru' ? `<b>${u.ID_Kelompok === KEL_SEMUA ? 'Semua Kelompok' : esc(Store.kelName(u.ID_Kelompok))}</b><div class="cell-sub">Mengajar: ${esc(String(u.Jenjang_Ajar || '–').split(',').join(', '))}</div>` : `<b>${esc(Store.kelName(u.ID_Kelompok))}</b><div class="cell-sub">${esc((S.idx.kel.get(u.ID_Kelompok) || {}).Desa_Daerah || '')}</div>`}</td>
-          <td data-label="Terakhir">${u.Terakhir_Login ? esc(D.rel(u.Terakhir_Login)) : '<span class="faint">Belum pernah</span>'}</td>
-          <td data-label="Status">${u.Status_Aktif === 'Aktif' ? '<span class="badge b-ok"><span class="dot"></span>Aktif</span>' : '<span class="badge b-bad"><span class="dot"></span>Nonaktif</span>'}</td>
-          <td class="actions"><button class="icon-btn sm" aria-label="Ubah ${attr(u.Nama)}" onclick="Pages.pengguna.form('${attr(u.Email)}')"><i class="bi bi-pencil"></i></button>${u.Email === S.user.Email ? '' : `<button class="icon-btn sm" title="Hapus akun" aria-label="Hapus ${attr(u.Nama)}" onclick="Pages.pengguna.remove('${attr(u.Email)}')"><i class="bi bi-trash3" style="color:var(--bad)"></i></button>`}</td></tr>`).join('')}
-        ${rows.length ? '' : `<tr><td colspan="6">${emptyState('bi-person-x', 'Tidak ada pengguna yang cocok.')}</td></tr>`}
-        </tbody></table></div></div>`;
-    $('#usrSearch').addEventListener('input', debounce(e => { S.ui.usr.q = e.target.value; const p = e.target.selectionStart; Pages.pengguna.render(); const i = $('#usrSearch'); i.focus(); i.setSelectionRange(p, p); }, 250));
-  },
-  async remove(email) {
-    const u = S.d.pengguna.find(x => x.Email === email);
-    if (!u || u.Email === S.user.Email) return;
-    if (!(await UI.confirm(`Hapus akun <b>${esc(u.Nama)}</b> (${esc(u.Email)})? Pengguna ini tidak bisa masuk lagi dan sesinya langsung berakhir. Data jamaah dan kegiatan tidak terpengaruh. Jika hanya ingin menutup akses sementara, ubah status menjadi Nonaktif.`, { ok: 'Hapus Akun', danger: true }))) return;
-    const prev = S.d.pengguna;
-    App.mutate({
-      apply: () => { S.d.pengguna = prev.filter(x => x.Email !== email); },
-      rollback: () => { S.d.pengguna = prev; },
-      call: () => API.run('apiDeletePengguna', email),
-      okMsg: 'Akun pengguna dihapus.'
-    }).catch(() => {});
-  },
-
-  form(email) {
-    const u0 = email ? S.d.pengguna.find(u => u.Email === email) : null;
-    const self = u0 && u0.Email === S.user.Email;
-    const m = UI.modal({
-      title: u0 ? 'Ubah Pengguna' : 'Tambah Pengguna Baru', size: 'lg',
-      body: `<form id="usrForm" class="form-grid two" autocomplete="off">
-        <label class="field"><span class="field-label">Email <span class="req">*</span></span><input class="input" type="email" name="Email" value="${attr(u0 ? u0.Email : '')}" ${u0 ? 'readonly' : ''} placeholder="nama@contoh.id"></label>
-        <label class="field"><span class="field-label">Nama lengkap & gelar <span class="req">*</span></span><input class="input" name="Nama" maxlength="100" value="${attr(u0 ? u0.Nama : '')}" placeholder="mis. Ust. Muhammad Ilham"></label>
+        ${i.map(d=>`<tr><td class="td-main"><div class="cell-person"><span class="avatar ${d.Peran==="Master Admin"||d.Peran==="Guru"?"gold":""}">${esc(F.initials(d.Nama))}</span><div><div class="nm">${esc(d.Nama)}${d.Email===S.user.Email?' <span class="badge b-outline">Anda</span>':""}</div><div class="cell-sub"><i class="bi bi-envelope"></i> ${esc(d.Email)}</div></div></div></td>
+          <td data-label="Peran"><span class="badge ${d.Peran==="Master Admin"?"b-gold":d.Peran==="Admin PPG"?"b-dark":d.Peran==="Guru"?"b-primary":d.Peran==="Penerobos Desa"||d.Peran==="Penerobos Kelompok"?"b-gold":d.Peran==="Admin Putra"||d.Peran==="Admin Putri"?"b-outline":"b-mint"}">${esc(d.Peran)}</span></td>
+          <td data-label="Cakupan">${d.Peran==="Master Admin"?"<b>Semua Kelompok</b>":d.Peran==="Admin PPG"?'<b>Semua Kelompok</b><div class="cell-sub">Generus (tanpa Dewasa & gabungan)</div>':d.Peran==="Penerobos Desa"?'<b>Semua Kelompok</b><div class="cell-sub">Pengajian gabungan desa</div>':d.Peran==="Guru"?`<b>${d.ID_Kelompok===KEL_SEMUA?"Semua Kelompok":esc(Store.kelName(d.ID_Kelompok))}</b><div class="cell-sub">Mengajar: ${esc(String(d.Jenjang_Ajar||"–").split(",").join(", "))}</div>`:`<b>${esc(Store.kelName(d.ID_Kelompok))}</b><div class="cell-sub">${esc((S.idx.kel.get(d.ID_Kelompok)||{}).Desa_Daerah||"")}</div>`}</td>
+          <td data-label="Terakhir">${d.Terakhir_Login?esc(D.rel(d.Terakhir_Login)):'<span class="faint">Belum pernah</span>'}</td>
+          <td data-label="Status">${d.Status_Aktif==="Aktif"?'<span class="badge b-ok"><span class="dot"></span>Aktif</span>':'<span class="badge b-bad"><span class="dot"></span>Nonaktif</span>'}</td>
+          <td class="actions"><button class="icon-btn sm" aria-label="Ubah ${attr(d.Nama)}" onclick="Pages.pengguna.form('${attr(d.Email)}')"><i class="bi bi-pencil"></i></button>${d.Email===S.user.Email?"":`<button class="icon-btn sm" title="Hapus akun" aria-label="Hapus ${attr(d.Nama)}" onclick="Pages.pengguna.remove('${attr(d.Email)}')"><i class="bi bi-trash3" style="color:var(--bad)"></i></button>`}</td></tr>`).join("")}
+        ${i.length?"":`<tr><td colspan="6">${emptyState("bi-person-x","Tidak ada pengguna yang cocok.")}</td></tr>`}
+        </tbody></table></div></div>`,$("#usrSearch").addEventListener("input",debounce(d=>{S.ui.usr.q=d.target.value;const c=d.target.selectionStart;Pages.pengguna.render();const r=$("#usrSearch");r.focus(),r.setSelectionRange(c,c)},250))},async remove(e){const a=S.d.pengguna.find(t=>t.Email===e);if(!a||a.Email===S.user.Email||!await UI.confirm(`Hapus akun <b>${esc(a.Nama)}</b> (${esc(a.Email)})? Pengguna ini tidak bisa masuk lagi dan sesinya langsung berakhir. Data jamaah dan kegiatan tidak terpengaruh. Jika hanya ingin menutup akses sementara, ubah status menjadi Nonaktif.`,{ok:"Hapus Akun",danger:!0}))return;const i=S.d.pengguna;App.mutate({apply:()=>{S.d.pengguna=i.filter(t=>t.Email!==e)},rollback:()=>{S.d.pengguna=i},call:()=>API.run("apiDeletePengguna",e),okMsg:"Akun pengguna dihapus."}).catch(()=>{})},form(e){const a=e?S.d.pengguna.find(n=>n.Email===e):null,i=a&&a.Email===S.user.Email,t=UI.modal({title:a?"Ubah Pengguna":"Tambah Pengguna Baru",size:"lg",body:`<form id="usrForm" class="form-grid two" autocomplete="off">
+        <label class="field"><span class="field-label">Email <span class="req">*</span></span><input class="input" type="email" name="Email" value="${attr(a?a.Email:"")}" ${a?"readonly":""} placeholder="nama@contoh.id"></label>
+        <label class="field"><span class="field-label">Nama lengkap & gelar <span class="req">*</span></span><input class="input" name="Nama" maxlength="100" value="${attr(a?a.Nama:"")}" placeholder="mis. Ust. Muhammad Ilham"></label>
         <div class="field span-2"><span class="field-label">Peran <span class="req">*</span></span><div class="grid-2" style="gap:10px">
-          ${[['Master Admin', 'bi-shield-lock', 'Wewenang penuh semua kelompok.'], ['Admin PPG', 'bi-shield-check', 'Seperti Master Admin untuk Balita–Usia Nikah semua kelompok; tanpa kelola pengguna, Dewasa & pengajian gabungan.'], ['Admin Kelompok', 'bi-person-badge', 'Kelola jamaah, absensi & infaq kelompoknya.'], ['Guru', 'bi-mortarboard', 'Guru pengajar Balita–Usia Nikah: kegiatan, capaian & materi ekstrakurikuler; absensi semua pengajian kelompok & infaq generus.'], ['Penerobos Desa', 'bi-signpost-2', 'Buat jadwal pengajian gabungan, absen semua pesertanya & lihat rekapnya.'], ['Penerobos Kelompok', 'bi-signpost', "Jadwal & absensi pengajian kelompoknya, serta jadwal Khotbah Jum'at."], ['Admin Putra', 'bi-gender-male', 'Khusus mengabsen jamaah laki-laki pada Pengajian Kelompok di kelompoknya.'], ['Admin Putri', 'bi-gender-female', 'Khusus mengabsen jamaah wanita pada Pengajian Kelompok di kelompoknya.']].map(([p, ic, d]) => `<label class="card" style="box-shadow:none;cursor:pointer;padding:14px;${self && p !== 'Master Admin' ? 'opacity:.5;pointer-events:none' : ''}"><span class="row"><input type="radio" name="Peran" value="${p}" ${(u0 ? u0.Peran : 'Admin Kelompok') === p ? 'checked' : ''} style="accent-color:var(--primary)"><b><i class="bi ${ic}"></i> ${p}</b></span><span class="tiny muted">${d}</span></label>`).join('')}</div></div>
-        <label class="field" id="usrKelF"><span class="field-label">Kelompok yang ditugaskan <span class="req">*</span></span><select class="select" name="ID_Kelompok"><option value="${KEL_SEMUA}" id="usrKelAll" ${u0 && u0.ID_Kelompok === KEL_SEMUA ? 'selected' : ''}>Semua Kelompok (khusus Guru)</option>${kelOptions(u0 ? u0.ID_Kelompok : '')}</select></label>
-        <div class="field span-2" id="usrJjF"><span class="field-label">Jenjang yang diajar <span class="req">*</span></span><div class="chips">${JENJANG_TARGET.map(j => `<label class="chip" style="cursor:pointer"><input type="checkbox" name="JJA" value="${attr(j)}" ${u0 && String(u0.Jenjang_Ajar || '').split(',').includes(j) ? 'checked' : ''}> ${esc(j)}</label>`).join('')}</div><span class="field-help">Guru hanya melihat dan mengelola kegiatan, absensi, capaian, buku penghubung, serta materi ekstrakurikuler untuk jenjang yang dicentang.</span></div>
-        <label class="field"><span class="field-label">Status akun</span><select class="select" name="Status_Aktif" ${self ? 'disabled' : ''}>${opt('Aktif', 'Aktif', u0 ? u0.Status_Aktif : 'Aktif')}${opt('Nonaktif', 'Nonaktif', u0 && u0.Status_Aktif)}</select></label>
-        <label class="field span-2"><span class="field-label">${u0 ? 'Reset kata sandi (kosongkan jika tidak diubah)' : 'Kata sandi awal <span class="req">*</span>'}</span>
+          ${[["Master Admin","bi-shield-lock","Wewenang penuh semua kelompok."],["Admin PPG","bi-shield-check","Seperti Master Admin untuk Balita–Usia Nikah semua kelompok; tanpa kelola pengguna, Dewasa & pengajian gabungan."],["Admin Kelompok","bi-person-badge","Kelola jamaah, absensi & infaq kelompoknya."],["Guru","bi-mortarboard","Guru pengajar Balita–Usia Nikah: kegiatan, capaian & materi ekstrakurikuler; absensi semua pengajian kelompok & infaq generus."],["Penerobos Desa","bi-signpost-2","Buat jadwal pengajian gabungan, absen semua pesertanya & lihat rekapnya."],["Penerobos Kelompok","bi-signpost","Jadwal & absensi pengajian kelompoknya, serta jadwal Khotbah Jum'at."],["Admin Putra","bi-gender-male","Khusus mengabsen jamaah laki-laki pada Pengajian Kelompok di kelompoknya."],["Admin Putri","bi-gender-female","Khusus mengabsen jamaah wanita pada Pengajian Kelompok di kelompoknya."]].map(([n,o,d])=>`<label class="card" style="box-shadow:none;cursor:pointer;padding:14px;${i&&n!=="Master Admin"?"opacity:.5;pointer-events:none":""}"><span class="row"><input type="radio" name="Peran" value="${n}" ${(a?a.Peran:"Admin Kelompok")===n?"checked":""} style="accent-color:var(--primary)"><b><i class="bi ${o}"></i> ${n}</b></span><span class="tiny muted">${d}</span></label>`).join("")}</div></div>
+        <label class="field" id="usrKelF"><span class="field-label">Kelompok yang ditugaskan <span class="req">*</span></span><select class="select" name="ID_Kelompok"><option value="${KEL_SEMUA}" id="usrKelAll" ${a&&a.ID_Kelompok===KEL_SEMUA?"selected":""}>Semua Kelompok (khusus Guru)</option>${kelOptions(a?a.ID_Kelompok:"")}</select></label>
+        <div class="field span-2" id="usrJjF"><span class="field-label">Jenjang yang diajar <span class="req">*</span></span><div class="chips">${JENJANG_TARGET.map(n=>`<label class="chip" style="cursor:pointer"><input type="checkbox" name="JJA" value="${attr(n)}" ${a&&String(a.Jenjang_Ajar||"").split(",").includes(n)?"checked":""}> ${esc(n)}</label>`).join("")}</div><span class="field-help">Guru hanya melihat dan mengelola kegiatan, absensi, capaian, buku penghubung, serta materi ekstrakurikuler untuk jenjang yang dicentang.</span></div>
+        <label class="field"><span class="field-label">Status akun</span><select class="select" name="Status_Aktif" ${i?"disabled":""}>${opt("Aktif","Aktif",a?a.Status_Aktif:"Aktif")}${opt("Nonaktif","Nonaktif",a&&a.Status_Aktif)}</select></label>
+        <label class="field span-2"><span class="field-label">${a?"Reset kata sandi (kosongkan jika tidak diubah)":'Kata sandi awal <span class="req">*</span>'}</span>
           <span class="row"><input class="input" name="Password" type="text" minlength="8" maxlength="64" placeholder="Minimal 8 karakter" autocomplete="new-password"><button type="button" class="btn btn-light btn-sm" id="genPw"><i class="bi bi-magic"></i> Buat</button></span>
           <span class="field-help">Sampaikan kata sandi ke pengguna secara pribadi. Pengguna dapat menggantinya lewat menu profil.</span></label>
-        <div id="usrErr" class="form-error span-2" hidden></div></form>`,
-      foot: `<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="usrSave"><i class="bi bi-send"></i> Simpan Pengguna</button>`
-    });
-    const form = $('#usrForm', m.el);
-    const syncKel = () => {
-      const p = form.Peran.value, guru = p === 'Guru';
-      $('#usrKelF', m.el).style.display = ['Admin Kelompok', 'Penerobos Kelompok', 'Admin Putra', 'Admin Putri'].includes(p) || guru ? '' : 'none';
-      $('#usrJjF', m.el).style.display = guru ? '' : 'none';
-      const all = $('#usrKelAll', m.el); all.hidden = !guru; all.disabled = !guru;
-      if (!guru && form.ID_Kelompok.value === KEL_SEMUA) form.ID_Kelompok.selectedIndex = 1;
-    };
-    $$('[name=Peran]', m.el).forEach(r => r.addEventListener('change', syncKel)); syncKel();
-    $('#genPw', m.el).onclick = () => { const c = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789'; form.Password.value = Array.from(crypto.getRandomValues(new Uint8Array(10))).map(b => c[b % c.length]).join(''); };
-    $('#usrSave', m.el).onclick = async () => {
-      const fd = Object.fromEntries(new FormData(form).entries());
-      if (self) fd.Status_Aktif = 'Aktif';
-      delete fd.JJA;
-      fd.Jenjang_Ajar = fd.Peran === 'Guru' ? $$('[name=JJA]:checked', m.el).map(x => x.value).join(',') : '';
-      const e = $('#usrErr', m.el);
-      if (fd.Peran === 'Guru' && !fd.Jenjang_Ajar) { e.textContent = 'Pilih minimal satu jenjang yang diajar Guru.'; e.hidden = false; return; }
-      const bad = !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fd.Email || '') ? 'Email tidak valid.' : !fd.Nama.trim() ? 'Nama wajib diisi.' : (!u0 && (fd.Password || '').length < 8) ? 'Kata sandi awal minimal 8 karakter.' : (fd.Password && fd.Password.length < 8) ? 'Kata sandi minimal 8 karakter.' : (fd.Peran === 'Admin Kelompok' && !fd.ID_Kelompok) ? 'Pilih kelompok.' : '';
-      if (bad) { e.textContent = bad; e.hidden = false; return; }
-      const btn = $('#usrSave', m.el);
-      UI.busy(btn, true, 'Menyimpan…');
-      // Akun & sandi: tunggu konfirmasi server (bukan optimistic) agar tidak salah info login
-      try {
-        const r = await API.run('apiSavePengguna', fd, !u0);
-        Store.upsert('pengguna', r, 'Email'); Store.index(); Store.persist();
-        m.close(); Router.render();
-        UI.toast(u0 ? 'Pengguna diperbarui.' : 'Pengguna ditambahkan. Sampaikan email & kata sandi ke yang bersangkutan.', 'ok');
-      } catch (ex) { e.textContent = ex.message; e.hidden = false; UI.busy(btn, false); }
-    };
-  }
-};
-
-/* ───────────────────────── PERSENTASE KEHADIRAN ───────────────────────── */
-const KAT_HADIR = [[85, 'Sangat Baik', 'b-ok'], [70, 'Baik', 'b-mint'], [50, 'Perlu Perhatian', 'b-warn'], [0, 'Kurang', 'b-bad']];
-const katHadir = p => KAT_HADIR.find(k => p >= k[0]);
-Pages.kehadiran = {
-  /** Rentang tanggal dari pilihan periode. */
-  range(per) {
-    const t = D.today(), ym = D.ym(new Date());
-    if (per === 'bulan') return [ym + '-01', t, D.monthLabel(ym)];
-    if (per === '3') return [D.addMonths(ym, -2) + '-01', t, '3 bulan terakhir'];
-    if (per === '6') return [D.addMonths(ym, -5) + '-01', t, '6 bulan terakhir'];
-    if (per === '12') return [D.addMonths(ym, -11) + '-01', t, '12 bulan terakhir'];
-    if (/^\d{4}-\d{2}$/.test(per)) return [per + '-01', per + '-31', D.monthLabel(per)];
-    return ['0000-00-00', t, 'Semua waktu'];
-  },
-  /** Hitung H/I/S/A per jamaah & per jenjang dari catatan absensi pada periode (sesi yang sudah berlangsung). */
-  compute() {
-    const f = S.ui.khd, [a, b] = Pages.kehadiran.range(f.per), t = D.today();
-    const kegOk = new Set(Store.kegScope().filter(k => k.Tanggal >= a && k.Tanggal <= b && k.Tanggal <= t).map(k => k.ID_Kegiatan));
-    const jams = Store.jamaahScope(true, true).filter(j => (f.status === 'ALL' || j.Status_Aktif === f.status));
-    const per = new Map(jams.map(j => [j.ID_Jamaah, { j, H: 0, I: 0, S: 0, A: 0, n: 0 }]));
-    S.idx.abs.forEach((m, kid) => { if (!kegOk.has(kid)) return; m.forEach((v, jid) => { const r = per.get(jid); if (r && r[v.s] !== undefined) { r[v.s]++; r.n++; } }); });
-    per.forEach(r => { r.pct = r.n ? r.H / r.n * 100 : null; });
-    const jj = Store.jjAbs().map(name => {
-      const rs = [...per.values()].filter(r => r.j.Jenjang === name);
-      const c = { name, H: 0, I: 0, S: 0, A: 0, n: 0, jamaah: rs.length, aktif: rs.filter(r => r.n).length };
-      rs.forEach(r => ['H', 'I', 'S', 'A', 'n'].forEach(s => { c[s] += r[s]; }));
-      c.pct = c.n ? c.H / c.n * 100 : null;
-      const ps = rs.filter(r => r.n).map(r => r.pct);
-      c.perlu = ps.filter(p => p < 70).length;
-      return c;
-    });
-    return { per, jj, sesi: kegOk.size };
-  },
-  rows(per) {
-    const f = S.ui.khd, q = f.q.trim().toLowerCase();
-    let rs = [...per.values()].filter(r => (f.jenjang === 'ALL' || r.j.Jenjang === f.jenjang) && (f.jenjang !== 'Caberawit' || f.kelas === 'ALL' || r.j.Kelas === f.kelas) &&
-      (!q || (r.j.Nama_Lengkap + ' ' + r.j.ID_Jamaah).toLowerCase().includes(q)) && (f.only === 'ALL' || (f.only === 'perlu' ? r.n && r.pct < 70 : f.only === 'kosong' ? !r.n : r.n)));
-    const pv = r => (r.n ? r.pct : -1);
-    const sorts = { pct_asc: (x, y) => pv(x) - pv(y) || x.j.Nama_Lengkap.localeCompare(y.j.Nama_Lengkap), pct_desc: (x, y) => pv(y) - pv(x) || x.j.Nama_Lengkap.localeCompare(y.j.Nama_Lengkap),
-      nama: (x, y) => x.j.Nama_Lengkap.localeCompare(y.j.Nama_Lengkap), jenjang: (x, y) => JENJANG.indexOf(x.j.Jenjang) - JENJANG.indexOf(y.j.Jenjang) || x.j.Nama_Lengkap.localeCompare(y.j.Nama_Lengkap) };
-    return rs.sort(sorts[f.sort] || sorts.jenjang);
-  },
-  tabs() {
-    if (Store.isPenerobos() || Store.isSuper()) return '';
-    const md = S.ui.khd.mode;
-    return `<div class="tabs" role="tablist" style="margin-bottom:16px"><button role="tab" aria-selected="${md !== 'gab'}" class="${md !== 'gab' ? 'active' : ''}" onclick="S.ui.khd.mode='jenjang';Pages.kehadiran.render()"><i class="bi bi-layers"></i> Per Jenjang & Jamaah</button>
-      <button role="tab" aria-selected="${md === 'gab'}" class="${md === 'gab' ? 'active' : ''}" onclick="S.ui.khd.mode='gab';Pages.kehadiran.render()"><i class="bi bi-people-fill"></i> Rekap Pengajian Gabungan</button></div>`;
-  },
-  render() {
-    const [awal] = Pages.kehadiran.range(S.ui.khd.per);
-    if (!Store.absGate(awal, () => { if (S.page === 'kehadiran') Pages.kehadiran.render(); }, $('#page-kehadiran'))) return;
-    if ((S.ui.khd.mode === 'gab' && !Store.isSuper()) || Store.isPenerobos()) return Pages.kehadiran.renderGab();
-    const f = S.ui.khd, [, , label] = Pages.kehadiran.range(f.per);
-    const { per, jj, sesi } = Pages.kehadiran.compute();
-    const tot = jj.reduce((o, c) => { ['H', 'I', 'S', 'A', 'n'].forEach(s => { o[s] += c[s]; }); return o; }, { H: 0, I: 0, S: 0, A: 0, n: 0 });
-    const shown = jj.filter(c => c.jamaah);
-    const rows = Pages.kehadiran.rows(per);
-    const pp = 15, pages = Math.max(1, Math.ceil(rows.length / pp));
-    if (f.page > pages) f.page = pages;
-    const months = D.months(D.ym(new Date()), 12).reverse();
-    const bar = (p, c) => `<div class="progress" style="height:8px"><span style="width:${p == null ? 0 : p.toFixed(1)}%;background:${c || 'var(--primary)'}"></span></div>`;
-    const P = p => (p == null ? '–' : p.toFixed(1).replace('.', ',') + '%');
-
-    $('#page-kehadiran').innerHTML = pageHead('Keuangan & Laporan <i class="bi bi-chevron-right"></i> <b>Persentase Kehadiran</b>', 'Persentase Kehadiran',
-      `Persentase hadir per jenjang dan per jamaah — ${esc(Store.scopeLabel())}. Dihitung dari catatan absensi: Hadir ÷ (Hadir + Izin + Sakit + Alpa).`,
-      `<button class="btn btn-light" onclick="Pages.kehadiran.exportXlsx()"><i class="bi bi-file-earmark-spreadsheet"></i> Ekspor Excel</button>`) + Pages.kehadiran.tabs() + `
+        <div id="usrErr" class="form-error span-2" hidden></div></form>`,foot:'<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="usrSave"><i class="bi bi-send"></i> Simpan Pengguna</button>'}),s=$("#usrForm",t.el),l=()=>{const n=s.Peran.value,o=n==="Guru";$("#usrKelF",t.el).style.display=["Admin Kelompok","Penerobos Kelompok","Admin Putra","Admin Putri"].includes(n)||o?"":"none",$("#usrJjF",t.el).style.display=o?"":"none";const d=$("#usrKelAll",t.el);d.hidden=!o,d.disabled=!o,!o&&s.ID_Kelompok.value===KEL_SEMUA&&(s.ID_Kelompok.selectedIndex=1)};$$("[name=Peran]",t.el).forEach(n=>n.addEventListener("change",l)),l(),$("#genPw",t.el).onclick=()=>{const n="ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";s.Password.value=Array.from(crypto.getRandomValues(new Uint8Array(10))).map(o=>n[o%n.length]).join("")},$("#usrSave",t.el).onclick=async()=>{const n=Object.fromEntries(new FormData(s).entries());i&&(n.Status_Aktif="Aktif"),delete n.JJA,n.Jenjang_Ajar=n.Peran==="Guru"?$$("[name=JJA]:checked",t.el).map(r=>r.value).join(","):"";const o=$("#usrErr",t.el);if(n.Peran==="Guru"&&!n.Jenjang_Ajar){o.textContent="Pilih minimal satu jenjang yang diajar Guru.",o.hidden=!1;return}const d=/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(n.Email||"")?n.Nama.trim()?!a&&(n.Password||"").length<8?"Kata sandi awal minimal 8 karakter.":n.Password&&n.Password.length<8?"Kata sandi minimal 8 karakter.":n.Peran==="Admin Kelompok"&&!n.ID_Kelompok?"Pilih kelompok.":"":"Nama wajib diisi.":"Email tidak valid.";if(d){o.textContent=d,o.hidden=!1;return}const c=$("#usrSave",t.el);UI.busy(c,!0,"Menyimpan…");try{const r=await API.run("apiSavePengguna",n,!a);Store.upsert("pengguna",r,"Email"),Store.index(),Store.persist(),t.close(),Router.render(),UI.toast(a?"Pengguna diperbarui.":"Pengguna ditambahkan. Sampaikan email & kata sandi ke yang bersangkutan.","ok")}catch(r){o.textContent=r.message,o.hidden=!1,UI.busy(c,!1)}}}};const KAT_HADIR=[[85,"Sangat Baik","b-ok"],[70,"Baik","b-mint"],[50,"Perlu Perhatian","b-warn"],[0,"Kurang","b-bad"]],katHadir=e=>KAT_HADIR.find(a=>e>=a[0]);Pages.kehadiran={range(e){const a=D.today(),i=D.ym(new Date);return e==="bulan"?[i+"-01",a,D.monthLabel(i)]:e==="3"?[D.addMonths(i,-2)+"-01",a,"3 bulan terakhir"]:e==="6"?[D.addMonths(i,-5)+"-01",a,"6 bulan terakhir"]:e==="12"?[D.addMonths(i,-11)+"-01",a,"12 bulan terakhir"]:/^\d{4}-\d{2}$/.test(e)?[e+"-01",e+"-31",D.monthLabel(e)]:["0000-00-00",a,"Semua waktu"]},compute(){const e=S.ui.khd,[a,i]=Pages.kehadiran.range(e.per),t=D.today(),s=new Set(Store.kegScope().filter(d=>d.Tanggal>=a&&d.Tanggal<=i&&d.Tanggal<=t).map(d=>d.ID_Kegiatan)),l=Store.jamaahScope(!0,!0).filter(d=>e.status==="ALL"||d.Status_Aktif===e.status),n=new Map(l.map(d=>[d.ID_Jamaah,{j:d,H:0,I:0,S:0,A:0,n:0}]));S.idx.abs.forEach((d,c)=>{s.has(c)&&d.forEach((r,p)=>{const m=n.get(p);m&&m[r.s]!==void 0&&(m[r.s]++,m.n++)})}),n.forEach(d=>{d.pct=d.n?d.H/d.n*100:null});const o=Store.jjAbs().map(d=>{const c=[...n.values()].filter(m=>m.j.Jenjang===d),r={name:d,H:0,I:0,S:0,A:0,n:0,jamaah:c.length,aktif:c.filter(m=>m.n).length};c.forEach(m=>["H","I","S","A","n"].forEach(k=>{r[k]+=m[k]})),r.pct=r.n?r.H/r.n*100:null;const p=c.filter(m=>m.n).map(m=>m.pct);return r.perlu=p.filter(m=>m<70).length,r});return{per:n,jj:o,sesi:s.size}},rows(e){const a=S.ui.khd,i=a.q.trim().toLowerCase();let t=[...e.values()].filter(n=>(a.jenjang==="ALL"||n.j.Jenjang===a.jenjang)&&(a.jenjang!=="Caberawit"||a.kelas==="ALL"||n.j.Kelas===a.kelas)&&(!i||(n.j.Nama_Lengkap+" "+n.j.ID_Jamaah).toLowerCase().includes(i))&&(a.only==="ALL"||(a.only==="perlu"?n.n&&n.pct<70:a.only==="kosong"?!n.n:n.n)));const s=n=>n.n?n.pct:-1,l={pct_asc:(n,o)=>s(n)-s(o)||n.j.Nama_Lengkap.localeCompare(o.j.Nama_Lengkap),pct_desc:(n,o)=>s(o)-s(n)||n.j.Nama_Lengkap.localeCompare(o.j.Nama_Lengkap),nama:(n,o)=>n.j.Nama_Lengkap.localeCompare(o.j.Nama_Lengkap),jenjang:(n,o)=>JENJANG.indexOf(n.j.Jenjang)-JENJANG.indexOf(o.j.Jenjang)||n.j.Nama_Lengkap.localeCompare(o.j.Nama_Lengkap)};return t.sort(l[a.sort]||l.jenjang)},tabs(){if(Store.isPenerobos()||Store.isSuper())return"";const e=S.ui.khd.mode;return`<div class="tabs" role="tablist" style="margin-bottom:16px"><button role="tab" aria-selected="${e!=="gab"}" class="${e!=="gab"?"active":""}" onclick="S.ui.khd.mode='jenjang';Pages.kehadiran.render()"><i class="bi bi-layers"></i> Per Jenjang & Jamaah</button>
+      <button role="tab" aria-selected="${e==="gab"}" class="${e==="gab"?"active":""}" onclick="S.ui.khd.mode='gab';Pages.kehadiran.render()"><i class="bi bi-people-fill"></i> Rekap Pengajian Gabungan</button></div>`},render(){const[e]=Pages.kehadiran.range(S.ui.khd.per);if(!Store.absGate(e,()=>{S.page==="kehadiran"&&Pages.kehadiran.render()},$("#page-kehadiran")))return;if(S.ui.khd.mode==="gab"&&!Store.isSuper()||Store.isPenerobos())return Pages.kehadiran.renderGab();const a=S.ui.khd,[,,i]=Pages.kehadiran.range(a.per),{per:t,jj:s,sesi:l}=Pages.kehadiran.compute(),n=s.reduce((u,b)=>(["H","I","S","A","n"].forEach(h=>{u[h]+=b[h]}),u),{H:0,I:0,S:0,A:0,n:0}),o=s.filter(u=>u.jamaah),d=Pages.kehadiran.rows(t),c=15,r=Math.max(1,Math.ceil(d.length/c));a.page>r&&(a.page=r);const p=D.months(D.ym(new Date),12).reverse(),m=(u,b)=>`<div class="progress" style="height:8px"><span style="width:${u==null?0:u.toFixed(1)}%;background:${b||"var(--primary)"}"></span></div>`,k=u=>u==null?"–":u.toFixed(1).replace(".",",")+"%";$("#page-kehadiran").innerHTML=pageHead('Keuangan & Laporan <i class="bi bi-chevron-right"></i> <b>Persentase Kehadiran</b>',"Persentase Kehadiran",`Persentase hadir per jenjang dan per jamaah — ${esc(Store.scopeLabel())}. Dihitung dari catatan absensi: Hadir ÷ (Hadir + Izin + Sakit + Alpa).`,'<button class="btn btn-light" onclick="Pages.kehadiran.exportXlsx()"><i class="bi bi-file-earmark-spreadsheet"></i> Ekspor Excel</button>')+Pages.kehadiran.tabs()+`
       <div class="card"><div class="toolbar">
         <label class="field" style="flex:0 1 220px"><span class="field-label tiny muted">Periode</span><select class="select" onchange="Pages.kehadiran.set('per',this.value)">
-          ${[['bulan', 'Bulan ini'], ['3', '3 bulan terakhir'], ['6', '6 bulan terakhir'], ['12', '12 bulan terakhir'], ['all', 'Semua waktu']].map(([v, l]) => opt(v, l, f.per)).join('')}
-          <optgroup label="Per bulan">${months.map(m => opt(m, D.monthLabel(m), f.per)).join('')}</optgroup></select></label>
-        <label class="field" style="flex:0 1 180px"><span class="field-label tiny muted">Status jamaah</span><select class="select" onchange="Pages.kehadiran.set('status',this.value)">${opt('Aktif', 'Aktif', f.status)}${opt('ALL', 'Semua', f.status)}</select></label>
-        <div class="tiny muted" style="align-self:flex-end;padding-bottom:10px"><i class="bi bi-calendar-check"></i> ${esc(label)} · ${sesi} sesi berlangsung · ${F.num(tot.n)} catatan</div>
+          ${[["bulan","Bulan ini"],["3","3 bulan terakhir"],["6","6 bulan terakhir"],["12","12 bulan terakhir"],["all","Semua waktu"]].map(([u,b])=>opt(u,b,a.per)).join("")}
+          <optgroup label="Per bulan">${p.map(u=>opt(u,D.monthLabel(u),a.per)).join("")}</optgroup></select></label>
+        <label class="field" style="flex:0 1 180px"><span class="field-label tiny muted">Status jamaah</span><select class="select" onchange="Pages.kehadiran.set('status',this.value)">${opt("Aktif","Aktif",a.status)}${opt("ALL","Semua",a.status)}</select></label>
+        <div class="tiny muted" style="align-self:flex-end;padding-bottom:10px"><i class="bi bi-calendar-check"></i> ${esc(i)} · ${l} sesi berlangsung · ${F.num(n.n)} catatan</div>
       </div></div>
       <div class="grid-4 section-gap">
-        <div class="card kpi compact"><div class="kpi-label">Kehadiran Keseluruhan</div><div class="kpi-icon"><i class="bi bi-percent"></i></div><div class="kpi-value">${P(tot.n ? tot.H / tot.n * 100 : null)}</div>${bar(tot.n ? tot.H / tot.n * 100 : null)}<div class="kpi-foot mt-1"><span>${F.num(tot.H)} hadir dari ${F.num(tot.n)} catatan</span></div></div>
-        <div class="card kpi compact"><div class="kpi-label">Izin · Sakit · Alpa</div><div class="kpi-icon gold"><i class="bi bi-clipboard-pulse"></i></div><div class="kpi-value" style="font-size:22px">${F.num(tot.I)} · ${F.num(tot.S)} · ${F.num(tot.A)}</div><div class="kpi-foot"><span>Alpa ${P(tot.n ? tot.A / tot.n * 100 : null)} dari catatan</span></div></div>
-        <div class="card kpi compact"><div class="kpi-label">Jenjang Tertinggi</div><div class="kpi-icon"><i class="bi bi-trophy"></i></div>${(() => { const s = shown.filter(c => c.n).sort((x, y) => y.pct - x.pct)[0]; return s ? `<div class="kpi-value" style="font-size:20px">${esc(s.name)}</div><div class="kpi-foot"><span>${P(s.pct)} hadir</span></div>` : '<div class="kpi-value">–</div>'; })()}</div>
-        <div class="card kpi compact accent-gold"><div class="kpi-label">Perlu Perhatian</div><div class="kpi-icon warn"><i class="bi bi-exclamation-triangle"></i></div><div class="kpi-value">${F.num(shown.reduce((s, c) => s + c.perlu, 0))}<small>jamaah</small></div><div class="kpi-foot"><span>Kehadiran di bawah 70%</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Kehadiran Keseluruhan</div><div class="kpi-icon"><i class="bi bi-percent"></i></div><div class="kpi-value">${k(n.n?n.H/n.n*100:null)}</div>${m(n.n?n.H/n.n*100:null)}<div class="kpi-foot mt-1"><span>${F.num(n.H)} hadir dari ${F.num(n.n)} catatan</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Izin · Sakit · Alpa</div><div class="kpi-icon gold"><i class="bi bi-clipboard-pulse"></i></div><div class="kpi-value" style="font-size:22px">${F.num(n.I)} · ${F.num(n.S)} · ${F.num(n.A)}</div><div class="kpi-foot"><span>Alpa ${k(n.n?n.A/n.n*100:null)} dari catatan</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Jenjang Tertinggi</div><div class="kpi-icon"><i class="bi bi-trophy"></i></div>${(()=>{const u=o.filter(b=>b.n).sort((b,h)=>h.pct-b.pct)[0];return u?`<div class="kpi-value" style="font-size:20px">${esc(u.name)}</div><div class="kpi-foot"><span>${k(u.pct)} hadir</span></div>`:'<div class="kpi-value">–</div>'})()}</div>
+        <div class="card kpi compact accent-gold"><div class="kpi-label">Perlu Perhatian</div><div class="kpi-icon warn"><i class="bi bi-exclamation-triangle"></i></div><div class="kpi-value">${F.num(o.reduce((u,b)=>u+b.perlu,0))}<small>jamaah</small></div><div class="kpi-foot"><span>Kehadiran di bawah 70%</span></div></div>
       </div>
       <div class="grid-75 section-gap">
-        <div class="card"><div class="card-head"><div><div class="card-title"><i class="bi bi-layers"></i> Per Jenjang</div><div class="card-sub">${esc(label)} · klik jenjang untuk menyaring daftar jamaah</div></div></div>
-          <div class="khd-jj">${shown.map(c => { const k = c.n ? katHadir(c.pct) : null; return `<button class="khd-jj-row ${f.jenjang === c.name ? 'active' : ''}" onclick="Pages.kehadiran.set('jenjang','${f.jenjang === c.name ? 'ALL' : c.name}')">
-            <span class="khd-jj-name">${jjBadge(c.name)}</span>
-            <span class="grow">${bar(c.pct, JJ_COLOR[c.name])}<span class="tiny muted">H ${c.H} · I ${c.I} · S ${c.S} · A ${c.A} · ${c.aktif}/${c.jamaah} jamaah tercatat${c.perlu ? ` · <b style="color:var(--warn-text)">${c.perlu} perlu perhatian</b>` : ''}</span></span>
-            <span class="khd-pct"><b>${P(c.pct)}</b>${k ? `<span class="badge ${k[2]}">${k[1]}</span>` : '<span class="tiny faint">belum ada data</span>'}</span></button>`; }).join('') || emptyState('bi-people', 'Belum ada jamaah.')}</div></div>
-        <div class="card"><div class="card-head"><div class="card-title"><i class="bi bi-bar-chart"></i> Perbandingan</div></div><div class="chart-box" style="height:${Math.max(220, shown.length * 44)}px"><canvas id="chKhd" aria-label="Grafik persentase kehadiran per jenjang"></canvas></div>
+        <div class="card"><div class="card-head"><div><div class="card-title"><i class="bi bi-layers"></i> Per Jenjang</div><div class="card-sub">${esc(i)} · klik jenjang untuk menyaring daftar jamaah</div></div></div>
+          <div class="khd-jj">${o.map(u=>{const b=u.n?katHadir(u.pct):null;return`<button class="khd-jj-row ${a.jenjang===u.name?"active":""}" onclick="Pages.kehadiran.set('jenjang','${a.jenjang===u.name?"ALL":u.name}')">
+            <span class="khd-jj-name">${jjBadge(u.name)}</span>
+            <span class="grow">${m(u.pct,JJ_COLOR[u.name])}<span class="tiny muted">H ${u.H} · I ${u.I} · S ${u.S} · A ${u.A} · ${u.aktif}/${u.jamaah} jamaah tercatat${u.perlu?` · <b style="color:var(--warn-text)">${u.perlu} perlu perhatian</b>`:""}</span></span>
+            <span class="khd-pct"><b>${k(u.pct)}</b>${b?`<span class="badge ${b[2]}">${b[1]}</span>`:'<span class="tiny faint">belum ada data</span>'}</span></button>`}).join("")||emptyState("bi-people","Belum ada jamaah.")}</div></div>
+        <div class="card"><div class="card-head"><div class="card-title"><i class="bi bi-bar-chart"></i> Perbandingan</div></div><div class="chart-box" style="height:${Math.max(220,o.length*44)}px"><canvas id="chKhd" aria-label="Grafik persentase kehadiran per jenjang"></canvas></div>
           <div class="tiny muted mt-2">Kategori: ≥85% Sangat Baik · ≥70% Baik · ≥50% Perlu Perhatian · &lt;50% Kurang</div></div>
       </div>
-      <div class="card flush section-gap"><div style="padding:18px 20px 0"><div class="card-head"><div><div class="card-title"><i class="bi bi-person-lines-fill"></i> Per Jamaah</div><div class="card-sub">${rows.length} jamaah${f.jenjang !== 'ALL' ? ' · ' + esc(f.jenjang) : ''}</div></div></div>
-        <div class="chips mt-2"><button class="chip ${f.jenjang === 'ALL' ? 'active' : ''}" onclick="Pages.kehadiran.set('jenjang','ALL')">Semua Jenjang</button>${shown.map(c => `<button class="chip ${f.jenjang === c.name ? 'active' : ''}" onclick="Pages.kehadiran.set('jenjang','${c.name}')"><span class="dot" style="background:${JJ_COLOR[c.name]}"></span> ${esc(c.name)}</button>`).join('')}</div>
-        <div class="toolbar mt-3"><label class="search-input"><i class="bi bi-search"></i><input class="input" id="khdSearch" placeholder="Cari nama atau ID jamaah…" value="${attr(f.q)}"></label>
-          ${f.jenjang === 'Caberawit' ? `<select class="select" aria-label="Kelas" onchange="Pages.kehadiran.set('kelas',this.value)">${opt('ALL', 'Semua Kelas', f.kelas)}${KELAS.map(k => opt(k, 'Kelas ' + k, f.kelas)).join('')}</select>` : ''}
-          <select class="select" aria-label="Saring" onchange="Pages.kehadiran.set('only',this.value)">${opt('ALL', 'Semua jamaah', f.only)}${opt('ada', 'Ada catatan', f.only)}${opt('perlu', 'Di bawah 70%', f.only)}${opt('kosong', 'Belum ada catatan', f.only)}</select>
-          <select class="select" aria-label="Urutkan" onchange="Pages.kehadiran.set('sort',this.value)">${opt('jenjang', 'Urut: Jenjang', f.sort)}${opt('pct_desc', 'Urut: % tertinggi', f.sort)}${opt('pct_asc', 'Urut: % terendah', f.sort)}${opt('nama', 'Urut: Nama', f.sort)}</select></div></div>
-        ${rows.length ? `<div class="table-wrap mt-3"><table class="table stack"><thead><tr><th>Jamaah</th><th>Jenjang</th><th class="num">H</th><th class="num">I</th><th class="num">S</th><th class="num">A</th><th style="min-width:200px">Persentase Hadir</th><th>Kategori</th></tr></thead><tbody>
-          ${rows.slice((f.page - 1) * pp, f.page * pp).map(r => { const k = r.n ? katHadir(r.pct) : null; return `<tr>
-            <td class="td-main"><div class="cell-person">${avatar(r.j)}<div><div class="cell-strong">${esc(r.j.Nama_Lengkap)}</div><div class="cell-sub mono">${esc(r.j.ID_Jamaah)}${Store.allKel() ? ' · ' + esc(Store.kelName(r.j.ID_Kelompok)) : ''}</div></div></div></td>
-            <td data-label="Jenjang">${jjBadge(r.j.Jenjang)}${kelasBadge(r.j.Kelas)}</td>
-            <td data-label="Hadir" class="num">${r.H}</td><td data-label="Izin" class="num">${r.I}</td><td data-label="Sakit" class="num">${r.S}</td><td data-label="Alpa" class="num">${r.A ? `<b style="color:var(--bad)">${r.A}</b>` : 0}</td>
-            <td data-label="Persentase"><div class="row" style="gap:10px"><div class="grow">${bar(r.pct, r.n && r.pct < 50 ? 'var(--bad)' : r.n && r.pct < 70 ? 'var(--gold)' : '')}</div><b class="mono" style="min-width:56px;text-align:right">${P(r.pct)}</b></div><div class="tiny muted">${r.n ? r.H + ' dari ' + r.n + ' sesi tercatat' : 'Belum ada catatan pada periode ini'}</div></td>
-            <td data-label="Kategori">${k ? `<span class="badge ${k[2]}">${k[1]}</span>` : '<span class="tiny faint">–</span>'}</td></tr>`; }).join('')}
-        </tbody></table></div><div style="padding:0 20px 16px">${pages > 1 ? `<div class="row mt-3"><span class="tiny muted">Halaman ${f.page} dari ${pages}</span><span class="spacer"></span>
-          <button class="btn btn-light btn-sm" ${f.page <= 1 ? 'disabled' : ''} onclick="S.ui.khd.page--;Pages.kehadiran.render()"><i class="bi bi-chevron-left"></i></button>
-          <button class="btn btn-light btn-sm" ${f.page >= pages ? 'disabled' : ''} onclick="S.ui.khd.page++;Pages.kehadiran.render()"><i class="bi bi-chevron-right"></i></button></div>` : ''}</div>`
-        : `<div style="padding:0 20px 20px">${emptyState('bi-person-x', 'Tidak ada jamaah yang cocok dengan filter.')}</div>`}
-      </div>`;
-    $('#khdSearch').addEventListener('input', debounce(e => { S.ui.khd.q = e.target.value; S.ui.khd.page = 1; const p = e.target.selectionStart; Pages.kehadiran.render(); const i = $('#khdSearch'); i.focus(); i.setSelectionRange(p, p); }, 250));
-    Charts.make('chKhd', {
-      type: 'bar',
-      data: { labels: shown.map(c => c.name), datasets: [{ label: '% Hadir', data: shown.map(c => c.pct == null ? 0 : +c.pct.toFixed(1)), backgroundColor: shown.map(c => JJ_COLOR[c.name]), borderRadius: 6, maxBarThickness: 26 }] },
-      options: { indexAxis: 'y', scales: { x: { min: 0, max: 100, ticks: { callback: v => v + '%' } }, y: { grid: { display: false } } }, plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => ' ' + c.raw + '% hadir' } } } }
-    });
-  },
-  set(k, v) { S.ui.khd[k] = v; if (k === 'jenjang') S.ui.khd.kelas = 'ALL'; S.ui.khd.page = 1; Pages.kehadiran.render(); },
-  setG(k, v) { S.ui.khdg[k] = v; if (k !== 'page') S.ui.khdg.page = 1; Pages.kehadiran.render(); },
-
-  /** Rekap absensi pengajian gabungan: per jenis, per sesi, per jamaah peserta. */
-  computeGab() {
-    const f = S.ui.khd, g = S.ui.khdg, [a, b] = Pages.kehadiran.range(f.per), t = D.today();
-    const own = Store.allKel() ? null : Store.myKel();
-    const aktif = S.d.jamaah.filter(j => j.Status_Aktif === 'Aktif');
-    const sesiAll = S.d.kegiatan.filter(k => isGab(k) && k.Tanggal >= a && k.Tanggal <= b && k.Tanggal <= t)
-      .sort((x, y) => (y.Tanggal + y.Waktu_Mulai).localeCompare(x.Tanggal + x.Waktu_Mulai));
-    const inKel = j => (!own || j.ID_Kelompok === own) && (g.kel === 'ALL' || j.ID_Kelompok === g.kel);
-    const per = new Map(), sesi = [];
-    sesiAll.forEach(k => {
-      const jenis = k.Jenis_Gabungan || 'UMUM', m = S.idx.abs.get(k.ID_Kegiatan) || new Map();
-      const peserta = S.d.jamaah.filter(j => inKel(j) && ((j.Status_Aktif === 'Aktif' && gabPeserta(k, j)) || m.has(j.ID_Jamaah)));
-      const c = { k, jenis, peserta: peserta.length, H: 0, I: 0, S: 0, A: 0, n: 0 };
-      peserta.forEach(j => {
-        const v = m.get(j.ID_Jamaah);
-        if (g.jenis === 'ALL' || g.jenis === jenis) {
-          let r = per.get(j.ID_Jamaah); if (!r) per.set(j.ID_Jamaah, r = { j, H: 0, I: 0, S: 0, A: 0, n: 0, wajib: 0 });
-          r.wajib++; if (v && r[v.s] !== undefined) { r[v.s]++; r.n++; }
-        }
-        if (v && c[v.s] !== undefined) { c[v.s]++; c.n++; }
-      });
-      c.belum = c.peserta - c.n; c.pct = c.n ? c.H / c.n * 100 : null;
-      sesi.push(c);
-    });
-    per.forEach(r => { r.pct = r.n ? r.H / r.n * 100 : null; r.kosong = r.wajib - r.n; });
-    const jenisSum = GAB_JENIS.map(([v, l, ket, ic]) => {
-      const ss = sesi.filter(c => c.jenis === v), o = { v, l, ket, ic, sesi: ss.length, H: 0, I: 0, S: 0, A: 0, n: 0, peserta: aktif.filter(j => inKel(j) && gabCocok(v, j)).length };
-      ss.forEach(c => ['H', 'I', 'S', 'A', 'n'].forEach(x => { o[x] += c[x]; }));
-      o.pct = o.n ? o.H / o.n * 100 : null; o.avg = ss.length ? o.H / ss.length : null;
-      return o;
-    });
-    return { sesi: sesi.filter(c => g.jenis === 'ALL' || c.jenis === g.jenis), per, jenisSum };
-  },
-  gabRows(per) {
-    const g = S.ui.khdg, q = g.q.trim().toLowerCase();
-    const pv = r => (r.n ? r.pct : -1);
-    const sorts = { pct_asc: (x, y) => pv(x) - pv(y) || x.j.Nama_Lengkap.localeCompare(y.j.Nama_Lengkap), pct_desc: (x, y) => pv(y) - pv(x) || x.j.Nama_Lengkap.localeCompare(y.j.Nama_Lengkap),
-      nama: (x, y) => x.j.Nama_Lengkap.localeCompare(y.j.Nama_Lengkap), kel: (x, y) => Store.kelName(x.j.ID_Kelompok).localeCompare(Store.kelName(y.j.ID_Kelompok)) || x.j.Nama_Lengkap.localeCompare(y.j.Nama_Lengkap) };
-    return [...per.values()].filter(r => (!q || (r.j.Nama_Lengkap + ' ' + r.j.ID_Jamaah + ' ' + (r.j.Dapukan || '')).toLowerCase().includes(q)) &&
-      (g.only === 'ALL' || (g.only === 'perlu' ? r.n && r.pct < 70 : g.only === 'alpa' ? r.A > 0 : r.kosong > 0))).sort(sorts[g.sort] || sorts.pct_asc);
-  },
-  renderGab() {
-    const f = S.ui.khd, g = S.ui.khdg, [, , label] = Pages.kehadiran.range(f.per);
-    const { sesi, per, jenisSum } = Pages.kehadiran.computeGab();
-    const rows = Pages.kehadiran.gabRows(per);
-    const pp = 15, pages = Math.max(1, Math.ceil(rows.length / pp));
-    if (g.page > pages) g.page = pages;
-    const months = D.months(D.ym(new Date()), 12).reverse();
-    const bar = (p, c) => `<div class="progress" style="height:8px"><span style="width:${p == null ? 0 : p.toFixed(1)}%;background:${c || 'var(--primary)'}"></span></div>`;
-    const P = p => (p == null ? '–' : p.toFixed(1).replace('.', ',') + '%');
-    const tot = sesi.reduce((o, c) => { ['H', 'I', 'S', 'A', 'n', 'peserta', 'belum'].forEach(x => { o[x] += c[x]; }); return o; }, { H: 0, I: 0, S: 0, A: 0, n: 0, peserta: 0, belum: 0 });
-    const jl = g.jenis === 'ALL' ? 'Semua jenis' : gabJenis({ Jenis_Gabungan: g.jenis })[1];
-    $('#page-kehadiran').innerHTML = pageHead('Keuangan & Laporan <i class="bi bi-chevron-right"></i> <b>Persentase Kehadiran</b>', 'Rekap Pengajian Gabungan',
-      `Rekap absen Pengajian Muda-mudi Desa, MT/MS, Ibu-ibu & Keputrian, Pengurus, dan Gabungan umum — ${esc(Store.allKel() ? 'semua kelompok' : Store.kelName(Store.myKel()))}.`,
-      `<button class="btn btn-light" onclick="Pages.kehadiran.exportGab()"><i class="bi bi-file-earmark-spreadsheet"></i> Ekspor Excel</button><button class="btn btn-light" onclick="Pages.kehadiran.printGab()"><i class="bi bi-printer"></i> Cetak</button>`) + Pages.kehadiran.tabs() + `
+      <div class="card flush section-gap"><div style="padding:18px 20px 0"><div class="card-head"><div><div class="card-title"><i class="bi bi-person-lines-fill"></i> Per Jamaah</div><div class="card-sub">${d.length} jamaah${a.jenjang!=="ALL"?" · "+esc(a.jenjang):""}</div></div></div>
+        <div class="chips mt-2"><button class="chip ${a.jenjang==="ALL"?"active":""}" onclick="Pages.kehadiran.set('jenjang','ALL')">Semua Jenjang</button>${o.map(u=>`<button class="chip ${a.jenjang===u.name?"active":""}" onclick="Pages.kehadiran.set('jenjang','${u.name}')"><span class="dot" style="background:${JJ_COLOR[u.name]}"></span> ${esc(u.name)}</button>`).join("")}</div>
+        <div class="toolbar mt-3"><label class="search-input"><i class="bi bi-search"></i><input class="input" id="khdSearch" placeholder="Cari nama atau ID jamaah…" value="${attr(a.q)}"></label>
+          ${a.jenjang==="Caberawit"?`<select class="select" aria-label="Kelas" onchange="Pages.kehadiran.set('kelas',this.value)">${opt("ALL","Semua Kelas",a.kelas)}${KELAS.map(u=>opt(u,"Kelas "+u,a.kelas)).join("")}</select>`:""}
+          <select class="select" aria-label="Saring" onchange="Pages.kehadiran.set('only',this.value)">${opt("ALL","Semua jamaah",a.only)}${opt("ada","Ada catatan",a.only)}${opt("perlu","Di bawah 70%",a.only)}${opt("kosong","Belum ada catatan",a.only)}</select>
+          <select class="select" aria-label="Urutkan" onchange="Pages.kehadiran.set('sort',this.value)">${opt("jenjang","Urut: Jenjang",a.sort)}${opt("pct_desc","Urut: % tertinggi",a.sort)}${opt("pct_asc","Urut: % terendah",a.sort)}${opt("nama","Urut: Nama",a.sort)}</select></div></div>
+        ${d.length?`<div class="table-wrap mt-3"><table class="table stack"><thead><tr><th>Jamaah</th><th>Jenjang</th><th class="num">H</th><th class="num">I</th><th class="num">S</th><th class="num">A</th><th style="min-width:200px">Persentase Hadir</th><th>Kategori</th></tr></thead><tbody>
+          ${d.slice((a.page-1)*c,a.page*c).map(u=>{const b=u.n?katHadir(u.pct):null;return`<tr>
+            <td class="td-main"><div class="cell-person">${avatar(u.j)}<div><div class="cell-strong">${esc(u.j.Nama_Lengkap)}</div><div class="cell-sub mono">${esc(u.j.ID_Jamaah)}${Store.allKel()?" · "+esc(Store.kelName(u.j.ID_Kelompok)):""}</div></div></div></td>
+            <td data-label="Jenjang">${jjBadge(u.j.Jenjang)}${kelasBadge(u.j.Kelas)}</td>
+            <td data-label="Hadir" class="num">${u.H}</td><td data-label="Izin" class="num">${u.I}</td><td data-label="Sakit" class="num">${u.S}</td><td data-label="Alpa" class="num">${u.A?`<b style="color:var(--bad)">${u.A}</b>`:0}</td>
+            <td data-label="Persentase"><div class="row" style="gap:10px"><div class="grow">${m(u.pct,u.n&&u.pct<50?"var(--bad)":u.n&&u.pct<70?"var(--gold)":"")}</div><b class="mono" style="min-width:56px;text-align:right">${k(u.pct)}</b></div><div class="tiny muted">${u.n?u.H+" dari "+u.n+" sesi tercatat":"Belum ada catatan pada periode ini"}</div></td>
+            <td data-label="Kategori">${b?`<span class="badge ${b[2]}">${b[1]}</span>`:'<span class="tiny faint">–</span>'}</td></tr>`}).join("")}
+        </tbody></table></div><div style="padding:0 20px 16px">${r>1?`<div class="row mt-3"><span class="tiny muted">Halaman ${a.page} dari ${r}</span><span class="spacer"></span>
+          <button class="btn btn-light btn-sm" ${a.page<=1?"disabled":""} onclick="S.ui.khd.page--;Pages.kehadiran.render()"><i class="bi bi-chevron-left"></i></button>
+          <button class="btn btn-light btn-sm" ${a.page>=r?"disabled":""} onclick="S.ui.khd.page++;Pages.kehadiran.render()"><i class="bi bi-chevron-right"></i></button></div>`:""}</div>`:`<div style="padding:0 20px 20px">${emptyState("bi-person-x","Tidak ada jamaah yang cocok dengan filter.")}</div>`}
+      </div>`,$("#khdSearch").addEventListener("input",debounce(u=>{S.ui.khd.q=u.target.value,S.ui.khd.page=1;const b=u.target.selectionStart;Pages.kehadiran.render();const h=$("#khdSearch");h.focus(),h.setSelectionRange(b,b)},250)),Charts.make("chKhd",{type:"bar",data:{labels:o.map(u=>u.name),datasets:[{label:"% Hadir",data:o.map(u=>u.pct==null?0:+u.pct.toFixed(1)),backgroundColor:o.map(u=>JJ_COLOR[u.name]),borderRadius:6,maxBarThickness:26}]},options:{indexAxis:"y",scales:{x:{min:0,max:100,ticks:{callback:u=>u+"%"}},y:{grid:{display:!1}}},plugins:{legend:{display:!1},tooltip:{callbacks:{label:u=>" "+u.raw+"% hadir"}}}}})},set(e,a){S.ui.khd[e]=a,e==="jenjang"&&(S.ui.khd.kelas="ALL"),S.ui.khd.page=1,Pages.kehadiran.render()},setG(e,a){S.ui.khdg[e]=a,e!=="page"&&(S.ui.khdg.page=1),Pages.kehadiran.render()},computeGab(){const e=S.ui.khd,a=S.ui.khdg,[i,t]=Pages.kehadiran.range(e.per),s=D.today(),l=Store.allKel()?null:Store.myKel(),n=S.d.jamaah.filter(m=>m.Status_Aktif==="Aktif"),o=S.d.kegiatan.filter(m=>isGab(m)&&m.Tanggal>=i&&m.Tanggal<=t&&m.Tanggal<=s).sort((m,k)=>(k.Tanggal+k.Waktu_Mulai).localeCompare(m.Tanggal+m.Waktu_Mulai)),d=m=>(!l||m.ID_Kelompok===l)&&(a.kel==="ALL"||m.ID_Kelompok===a.kel),c=new Map,r=[];o.forEach(m=>{const k=m.Jenis_Gabungan||"UMUM",u=S.idx.abs.get(m.ID_Kegiatan)||new Map,b=S.d.jamaah.filter(_=>d(_)&&(_.Status_Aktif==="Aktif"&&gabPeserta(m,_)||u.has(_.ID_Jamaah))),h={k:m,jenis:k,peserta:b.length,H:0,I:0,S:0,A:0,n:0};b.forEach(_=>{const g=u.get(_.ID_Jamaah);if(a.jenis==="ALL"||a.jenis===k){let v=c.get(_.ID_Jamaah);v||c.set(_.ID_Jamaah,v={j:_,H:0,I:0,S:0,A:0,n:0,wajib:0}),v.wajib++,g&&v[g.s]!==void 0&&(v[g.s]++,v.n++)}g&&h[g.s]!==void 0&&(h[g.s]++,h.n++)}),h.belum=h.peserta-h.n,h.pct=h.n?h.H/h.n*100:null,r.push(h)}),c.forEach(m=>{m.pct=m.n?m.H/m.n*100:null,m.kosong=m.wajib-m.n});const p=GAB_JENIS.map(([m,k,u,b])=>{const h=r.filter(g=>g.jenis===m),_={v:m,l:k,ket:u,ic:b,sesi:h.length,H:0,I:0,S:0,A:0,n:0,peserta:n.filter(g=>d(g)&&gabCocok(m,g)).length};return h.forEach(g=>["H","I","S","A","n"].forEach(v=>{_[v]+=g[v]})),_.pct=_.n?_.H/_.n*100:null,_.avg=h.length?_.H/h.length:null,_});return{sesi:r.filter(m=>a.jenis==="ALL"||m.jenis===a.jenis),per:c,jenisSum:p}},gabRows(e){const a=S.ui.khdg,i=a.q.trim().toLowerCase(),t=l=>l.n?l.pct:-1,s={pct_asc:(l,n)=>t(l)-t(n)||l.j.Nama_Lengkap.localeCompare(n.j.Nama_Lengkap),pct_desc:(l,n)=>t(n)-t(l)||l.j.Nama_Lengkap.localeCompare(n.j.Nama_Lengkap),nama:(l,n)=>l.j.Nama_Lengkap.localeCompare(n.j.Nama_Lengkap),kel:(l,n)=>Store.kelName(l.j.ID_Kelompok).localeCompare(Store.kelName(n.j.ID_Kelompok))||l.j.Nama_Lengkap.localeCompare(n.j.Nama_Lengkap)};return[...e.values()].filter(l=>(!i||(l.j.Nama_Lengkap+" "+l.j.ID_Jamaah+" "+(l.j.Dapukan||"")).toLowerCase().includes(i))&&(a.only==="ALL"||(a.only==="perlu"?l.n&&l.pct<70:a.only==="alpa"?l.A>0:l.kosong>0))).sort(s[a.sort]||s.pct_asc)},renderGab(){const e=S.ui.khd,a=S.ui.khdg,[,,i]=Pages.kehadiran.range(e.per),{sesi:t,per:s,jenisSum:l}=Pages.kehadiran.computeGab(),n=Pages.kehadiran.gabRows(s),o=15,d=Math.max(1,Math.ceil(n.length/o));a.page>d&&(a.page=d);const c=D.months(D.ym(new Date),12).reverse(),r=(u,b)=>`<div class="progress" style="height:8px"><span style="width:${u==null?0:u.toFixed(1)}%;background:${b||"var(--primary)"}"></span></div>`,p=u=>u==null?"–":u.toFixed(1).replace(".",",")+"%",m=t.reduce((u,b)=>(["H","I","S","A","n","peserta","belum"].forEach(h=>{u[h]+=b[h]}),u),{H:0,I:0,S:0,A:0,n:0,peserta:0,belum:0}),k=a.jenis==="ALL"?"Semua jenis":gabJenis({Jenis_Gabungan:a.jenis})[1];$("#page-kehadiran").innerHTML=pageHead('Keuangan & Laporan <i class="bi bi-chevron-right"></i> <b>Persentase Kehadiran</b>',"Rekap Pengajian Gabungan",`Rekap absen Pengajian Muda-mudi Desa, MT/MS, Ibu-ibu & Keputrian, Pengurus, dan Gabungan umum — ${esc(Store.allKel()?"semua kelompok":Store.kelName(Store.myKel()))}.`,'<button class="btn btn-light" onclick="Pages.kehadiran.exportGab()"><i class="bi bi-file-earmark-spreadsheet"></i> Ekspor Excel</button><button class="btn btn-light" onclick="Pages.kehadiran.printGab()"><i class="bi bi-printer"></i> Cetak</button>')+Pages.kehadiran.tabs()+`
       <div class="card"><div class="toolbar">
         <label class="field" style="flex:0 1 220px"><span class="field-label tiny muted">Periode</span><select class="select" onchange="Pages.kehadiran.set('per',this.value)">
-          ${[['bulan', 'Bulan ini'], ['3', '3 bulan terakhir'], ['6', '6 bulan terakhir'], ['12', '12 bulan terakhir'], ['all', 'Semua waktu']].map(([v, l]) => opt(v, l, f.per)).join('')}
-          <optgroup label="Per bulan">${months.map(m => opt(m, D.monthLabel(m), f.per)).join('')}</optgroup></select></label>
-        <label class="field" style="flex:0 1 260px"><span class="field-label tiny muted">Jenis pengajian</span><select class="select" onchange="Pages.kehadiran.setG('jenis',this.value)">${opt('ALL', 'Semua jenis', g.jenis)}${GAB_JENIS.map(x => opt(x[0], x[1], g.jenis)).join('')}</select></label>
-        ${Store.allKel() ? `<label class="field" style="flex:0 1 220px"><span class="field-label tiny muted">Kelompok</span><select class="select" onchange="Pages.kehadiran.setG('kel',this.value)">${opt('ALL', 'Semua Kelompok', g.kel)}${S.d.kelompok.map(k => opt(k.ID_Kelompok, k.Nama_Kelompok, g.kel)).join('')}</select></label>` : ''}
-        <div class="tiny muted" style="align-self:flex-end;padding-bottom:10px"><i class="bi bi-calendar-check"></i> ${esc(label)} · ${sesi.length} sesi · ${F.num(tot.n)} catatan</div>
+          ${[["bulan","Bulan ini"],["3","3 bulan terakhir"],["6","6 bulan terakhir"],["12","12 bulan terakhir"],["all","Semua waktu"]].map(([u,b])=>opt(u,b,e.per)).join("")}
+          <optgroup label="Per bulan">${c.map(u=>opt(u,D.monthLabel(u),e.per)).join("")}</optgroup></select></label>
+        <label class="field" style="flex:0 1 260px"><span class="field-label tiny muted">Jenis pengajian</span><select class="select" onchange="Pages.kehadiran.setG('jenis',this.value)">${opt("ALL","Semua jenis",a.jenis)}${GAB_JENIS.map(u=>opt(u[0],u[1],a.jenis)).join("")}</select></label>
+        ${Store.allKel()?`<label class="field" style="flex:0 1 220px"><span class="field-label tiny muted">Kelompok</span><select class="select" onchange="Pages.kehadiran.setG('kel',this.value)">${opt("ALL","Semua Kelompok",a.kel)}${S.d.kelompok.map(u=>opt(u.ID_Kelompok,u.Nama_Kelompok,a.kel)).join("")}</select></label>`:""}
+        <div class="tiny muted" style="align-self:flex-end;padding-bottom:10px"><i class="bi bi-calendar-check"></i> ${esc(i)} · ${t.length} sesi · ${F.num(m.n)} catatan</div>
       </div></div>
-      <div class="gab-sum section-gap">${jenisSum.map(o => `<button class="card gab-card ${g.jenis === o.v ? 'active' : ''}" onclick="Pages.kehadiran.setG('jenis','${g.jenis === o.v ? 'ALL' : o.v}')">
-          <div class="row"><span class="gab-ic"><i class="bi ${o.ic}"></i></span><b class="grow">${esc(o.l)}</b></div>
-          <div class="kpi-value" style="font-size:24px;margin-top:8px">${P(o.pct)}</div>${bar(o.pct)}
-          <div class="tiny muted mt-2">${o.sesi} sesi · rata-rata ${o.avg == null ? '–' : o.avg.toFixed(1).replace('.', ',')} hadir/sesi · ${o.peserta} peserta</div></button>`).join('')}</div>
+      <div class="gab-sum section-gap">${l.map(u=>`<button class="card gab-card ${a.jenis===u.v?"active":""}" onclick="Pages.kehadiran.setG('jenis','${a.jenis===u.v?"ALL":u.v}')">
+          <div class="row"><span class="gab-ic"><i class="bi ${u.ic}"></i></span><b class="grow">${esc(u.l)}</b></div>
+          <div class="kpi-value" style="font-size:24px;margin-top:8px">${p(u.pct)}</div>${r(u.pct)}
+          <div class="tiny muted mt-2">${u.sesi} sesi · rata-rata ${u.avg==null?"–":u.avg.toFixed(1).replace(".",",")} hadir/sesi · ${u.peserta} peserta</div></button>`).join("")}</div>
       <div class="grid-4 section-gap">
-        <div class="card kpi compact"><div class="kpi-label">Kehadiran ${esc(jl)}</div><div class="kpi-icon"><i class="bi bi-percent"></i></div><div class="kpi-value">${P(tot.n ? tot.H / tot.n * 100 : null)}</div>${bar(tot.n ? tot.H / tot.n * 100 : null)}</div>
-        <div class="card kpi compact"><div class="kpi-label">Hadir · Izin · Sakit · Alpa</div><div class="kpi-icon gold"><i class="bi bi-clipboard-pulse"></i></div><div class="kpi-value" style="font-size:22px">${F.num(tot.H)} · ${F.num(tot.I)} · ${F.num(tot.S)} · ${F.num(tot.A)}</div></div>
-        <div class="card kpi compact"><div class="kpi-label">Rata-rata Hadir / Sesi</div><div class="kpi-icon"><i class="bi bi-people"></i></div><div class="kpi-value">${sesi.length ? (tot.H / sesi.length).toFixed(1).replace('.', ',') : '–'}<small>orang</small></div></div>
-        <div class="card kpi compact accent-gold"><div class="kpi-label">Belum Dicatat</div><div class="kpi-icon warn"><i class="bi bi-hourglass-split"></i></div><div class="kpi-value">${F.num(tot.belum)}<small>dari ${F.num(tot.peserta)}</small></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Kehadiran ${esc(k)}</div><div class="kpi-icon"><i class="bi bi-percent"></i></div><div class="kpi-value">${p(m.n?m.H/m.n*100:null)}</div>${r(m.n?m.H/m.n*100:null)}</div>
+        <div class="card kpi compact"><div class="kpi-label">Hadir · Izin · Sakit · Alpa</div><div class="kpi-icon gold"><i class="bi bi-clipboard-pulse"></i></div><div class="kpi-value" style="font-size:22px">${F.num(m.H)} · ${F.num(m.I)} · ${F.num(m.S)} · ${F.num(m.A)}</div></div>
+        <div class="card kpi compact"><div class="kpi-label">Rata-rata Hadir / Sesi</div><div class="kpi-icon"><i class="bi bi-people"></i></div><div class="kpi-value">${t.length?(m.H/t.length).toFixed(1).replace(".",","):"–"}<small>orang</small></div></div>
+        <div class="card kpi compact accent-gold"><div class="kpi-label">Belum Dicatat</div><div class="kpi-icon warn"><i class="bi bi-hourglass-split"></i></div><div class="kpi-value">${F.num(m.belum)}<small>dari ${F.num(m.peserta)}</small></div></div>
       </div>
-      <div class="card flush section-gap"><div style="padding:18px 20px 0"><div class="card-head"><div><div class="card-title"><i class="bi bi-calendar-week"></i> Per Sesi</div><div class="card-sub">${esc(jl)} · ${esc(label)} · klik baris untuk membuka absensinya</div></div></div></div>
-        ${sesi.length ? `<div class="table-wrap"><table class="table stack"><thead><tr><th>Tanggal</th><th>Pengajian</th><th class="num">Peserta</th><th class="num">H</th><th class="num">I</th><th class="num">S</th><th class="num">A</th><th class="num">Belum</th><th style="min-width:170px">% Hadir</th></tr></thead><tbody>
-          ${sesi.map(c => `<tr class="clickable" onclick="S.ui.abs.kegId='${c.k.ID_Kegiatan}';S.ui.abs.gk='ALL';S.ui.abs.gj='ALL';Router.go('absensi')">
-            <td data-label="Tanggal"><div class="cell-strong">${esc(D.short(c.k.Tanggal))}</div><div class="cell-sub">${esc(c.k.Waktu_Mulai)}–${esc(c.k.Waktu_Selesai)}</div></td>
-            <td class="td-main"><div class="cell-strong">${esc(c.k.Nama_Kegiatan)}</div><div class="cell-sub"><i class="bi ${gabJenis(c.k)[3]}"></i> ${esc(gabJenis(c.k)[1])}${c.k.Tempat ? ' · ' + esc(c.k.Tempat) : ''}</div>${susunan(c.k).map((x, i) => `<div class="cell-sub">${i + 1}. ${esc(x.m)} · <b>${esc(x.p)}</b> · ${menit(x.d)}</div>`).join('')}</td>
-            <td data-label="Peserta" class="num">${c.peserta}</td><td data-label="Hadir" class="num"><b>${c.H}</b></td><td data-label="Izin" class="num">${c.I}</td><td data-label="Sakit" class="num">${c.S}</td><td data-label="Alpa" class="num">${c.A ? `<b style="color:var(--bad)">${c.A}</b>` : 0}</td><td data-label="Belum" class="num">${c.belum ? `<span style="color:var(--warn-text)">${c.belum}</span>` : 0}</td>
-            <td data-label="% Hadir"><div class="row" style="gap:10px"><div class="grow">${bar(c.pct)}</div><b class="mono" style="min-width:56px;text-align:right">${P(c.pct)}</b></div></td></tr>`).join('')}
-          </tbody></table></div>` : `<div style="padding:0 20px 20px">${emptyState('bi-calendar-x', 'Belum ada sesi pengajian gabungan yang berlangsung pada periode ini.')}</div>`}
+      <div class="card flush section-gap"><div style="padding:18px 20px 0"><div class="card-head"><div><div class="card-title"><i class="bi bi-calendar-week"></i> Per Sesi</div><div class="card-sub">${esc(k)} · ${esc(i)} · klik baris untuk membuka absensinya</div></div></div></div>
+        ${t.length?`<div class="table-wrap"><table class="table stack"><thead><tr><th>Tanggal</th><th>Pengajian</th><th class="num">Peserta</th><th class="num">H</th><th class="num">I</th><th class="num">S</th><th class="num">A</th><th class="num">Belum</th><th style="min-width:170px">% Hadir</th></tr></thead><tbody>
+          ${t.map(u=>`<tr class="clickable" onclick="S.ui.abs.kegId='${u.k.ID_Kegiatan}';S.ui.abs.gk='ALL';S.ui.abs.gj='ALL';Router.go('absensi')">
+            <td data-label="Tanggal"><div class="cell-strong">${esc(D.short(u.k.Tanggal))}</div><div class="cell-sub">${esc(u.k.Waktu_Mulai)}–${esc(u.k.Waktu_Selesai)}</div></td>
+            <td class="td-main"><div class="cell-strong">${esc(u.k.Nama_Kegiatan)}</div><div class="cell-sub"><i class="bi ${gabJenis(u.k)[3]}"></i> ${esc(gabJenis(u.k)[1])}${u.k.Tempat?" · "+esc(u.k.Tempat):""}</div>${susunan(u.k).map((b,h)=>`<div class="cell-sub">${h+1}. ${esc(b.m)} · <b>${esc(b.p)}</b> · ${menit(b.d)}</div>`).join("")}</td>
+            <td data-label="Peserta" class="num">${u.peserta}</td><td data-label="Hadir" class="num"><b>${u.H}</b></td><td data-label="Izin" class="num">${u.I}</td><td data-label="Sakit" class="num">${u.S}</td><td data-label="Alpa" class="num">${u.A?`<b style="color:var(--bad)">${u.A}</b>`:0}</td><td data-label="Belum" class="num">${u.belum?`<span style="color:var(--warn-text)">${u.belum}</span>`:0}</td>
+            <td data-label="% Hadir"><div class="row" style="gap:10px"><div class="grow">${r(u.pct)}</div><b class="mono" style="min-width:56px;text-align:right">${p(u.pct)}</b></div></td></tr>`).join("")}
+          </tbody></table></div>`:`<div style="padding:0 20px 20px">${emptyState("bi-calendar-x","Belum ada sesi pengajian gabungan yang berlangsung pada periode ini.")}</div>`}
       </div>
-      <div class="card flush section-gap"><div style="padding:18px 20px 0"><div class="card-head"><div><div class="card-title"><i class="bi bi-person-lines-fill"></i> Per Jamaah Peserta</div><div class="card-sub">${rows.length} jamaah · ${esc(jl)} · % hadir = Hadir ÷ (H + I + S + A)</div></div></div>
-        <div class="toolbar mt-2"><label class="search-input"><i class="bi bi-search"></i><input class="input" id="khdgSearch" placeholder="Cari nama, ID, atau dapukan…" value="${attr(g.q)}"></label>
-          <select class="select" aria-label="Saring" onchange="Pages.kehadiran.setG('only',this.value)">${opt('ALL', 'Semua peserta', g.only)}${opt('perlu', 'Di bawah 70%', g.only)}${opt('alpa', 'Pernah alpa', g.only)}${opt('belum', 'Ada sesi belum dicatat', g.only)}</select>
-          <select class="select" aria-label="Urutkan" onchange="Pages.kehadiran.setG('sort',this.value)">${opt('pct_asc', 'Urut: % terendah', g.sort)}${opt('pct_desc', 'Urut: % tertinggi', g.sort)}${opt('nama', 'Urut: Nama', g.sort)}${opt('kel', 'Urut: Kelompok', g.sort)}</select></div></div>
-        ${rows.length ? `<div class="table-wrap mt-3"><table class="table stack"><thead><tr><th>Jamaah</th><th>Jenjang / Dapukan</th><th class="num">Sesi</th><th class="num">H</th><th class="num">I</th><th class="num">S</th><th class="num">A</th><th class="num">Belum</th><th style="min-width:180px">% Hadir</th><th>Kategori</th></tr></thead><tbody>
-          ${rows.slice((g.page - 1) * pp, g.page * pp).map(r => { const k = r.n ? katHadir(r.pct) : null; return `<tr>
-            <td class="td-main"><div class="cell-person">${avatar(r.j)}<div><div class="cell-strong">${esc(r.j.Nama_Lengkap)}</div><div class="cell-sub mono">${esc(r.j.ID_Jamaah)} · ${esc(Store.kelName(r.j.ID_Kelompok))}</div></div></div></td>
-            <td data-label="Jenjang">${jjBadge(r.j.Jenjang)}${jkBadge(r.j.Jenis_Kelamin)}${r.j.Dapukan ? `<div class="mt-1 row-wrap" style="gap:4px">${dpkBadges(r.j.Dapukan)}</div>` : ''}</td>
-            <td data-label="Sesi" class="num">${r.wajib}</td><td data-label="Hadir" class="num"><b>${r.H}</b></td><td data-label="Izin" class="num">${r.I}</td><td data-label="Sakit" class="num">${r.S}</td><td data-label="Alpa" class="num">${r.A ? `<b style="color:var(--bad)">${r.A}</b>` : 0}</td><td data-label="Belum" class="num">${r.kosong || 0}</td>
-            <td data-label="Persentase"><div class="row" style="gap:10px"><div class="grow">${bar(r.pct, r.n && r.pct < 50 ? 'var(--bad)' : r.n && r.pct < 70 ? 'var(--gold)' : '')}</div><b class="mono" style="min-width:56px;text-align:right">${P(r.pct)}</b></div></td>
-            <td data-label="Kategori">${k ? `<span class="badge ${k[2]}">${k[1]}</span>` : '<span class="tiny faint">–</span>'}</td></tr>`; }).join('')}
-        </tbody></table></div><div style="padding:0 20px 16px">${pages > 1 ? `<div class="row mt-3"><span class="tiny muted">Halaman ${g.page} dari ${pages}</span><span class="spacer"></span>
-          <button class="btn btn-light btn-sm" ${g.page <= 1 ? 'disabled' : ''} onclick="Pages.kehadiran.setG('page',${g.page - 1})"><i class="bi bi-chevron-left"></i></button>
-          <button class="btn btn-light btn-sm" ${g.page >= pages ? 'disabled' : ''} onclick="Pages.kehadiran.setG('page',${g.page + 1})"><i class="bi bi-chevron-right"></i></button></div>` : ''}</div>`
-        : `<div style="padding:0 20px 20px">${emptyState('bi-person-x', 'Belum ada peserta pada sesi gabungan periode ini.')}</div>`}
-      </div>`;
-    $('#khdgSearch').addEventListener('input', debounce(e => { S.ui.khdg.q = e.target.value; S.ui.khdg.page = 1; const p = e.target.selectionStart; Pages.kehadiran.render(); const i = $('#khdgSearch'); i.focus(); i.setSelectionRange(p, p); }, 250));
-  },
-  gabSheets() {
-    const { sesi, per, jenisSum } = Pages.kehadiran.computeGab();
-    const r1 = n => (n == null ? '' : Math.round(n * 10) / 10);
-    return {
-      a: jenisSum.map(o => ({ 'Jenis Pengajian': o.l, 'Peserta': o.ket, 'Jumlah Peserta Aktif': o.peserta, 'Sesi': o.sesi, 'Hadir': o.H, 'Izin': o.I, 'Sakit': o.S, 'Alpa': o.A, '% Hadir': r1(o.pct), 'Rata-rata Hadir/Sesi': r1(o.avg) })),
-      b: sesi.map(c => ({ 'Tanggal': c.k.Tanggal, 'Waktu': c.k.Waktu_Mulai + '–' + c.k.Waktu_Selesai, 'Pengajian': c.k.Nama_Kegiatan, 'Jenis': gabJenis(c.k)[1], 'Tempat': c.k.Tempat || '', 'Materi · Pengajar · Durasi': susunan(c.k).map((x, i) => (i + 1) + '. ' + x.m + ' — ' + x.p + ' (' + x.d + ' mnt)').join('; '), 'Peserta': c.peserta, 'Hadir': c.H, 'Izin': c.I, 'Sakit': c.S, 'Alpa': c.A, 'Belum Dicatat': c.belum, '% Hadir': r1(c.pct) })),
-      c: Pages.kehadiran.gabRows(per).map(r => ({ 'ID Jamaah': r.j.ID_Jamaah, 'Nama': r.j.Nama_Lengkap, 'L/P': jkLabel(r.j.Jenis_Kelamin), 'Jenjang': r.j.Jenjang, 'Dapukan': r.j.Dapukan || '', 'Kelompok': Store.kelName(r.j.ID_Kelompok),
-        'Sesi': r.wajib, 'Hadir': r.H, 'Izin': r.I, 'Sakit': r.S, 'Alpa': r.A, 'Belum Dicatat': r.kosong, '% Hadir': r1(r.pct), 'Kategori': r.n ? katHadir(r.pct)[1] : '' }))
-    };
-  },
-  exportGab() {
-    const [, , label] = Pages.kehadiran.range(S.ui.khd.per), x = Pages.kehadiran.gabSheets();
-    Excel.export('Rekap_Pengajian_Gabungan_' + label.replace(/\W+/g, '_') + '_' + D.today(), [{ name: 'Per Jenis', rows: x.a }, { name: 'Per Sesi', rows: x.b }, { name: 'Per Jamaah', rows: x.c }]);
-  },
-  /** Cetak rekap (jendela cetak browser; bisa disimpan sebagai PDF). */
-  printGab() {
-    const [, , label] = Pages.kehadiran.range(S.ui.khd.per), x = Pages.kehadiran.gabSheets(), g = S.ui.khdg;
-    const tbl = (title, rows) => rows.length ? `<h3>${esc(title)}</h3><table class="rk"><thead><tr>${Object.keys(rows[0]).map(h => `<th>${esc(h)}</th>`).join('')}</tr></thead><tbody>${rows.map(r => `<tr>${Object.values(r).map(v => `<td>${esc(v)}</td>`).join('')}</tr>`).join('')}</tbody></table>` : '';
-    let pa = $('#printArea');
-    if (!pa) { pa = document.createElement('div'); pa.id = 'printArea'; document.body.appendChild(pa); }
-    pa.innerHTML = `<div class="rk-doc"><h2>Rekap Absensi Pengajian Gabungan</h2><p>${esc(IdCard.org())} · ${esc(label)} · ${esc(g.jenis === 'ALL' ? 'Semua jenis' : gabJenis({ Jenis_Gabungan: g.jenis })[1])}${g.kel !== 'ALL' ? ' · ' + esc(Store.kelName(g.kel)) : ''} · dicetak ${esc(D.long(D.today()))}</p>
-      ${tbl('Ringkasan per jenis', x.a)}${tbl('Per sesi', x.b)}${tbl('Per jamaah peserta', x.c.map(r => { const o = Object.assign({}, r); delete o['ID Jamaah']; return o; }))}</div>`;
-    document.body.classList.add('printing');
-    const done = () => { document.body.classList.remove('printing'); window.removeEventListener('afterprint', done); };
-    window.addEventListener('afterprint', done);
-    setTimeout(() => { try { window.print(); } catch (e) { UI.toast('Browser tidak mengizinkan cetak dari halaman ini.', 'warn'); } setTimeout(done, 1500); }, 300);
-  },
-  exportXlsx() {
-    const { per, jj } = Pages.kehadiran.compute(), [, , label] = Pages.kehadiran.range(S.ui.khd.per);
-    const r1 = n => (n == null ? '' : Math.round(n * 10) / 10);
-    const a = jj.filter(c => c.jamaah).map(c => ({ 'Jenjang': c.name, 'Jumlah Jamaah': c.jamaah, 'Jamaah Tercatat': c.aktif, 'Hadir': c.H, 'Izin': c.I, 'Sakit': c.S, 'Alpa': c.A, 'Total Catatan': c.n, '% Hadir': r1(c.pct), 'Kategori': c.n ? katHadir(c.pct)[1] : '', 'Jamaah < 70%': c.perlu }));
-    const b = Pages.kehadiran.rows(per).map(r => ({ 'ID Jamaah': r.j.ID_Jamaah, 'Nama': r.j.Nama_Lengkap, 'Jenjang': r.j.Jenjang, 'Kelas': r.j.Kelas || '', 'Kelompok': Store.kelName(r.j.ID_Kelompok),
-      'Hadir': r.H, 'Izin': r.I, 'Sakit': r.S, 'Alpa': r.A, 'Total Catatan': r.n, '% Hadir': r1(r.pct), 'Kategori': r.n ? katHadir(r.pct)[1] : '' }));
-    Excel.export('Persentase_Kehadiran_' + label.replace(/\W+/g, '_') + '_' + D.today(), [{ name: 'Per Jenjang', rows: a }, { name: 'Per Jamaah', rows: b }]);
-  }
-};
-
-/* ───────────────────────── JURNAL KBM (catatan pembelajaran per sesi) ───────────────────────── */
-const DRIVE_THUMB = 'https:' + '/' + '/drive.google.com/thumbnail?sz=w400&id=';
-const Jurnal = {
-  FOTO_MAKS: 4,
-  /** Boleh mengisi: Guru (jenjang ajar), Admin Kelompok, Admin PPG (tanpa Dewasa), Master Admin (termasuk gabungan). */
-  can(k) {
-    if (!k || !S.user || Store.isPenerobos() || Store.isPnrKel() || Store.absJK() || k.Tanggal > D.today()) return false;
-    if (isGab(k)) return Store.isMaster();
-    if (isPK(k)) return Store.canPK() && Store.inScope(k);
-    return Store.inScope(k) && Store.jj().includes(k.Jenjang);
-  },
-  /** Sesi yang tampil di halaman jurnal untuk akun ini. */
-  visible(k) { return isGab(k) ? !Store.isSuper() : isPK(k) ? Store.canPK() : Store.jj().includes(k.Jenjang); },
-  foto(r) { return Lampiran.list(r && r.Foto); },
-  terisi(r) { return !!(r && (r.Materi_Tersampaikan || r.Ringkasan)); },
-  stat(k) {
-    const m = S.idx.abs.get(k.ID_Kegiatan), c = { H: 0, I: 0, S: 0, A: 0, n: 0 };
-    if (m) m.forEach(v => { if (c[v.s] !== undefined) { c[v.s]++; c.n++; } });
-    c.pct = c.n ? c.H / c.n * 100 : null;
-    return c;
-  },
-  rencana(k) { return kegMateri(k).map(x => x.mat ? x.mat.Nama_Materi : '').filter(Boolean).join('; '); },
-  pengajar(k) { return kegMateri(k).map(x => x.guru).filter(Boolean).join(', ') || k.Pengajar || ''; },
-  apply(r) { if (!r) return; S.d.jurnal = (S.d.jurnal || []).filter(x => x.ID_Kegiatan !== r.ID_Kegiatan).concat([r]); Store.index(); Store.persist(); },
-
-  form(idKeg) {
-    const k = S.idx.keg.get(idKeg); if (!k) return;
-    if (!Jurnal.can(k)) { UI.toast(k.Tanggal > D.today() ? 'Jurnal diisi pada hari sesi berlangsung atau sesudahnya.' : 'Anda tidak bisa mengisi jurnal sesi ini.', 'warn'); return; }
-    const r = S.idx.jur.get(idKeg) || {}, st = Jurnal.stat(k), ren = Jurnal.rencana(k);
-    const m = UI.modal({ title: (Jurnal.terisi(r) ? 'Ubah' : 'Isi') + ' Jurnal KBM', size: 'lg',
-      body: `<div class="jr-info mb-3">
-          <div><small>Sesi</small><b>${esc(k.Nama_Kegiatan)}</b></div>
-          <div><small>Tanggal</small><b>${esc(D.day(k.Tanggal))}, ${esc(D.long(k.Tanggal))}</b><div class="tiny muted">${esc(k.Waktu_Mulai)}–${esc(k.Waktu_Selesai)} WIB</div></div>
-          <div><small>${isGab(k) ? 'Jenis' : 'Jenjang · Kelompok'}</small><b>${esc(isGab(k) ? gabJenis(k)[1] : isPK(k) ? 'Pra Remaja–Dewasa' : k.Jenjang + (k.Kelas ? ' ' + k.Kelas : ''))}</b><div class="tiny muted">${esc(isGab(k) ? 'Gabungan' : Store.kelName(k.ID_Kelompok))}</div></div>
-          <div><small>Pengajar</small><b>${esc(Jurnal.pengajar(k) || '–')}</b></div>
-          <div><small>Kehadiran</small><b>${st.n ? `${st.H}/${st.n} hadir (${Math.round(st.pct)}%)` : 'Belum diabsen'}</b>${st.n ? `<div class="tiny muted">Izin ${st.I} · Sakit ${st.S} · Alpa ${st.A}</div>` : ''}</div></div>
+      <div class="card flush section-gap"><div style="padding:18px 20px 0"><div class="card-head"><div><div class="card-title"><i class="bi bi-person-lines-fill"></i> Per Jamaah Peserta</div><div class="card-sub">${n.length} jamaah · ${esc(k)} · % hadir = Hadir ÷ (H + I + S + A)</div></div></div>
+        <div class="toolbar mt-2"><label class="search-input"><i class="bi bi-search"></i><input class="input" id="khdgSearch" placeholder="Cari nama, ID, atau dapukan…" value="${attr(a.q)}"></label>
+          <select class="select" aria-label="Saring" onchange="Pages.kehadiran.setG('only',this.value)">${opt("ALL","Semua peserta",a.only)}${opt("perlu","Di bawah 70%",a.only)}${opt("alpa","Pernah alpa",a.only)}${opt("belum","Ada sesi belum dicatat",a.only)}</select>
+          <select class="select" aria-label="Urutkan" onchange="Pages.kehadiran.setG('sort',this.value)">${opt("pct_asc","Urut: % terendah",a.sort)}${opt("pct_desc","Urut: % tertinggi",a.sort)}${opt("nama","Urut: Nama",a.sort)}${opt("kel","Urut: Kelompok",a.sort)}</select></div></div>
+        ${n.length?`<div class="table-wrap mt-3"><table class="table stack"><thead><tr><th>Jamaah</th><th>Jenjang / Dapukan</th><th class="num">Sesi</th><th class="num">H</th><th class="num">I</th><th class="num">S</th><th class="num">A</th><th class="num">Belum</th><th style="min-width:180px">% Hadir</th><th>Kategori</th></tr></thead><tbody>
+          ${n.slice((a.page-1)*o,a.page*o).map(u=>{const b=u.n?katHadir(u.pct):null;return`<tr>
+            <td class="td-main"><div class="cell-person">${avatar(u.j)}<div><div class="cell-strong">${esc(u.j.Nama_Lengkap)}</div><div class="cell-sub mono">${esc(u.j.ID_Jamaah)} · ${esc(Store.kelName(u.j.ID_Kelompok))}</div></div></div></td>
+            <td data-label="Jenjang">${jjBadge(u.j.Jenjang)}${jkBadge(u.j.Jenis_Kelamin)}${u.j.Dapukan?`<div class="mt-1 row-wrap" style="gap:4px">${dpkBadges(u.j.Dapukan)}</div>`:""}</td>
+            <td data-label="Sesi" class="num">${u.wajib}</td><td data-label="Hadir" class="num"><b>${u.H}</b></td><td data-label="Izin" class="num">${u.I}</td><td data-label="Sakit" class="num">${u.S}</td><td data-label="Alpa" class="num">${u.A?`<b style="color:var(--bad)">${u.A}</b>`:0}</td><td data-label="Belum" class="num">${u.kosong||0}</td>
+            <td data-label="Persentase"><div class="row" style="gap:10px"><div class="grow">${r(u.pct,u.n&&u.pct<50?"var(--bad)":u.n&&u.pct<70?"var(--gold)":"")}</div><b class="mono" style="min-width:56px;text-align:right">${p(u.pct)}</b></div></td>
+            <td data-label="Kategori">${b?`<span class="badge ${b[2]}">${b[1]}</span>`:'<span class="tiny faint">–</span>'}</td></tr>`}).join("")}
+        </tbody></table></div><div style="padding:0 20px 16px">${d>1?`<div class="row mt-3"><span class="tiny muted">Halaman ${a.page} dari ${d}</span><span class="spacer"></span>
+          <button class="btn btn-light btn-sm" ${a.page<=1?"disabled":""} onclick="Pages.kehadiran.setG('page',${a.page-1})"><i class="bi bi-chevron-left"></i></button>
+          <button class="btn btn-light btn-sm" ${a.page>=d?"disabled":""} onclick="Pages.kehadiran.setG('page',${a.page+1})"><i class="bi bi-chevron-right"></i></button></div>`:""}</div>`:`<div style="padding:0 20px 20px">${emptyState("bi-person-x","Belum ada peserta pada sesi gabungan periode ini.")}</div>`}
+      </div>`,$("#khdgSearch").addEventListener("input",debounce(u=>{S.ui.khdg.q=u.target.value,S.ui.khdg.page=1;const b=u.target.selectionStart;Pages.kehadiran.render();const h=$("#khdgSearch");h.focus(),h.setSelectionRange(b,b)},250))},gabSheets(){const{sesi:e,per:a,jenisSum:i}=Pages.kehadiran.computeGab(),t=s=>s==null?"":Math.round(s*10)/10;return{a:i.map(s=>({"Jenis Pengajian":s.l,Peserta:s.ket,"Jumlah Peserta Aktif":s.peserta,Sesi:s.sesi,Hadir:s.H,Izin:s.I,Sakit:s.S,Alpa:s.A,"% Hadir":t(s.pct),"Rata-rata Hadir/Sesi":t(s.avg)})),b:e.map(s=>({Tanggal:s.k.Tanggal,Waktu:s.k.Waktu_Mulai+"–"+s.k.Waktu_Selesai,Pengajian:s.k.Nama_Kegiatan,Jenis:gabJenis(s.k)[1],Tempat:s.k.Tempat||"","Materi · Pengajar · Durasi":susunan(s.k).map((l,n)=>n+1+". "+l.m+" — "+l.p+" ("+l.d+" mnt)").join("; "),Peserta:s.peserta,Hadir:s.H,Izin:s.I,Sakit:s.S,Alpa:s.A,"Belum Dicatat":s.belum,"% Hadir":t(s.pct)})),c:Pages.kehadiran.gabRows(a).map(s=>({"ID Jamaah":s.j.ID_Jamaah,Nama:s.j.Nama_Lengkap,"L/P":jkLabel(s.j.Jenis_Kelamin),Jenjang:s.j.Jenjang,Dapukan:s.j.Dapukan||"",Kelompok:Store.kelName(s.j.ID_Kelompok),Sesi:s.wajib,Hadir:s.H,Izin:s.I,Sakit:s.S,Alpa:s.A,"Belum Dicatat":s.kosong,"% Hadir":t(s.pct),Kategori:s.n?katHadir(s.pct)[1]:""}))}},exportGab(){const[,,e]=Pages.kehadiran.range(S.ui.khd.per),a=Pages.kehadiran.gabSheets();Excel.export("Rekap_Pengajian_Gabungan_"+e.replace(/\W+/g,"_")+"_"+D.today(),[{name:"Per Jenis",rows:a.a},{name:"Per Sesi",rows:a.b},{name:"Per Jamaah",rows:a.c}])},printGab(){const[,,e]=Pages.kehadiran.range(S.ui.khd.per),a=Pages.kehadiran.gabSheets(),i=S.ui.khdg,t=(n,o)=>o.length?`<h3>${esc(n)}</h3><table class="rk"><thead><tr>${Object.keys(o[0]).map(d=>`<th>${esc(d)}</th>`).join("")}</tr></thead><tbody>${o.map(d=>`<tr>${Object.values(d).map(c=>`<td>${esc(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`:"";let s=$("#printArea");s||(s=document.createElement("div"),s.id="printArea",document.body.appendChild(s)),s.innerHTML=`<div class="rk-doc"><h2>Rekap Absensi Pengajian Gabungan</h2><p>${esc(IdCard.org())} · ${esc(e)} · ${esc(i.jenis==="ALL"?"Semua jenis":gabJenis({Jenis_Gabungan:i.jenis})[1])}${i.kel!=="ALL"?" · "+esc(Store.kelName(i.kel)):""} · dicetak ${esc(D.long(D.today()))}</p>
+      ${t("Ringkasan per jenis",a.a)}${t("Per sesi",a.b)}${t("Per jamaah peserta",a.c.map(n=>{const o=Object.assign({},n);return delete o["ID Jamaah"],o}))}</div>`,document.body.classList.add("printing");const l=()=>{document.body.classList.remove("printing"),window.removeEventListener("afterprint",l)};window.addEventListener("afterprint",l),setTimeout(()=>{try{window.print()}catch{UI.toast("Browser tidak mengizinkan cetak dari halaman ini.","warn")}setTimeout(l,1500)},300)},exportXlsx(){const{per:e,jj:a}=Pages.kehadiran.compute(),[,,i]=Pages.kehadiran.range(S.ui.khd.per),t=n=>n==null?"":Math.round(n*10)/10,s=a.filter(n=>n.jamaah).map(n=>({Jenjang:n.name,"Jumlah Jamaah":n.jamaah,"Jamaah Tercatat":n.aktif,Hadir:n.H,Izin:n.I,Sakit:n.S,Alpa:n.A,"Total Catatan":n.n,"% Hadir":t(n.pct),Kategori:n.n?katHadir(n.pct)[1]:"","Jamaah < 70%":n.perlu})),l=Pages.kehadiran.rows(e).map(n=>({"ID Jamaah":n.j.ID_Jamaah,Nama:n.j.Nama_Lengkap,Jenjang:n.j.Jenjang,Kelas:n.j.Kelas||"",Kelompok:Store.kelName(n.j.ID_Kelompok),Hadir:n.H,Izin:n.I,Sakit:n.S,Alpa:n.A,"Total Catatan":n.n,"% Hadir":t(n.pct),Kategori:n.n?katHadir(n.pct)[1]:""}));Excel.export("Persentase_Kehadiran_"+i.replace(/\W+/g,"_")+"_"+D.today(),[{name:"Per Jenjang",rows:s},{name:"Per Jamaah",rows:l}])}};const DRIVE_THUMB="https://drive.google.com/thumbnail?sz=w400&id=",Jurnal={FOTO_MAKS:4,can(e){return!e||!S.user||Store.isPenerobos()||Store.isPnrKel()||Store.absJK()||e.Tanggal>D.today()?!1:isGab(e)?Store.isMaster():isPK(e)?Store.canPK()&&Store.inScope(e):Store.inScope(e)&&Store.jj().includes(e.Jenjang)},visible(e){return isGab(e)?!Store.isSuper():isPK(e)?Store.canPK():Store.jj().includes(e.Jenjang)},foto(e){return Lampiran.list(e&&e.Foto)},terisi(e){return!!(e&&(e.Materi_Tersampaikan||e.Ringkasan))},stat(e){const a=S.idx.abs.get(e.ID_Kegiatan),i={H:0,I:0,S:0,A:0,n:0};return a&&a.forEach(t=>{i[t.s]!==void 0&&(i[t.s]++,i.n++)}),i.pct=i.n?i.H/i.n*100:null,i},rencana(e){return kegMateri(e).map(a=>a.mat?a.mat.Nama_Materi:"").filter(Boolean).join("; ")},pengajar(e){return kegMateri(e).map(a=>a.guru).filter(Boolean).join(", ")||e.Pengajar||""},apply(e){e&&(S.d.jurnal=(S.d.jurnal||[]).filter(a=>a.ID_Kegiatan!==e.ID_Kegiatan).concat([e]),Store.index(),Store.persist())},form(e){const a=S.idx.keg.get(e);if(!a)return;if(!Jurnal.can(a)){UI.toast(a.Tanggal>D.today()?"Jurnal diisi pada hari sesi berlangsung atau sesudahnya.":"Anda tidak bisa mengisi jurnal sesi ini.","warn");return}const i=S.idx.jur.get(e)||{},t=Jurnal.stat(a),s=Jurnal.rencana(a),l=UI.modal({title:(Jurnal.terisi(i)?"Ubah":"Isi")+" Jurnal KBM",size:"lg",body:`<div class="jr-info mb-3">
+          <div><small>Sesi</small><b>${esc(a.Nama_Kegiatan)}</b></div>
+          <div><small>Tanggal</small><b>${esc(D.day(a.Tanggal))}, ${esc(D.long(a.Tanggal))}</b><div class="tiny muted">${esc(a.Waktu_Mulai)}–${esc(a.Waktu_Selesai)} WIB</div></div>
+          <div><small>${isGab(a)?"Jenis":"Jenjang · Kelompok"}</small><b>${esc(isGab(a)?gabJenis(a)[1]:isPK(a)?"Pra Remaja–Dewasa":a.Jenjang+(a.Kelas?" "+a.Kelas:""))}</b><div class="tiny muted">${esc(isGab(a)?"Gabungan":Store.kelName(a.ID_Kelompok))}</div></div>
+          <div><small>Pengajar</small><b>${esc(Jurnal.pengajar(a)||"–")}</b></div>
+          <div><small>Kehadiran</small><b>${t.n?`${t.H}/${t.n} hadir (${Math.round(t.pct)}%)`:"Belum diabsen"}</b>${t.n?`<div class="tiny muted">Izin ${t.I} · Sakit ${t.S} · Alpa ${t.A}</div>`:""}</div></div>
         <form id="jrForm" class="form-grid" novalidate>
           <label class="field"><span class="field-label">Materi yang tersampaikan <span class="req">*</span></span>
-            <textarea class="textarea" name="Materi_Tersampaikan" rows="2" maxlength="500" placeholder="mis. Tilawati Jilid 2 hal. 10–14, hafalan doa sebelum makan">${esc(r.Materi_Tersampaikan || ren)}</textarea>
-            ${ren ? `<span class="field-help">Rencana materi sesi: ${esc(ren)}</span>` : ''}</label>
+            <textarea class="textarea" name="Materi_Tersampaikan" rows="2" maxlength="500" placeholder="mis. Tilawati Jilid 2 hal. 10–14, hafalan doa sebelum makan">${esc(i.Materi_Tersampaikan||s)}</textarea>
+            ${s?`<span class="field-help">Rencana materi sesi: ${esc(s)}</span>`:""}</label>
           <label class="field"><span class="field-label">Ringkasan pembelajaran</span>
-            <textarea class="textarea" name="Ringkasan" rows="4" maxlength="2000" placeholder="Jalannya pengajian, metode, capaian umum peserta…">${esc(r.Ringkasan || '')}</textarea></label>
+            <textarea class="textarea" name="Ringkasan" rows="4" maxlength="2000" placeholder="Jalannya pengajian, metode, capaian umum peserta…">${esc(i.Ringkasan||"")}</textarea></label>
           <div class="grid-2">
-            <label class="field"><span class="field-label">Kendala</span><textarea class="textarea" name="Kendala" rows="3" maxlength="1000" placeholder="mis. 3 anak belum lancar huruf sambung">${esc(r.Kendala || '')}</textarea></label>
-            <label class="field"><span class="field-label">Tindak lanjut</span><textarea class="textarea" name="Tindak_Lanjut" rows="3" maxlength="1000" placeholder="mis. Pengulangan di sesi berikutnya">${esc(r.Tindak_Lanjut || '')}</textarea></label>
+            <label class="field"><span class="field-label">Kendala</span><textarea class="textarea" name="Kendala" rows="3" maxlength="1000" placeholder="mis. 3 anak belum lancar huruf sambung">${esc(i.Kendala||"")}</textarea></label>
+            <label class="field"><span class="field-label">Tindak lanjut</span><textarea class="textarea" name="Tindak_Lanjut" rows="3" maxlength="1000" placeholder="mis. Pengulangan di sesi berikutnya">${esc(i.Tindak_Lanjut||"")}</textarea></label>
           </div>
           <div class="field"><span class="field-label">Foto dokumentasi <span class="tiny muted">(maks. ${Jurnal.FOTO_MAKS})</span></span><div class="jr-foto" id="jrFoto"></div><div id="jrFotoMsg" class="tiny muted mt-1"></div></div>
           <div id="jrErr" class="form-error" hidden></div>
-        </form>`,
-      foot: `<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="jrSave"><i class="bi bi-check-lg"></i> Simpan Jurnal</button>` });
-    const drawFoto = () => {
-      const l = Jurnal.foto(S.idx.jur.get(idKeg));
-      $('#jrFoto', m.el).innerHTML = l.map(f => `<div class="jr-th"><a href="${attr(f.u)}" target="_blank" rel="noopener" style="width:100%;height:100%"><i class="bi bi-image jr-ph"></i><img src="${attr(DRIVE_THUMB + f.id)}" alt="" loading="lazy" onerror="this.remove()"></a>
-          <button type="button" aria-label="Hapus foto" data-foto-x="${attr(f.id)}"><i class="bi bi-x-lg"></i></button></div>`).join('') +
-        (l.length < Jurnal.FOTO_MAKS ? `<label class="jr-add"><span><i class="bi bi-camera" style="font-size:20px"></i><br>Tambah foto</span><input type="file" accept="image/*" multiple hidden id="jrFotoIn"></label>` : '');
-      const inp = $('#jrFotoIn', m.el); if (inp) inp.onchange = e => upload([...e.target.files]);
-      m.el.querySelectorAll('[data-foto-x]').forEach(b => { b.onclick = () => hapus(b.dataset.fotoX, b); });
-    };
-    const msg = t => { $('#jrFotoMsg', m.el).innerHTML = t || ''; };
-    const upload = async files => {
-      for (const file of files) {
-        if (Jurnal.foto(S.idx.jur.get(idKeg)).length >= Jurnal.FOTO_MAKS) { UI.toast(`Maksimal ${Jurnal.FOTO_MAKS} foto per sesi.`, 'warn'); break; }
-        if (!/^image\//.test(file.type)) { UI.toast(file.name + ' bukan gambar.', 'warn'); continue; }
-        msg(`<i class="bi bi-arrow-repeat spin-icon"></i> Mengunggah ${esc(file.name)}…`);
-        try {
-          const data = await Jurnal.kompres(file);
-          const res = await API.run('apiUploadFotoJurnal', idKeg, { name: file.name.replace(/\.[^.]+$/, '') + '.jpg', type: 'image/jpeg', data });
-          Jurnal.apply(res); drawFoto(); if (S.page === 'jurnal') Router.render();
-        } catch (e) { UI.toast(file.name + ': ' + e.message, 'bad'); }
-      }
-      msg('');
-    };
-    const hapus = async (fid, btn) => {
-      if (!(await UI.confirm('Hapus foto ini? File dipindahkan ke Sampah Google Drive.', { ok: 'Hapus', danger: true }))) return;
-      UI.busy(btn, true, '');
-      try { const res = await API.run('apiHapusFotoJurnal', idKeg, fid); Jurnal.apply(res); drawFoto(); if (S.page === 'jurnal') Router.render(); }
-      catch (e) { UI.toast(e.message, 'bad'); UI.busy(btn, false); }
-    };
-    drawFoto();
-    $('#jrSave', m.el).onclick = () => {
-      const f = $('#jrForm', m.el), err = $('#jrErr', m.el);
-      const rec = { ID_Kegiatan: idKeg, Materi_Tersampaikan: f.Materi_Tersampaikan.value.trim(), Ringkasan: f.Ringkasan.value.trim(), Kendala: f.Kendala.value.trim(), Tindak_Lanjut: f.Tindak_Lanjut.value.trim() };
-      if (!rec.Materi_Tersampaikan) { err.textContent = 'Materi yang tersampaikan wajib diisi.'; err.hidden = false; f.Materi_Tersampaikan.focus(); return; }
-      const prev = S.idx.jur.get(idKeg) ? Object.assign({}, S.idx.jur.get(idKeg)) : null;
-      const local = Object.assign({}, prev || { ID_Kegiatan: idKeg, ID_Kelompok: k.ID_Kelompok, Tanggal: k.Tanggal, Jenjang: k.Jenjang, Foto: '[]' }, rec, { Diisi_Nama: S.user.Nama, Diisi_Oleh: S.user.Email, Diubah_Pada: new Date().toISOString() });
-      m.close();
-      App.mutate({
-        apply: () => Jurnal.apply(local),
-        rollback: () => { S.d.jurnal = S.d.jurnal.filter(x => x.ID_Kegiatan !== idKeg).concat(prev ? [prev] : []); Store.index(); },
-        call: () => API.run('apiSaveJurnal', rec),
-        onSaved: res => Jurnal.apply(Object.assign({}, S.idx.jur.get(idKeg) || {}, res)),
-        okMsg: 'Jurnal KBM ' + D.short(k.Tanggal) + ' tersimpan.'
-      }).catch(() => {});
-    };
-  },
-  /** Perkecil foto (maks. 1600 px, JPEG) sebelum diunggah agar hemat kuota & cepat. */
-  kompres(file) {
-    return new Promise((res, rej) => {
-      const fr = new FileReader();
-      fr.onerror = () => rej(new Error('File tidak bisa dibaca.'));
-      fr.onload = () => {
-        const im = new Image();
-        im.onerror = () => rej(new Error('Gambar tidak bisa dibuka.'));
-        im.onload = () => {
-          const sc = Math.min(1, 1600 / Math.max(im.width, im.height)), c = document.createElement('canvas');
-          c.width = Math.round(im.width * sc); c.height = Math.round(im.height * sc);
-          c.getContext('2d').drawImage(im, 0, 0, c.width, c.height);
-          res(c.toDataURL('image/jpeg', 0.82).split(',')[1]);
-        };
-        im.src = fr.result;
-      };
-      fr.readAsDataURL(file);
-    });
-  },
-  lihat(idKeg) {
-    const k = S.idx.keg.get(idKeg), r = S.idx.jur.get(idKeg); if (!k || !r) return;
-    const st = Jurnal.stat(k), blok = (t, v) => v ? `<div><small>${t}</small>${multiline(v)}</div>` : '';
-    UI.modal({ title: 'Jurnal KBM · ' + D.short(k.Tanggal), size: 'lg',
-      body: `<div class="jr-meta mb-2"><span><b>${esc(k.Nama_Kegiatan)}</b></span><span>${esc(isGab(k) ? 'Gabungan' : k.Jenjang + ' · ' + Store.kelName(k.ID_Kelompok))}</span><span>Pengajar: <b>${esc(Jurnal.pengajar(k) || '–')}</b></span><span>Hadir: <b>${st.n ? st.H + '/' + st.n : '–'}</b></span></div>
-        <div class="jr-body">${blok('Materi yang tersampaikan', r.Materi_Tersampaikan)}${blok('Ringkasan pembelajaran', r.Ringkasan)}${blok('Kendala', r.Kendala)}${blok('Tindak lanjut', r.Tindak_Lanjut)}
-          ${Jurnal.foto(r).length ? `<div><small>Foto dokumentasi</small><div class="jr-foto">${Jurnal.foto(r).map(f => `<a href="${attr(f.u)}" target="_blank" rel="noopener"><i class="bi bi-image jr-ph"></i><img src="${attr(DRIVE_THUMB + f.id)}" alt="" loading="lazy" onerror="this.remove()"></a>`).join('')}</div></div>` : ''}</div>
-        <p class="tiny muted mt-2">Diisi oleh ${esc(r.Diisi_Nama || r.Diisi_Oleh || '–')}${r.Diubah_Pada ? ' · ' + esc(String(r.Diubah_Pada).slice(0, 16).replace('T', ' ')) : ''}</p>`,
-      foot: `${Jurnal.can(k) ? `<button class="btn btn-light" data-close onclick="setTimeout(() => Jurnal.form('${k.ID_Kegiatan}'), 60)"><i class="bi bi-pencil"></i> Ubah</button>` : ''}<button class="btn btn-primary" data-close>Tutup</button>` });
-  }
-};
-
-Pages.jurnal = {
-  list() {
-    const f = S.ui.jur;
-    if (!f.bulan) f.bulan = D.ym(new Date());
-    const q = f.q.trim().toLowerCase();
-    return Stats.held(Stats.kegMonth(f.bulan)).filter(k => Jurnal.visible(k) && (f.jenjang === 'ALL' || (f.jenjang === GABUNGAN ? isGab(k) : k.Jenjang === f.jenjang)))
-      .filter(k => { const r = S.idx.jur.get(k.ID_Kegiatan), ok = Jurnal.terisi(r); return f.status === 'ALL' || (f.status === 'isi' ? ok : !ok); })
-      .filter(k => !q || [k.Nama_Kegiatan, Jurnal.pengajar(k), (S.idx.jur.get(k.ID_Kegiatan) || {}).Materi_Tersampaikan].join(' ').toLowerCase().includes(q))
-      .sort((a, b) => (b.Tanggal + b.Waktu_Mulai).localeCompare(a.Tanggal + a.Waktu_Mulai));
-  },
-  set(k, v) { S.ui.jur[k] = v; Pages.jurnal.render(); },
-  render() {
-    const f = S.ui.jur; if (!f.bulan) f.bulan = D.ym(new Date());
-    const el = $('#page-jurnal');
-    if (!Store.absGate(f.bulan + '-01', () => { if (S.page === 'jurnal') Pages.jurnal.render(); }, el)) return;
-    const semua = Stats.held(Stats.kegMonth(f.bulan)).filter(Jurnal.visible), rows = Pages.jurnal.list();
-    const isi = semua.filter(k => Jurnal.terisi(S.idx.jur.get(k.ID_Kegiatan))), nFoto = semua.reduce((a, k) => a + Jurnal.foto(S.idx.jur.get(k.ID_Kegiatan)).length, 0);
-    const bisa = semua.filter(k => Jurnal.can(k) && !Jurnal.terisi(S.idx.jur.get(k.ID_Kegiatan))).length;
-    const card = k => {
-      const r = S.idx.jur.get(k.ID_Kegiatan), ok = Jurnal.terisi(r), st = Jurnal.stat(k), can = Jurnal.can(k), dt = D.parse(k.Tanggal);
-      return `<div class="card jr-card"><div class="row"><div class="jmt-date"><b>${dt.getDate()}</b><small>${esc(BULAN[dt.getMonth()].slice(0, 3))}</small></div>
-        <div class="grow"><div class="row-wrap" style="gap:8px"><b>${esc(k.Nama_Kegiatan)}</b>${ok ? '<span class="badge b-ok"><i class="bi bi-check2"></i> Terisi</span>' : '<span class="badge b-warn">Belum diisi</span>'}</div>
-          <div class="jr-meta"><span>${esc(D.day(k.Tanggal))} · ${esc(k.Waktu_Mulai)}–${esc(k.Waktu_Selesai)}</span><span>${esc(isGab(k) ? gabJenis(k)[1] : k.Jenjang + (k.Kelas ? ' ' + k.Kelas : ''))}${Store.allKel() && !isGab(k) ? ' · ' + esc(Store.kelName(k.ID_Kelompok)) : ''}</span>
-            <span>Pengajar: <b>${esc(Jurnal.pengajar(k) || '–')}</b></span><span>Hadir: <b>${st.n ? st.H + '/' + st.n + ' (' + Math.round(st.pct) + '%)' : 'belum diabsen'}</b></span></div></div>
-        <div class="row" style="gap:6px;flex:none">${ok ? `<button class="btn btn-light btn-sm" onclick="Jurnal.lihat('${k.ID_Kegiatan}')"><i class="bi bi-eye"></i> Lihat</button>` : ''}
-          ${can ? `<button class="btn ${ok ? 'btn-light' : 'btn-primary'} btn-sm" onclick="Jurnal.form('${k.ID_Kegiatan}')"><i class="bi bi-${ok ? 'pencil' : 'journal-plus'}"></i> ${ok ? 'Ubah' : 'Isi Jurnal'}</button>` : ''}</div></div>
-        ${ok ? `<div class="jr-body"><div><small>Materi tersampaikan</small>${esc(r.Materi_Tersampaikan)}</div>${r.Ringkasan ? `<div class="clamp">${esc(r.Ringkasan)}</div>` : ''}
-          ${r.Kendala || r.Tindak_Lanjut ? `<div class="jr-meta" style="margin:0">${r.Kendala ? `<span><i class="bi bi-exclamation-triangle"></i> ${esc(r.Kendala.slice(0, 90))}${r.Kendala.length > 90 ? '…' : ''}</span>` : ''}${r.Tindak_Lanjut ? `<span><i class="bi bi-arrow-return-right"></i> ${esc(r.Tindak_Lanjut.slice(0, 90))}${r.Tindak_Lanjut.length > 90 ? '…' : ''}</span>` : ''}</div>` : ''}
-          ${Jurnal.foto(r).length ? `<div class="jr-foto">${Jurnal.foto(r).map(x => `<a href="${attr(x.u)}" target="_blank" rel="noopener"><i class="bi bi-image jr-ph"></i><img src="${attr(DRIVE_THUMB + x.id)}" alt="" loading="lazy" onerror="this.remove()"></a>`).join('')}</div>` : ''}</div>` : ''}</div>`;
-    };
-    el.innerHTML = pageHead('Pembinaan <i class="bi bi-chevron-right"></i> <b>Jurnal KBM</b>', 'Jurnal Kegiatan Belajar Mengajar',
-      'Catatan pembelajaran tiap sesi pengajian: materi yang tersampaikan, ringkasan, kendala, tindak lanjut, dan foto dokumentasi. Kehadiran & pengajar terisi otomatis.',
-      `<button class="btn btn-light" onclick="Pages.jurnal.exportXlsx()"><i class="bi bi-file-earmark-excel"></i> Ekspor Excel</button>
-       <button class="btn btn-primary" onclick="Pages.jurnal.print()"><i class="bi bi-printer"></i> Cetak / PDF</button>`) + `
+        </form>`,foot:'<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="jrSave"><i class="bi bi-check-lg"></i> Simpan Jurnal</button>'}),n=()=>{const r=Jurnal.foto(S.idx.jur.get(e));$("#jrFoto",l.el).innerHTML=r.map(m=>`<div class="jr-th"><a href="${attr(m.u)}" target="_blank" rel="noopener" style="width:100%;height:100%"><i class="bi bi-image jr-ph"></i><img src="${attr(DRIVE_THUMB+m.id)}" alt="" loading="lazy" onerror="this.remove()"></a>
+          <button type="button" aria-label="Hapus foto" data-foto-x="${attr(m.id)}"><i class="bi bi-x-lg"></i></button></div>`).join("")+(r.length<Jurnal.FOTO_MAKS?'<label class="jr-add"><span><i class="bi bi-camera" style="font-size:20px"></i><br>Tambah foto</span><input type="file" accept="image/*" multiple hidden id="jrFotoIn"></label>':"");const p=$("#jrFotoIn",l.el);p&&(p.onchange=m=>d([...m.target.files])),l.el.querySelectorAll("[data-foto-x]").forEach(m=>{m.onclick=()=>c(m.dataset.fotoX,m)})},o=r=>{$("#jrFotoMsg",l.el).innerHTML=r||""},d=async r=>{for(const p of r){if(Jurnal.foto(S.idx.jur.get(e)).length>=Jurnal.FOTO_MAKS){UI.toast(`Maksimal ${Jurnal.FOTO_MAKS} foto per sesi.`,"warn");break}if(!/^image\//.test(p.type)){UI.toast(p.name+" bukan gambar.","warn");continue}o(`<i class="bi bi-arrow-repeat spin-icon"></i> Mengunggah ${esc(p.name)}…`);try{const m=await Jurnal.kompres(p),k=await API.run("apiUploadFotoJurnal",e,{name:p.name.replace(/\.[^.]+$/,"")+".jpg",type:"image/jpeg",data:m});Jurnal.apply(k),n(),S.page==="jurnal"&&Router.render()}catch(m){UI.toast(p.name+": "+m.message,"bad")}}o("")},c=async(r,p)=>{if(await UI.confirm("Hapus foto ini? File dipindahkan ke Sampah Google Drive.",{ok:"Hapus",danger:!0})){UI.busy(p,!0,"");try{const m=await API.run("apiHapusFotoJurnal",e,r);Jurnal.apply(m),n(),S.page==="jurnal"&&Router.render()}catch(m){UI.toast(m.message,"bad"),UI.busy(p,!1)}}};n(),$("#jrSave",l.el).onclick=()=>{const r=$("#jrForm",l.el),p=$("#jrErr",l.el),m={ID_Kegiatan:e,Materi_Tersampaikan:r.Materi_Tersampaikan.value.trim(),Ringkasan:r.Ringkasan.value.trim(),Kendala:r.Kendala.value.trim(),Tindak_Lanjut:r.Tindak_Lanjut.value.trim()};if(!m.Materi_Tersampaikan){p.textContent="Materi yang tersampaikan wajib diisi.",p.hidden=!1,r.Materi_Tersampaikan.focus();return}const k=S.idx.jur.get(e)?Object.assign({},S.idx.jur.get(e)):null,u=Object.assign({},k||{ID_Kegiatan:e,ID_Kelompok:a.ID_Kelompok,Tanggal:a.Tanggal,Jenjang:a.Jenjang,Foto:"[]"},m,{Diisi_Nama:S.user.Nama,Diisi_Oleh:S.user.Email,Diubah_Pada:new Date().toISOString()});l.close(),App.mutate({apply:()=>Jurnal.apply(u),rollback:()=>{S.d.jurnal=S.d.jurnal.filter(b=>b.ID_Kegiatan!==e).concat(k?[k]:[]),Store.index()},call:()=>API.run("apiSaveJurnal",m),onSaved:b=>Jurnal.apply(Object.assign({},S.idx.jur.get(e)||{},b)),okMsg:"Jurnal KBM "+D.short(a.Tanggal)+" tersimpan."}).catch(()=>{})}},kompres(e){return new Promise((a,i)=>{const t=new FileReader;t.onerror=()=>i(new Error("File tidak bisa dibaca.")),t.onload=()=>{const s=new Image;s.onerror=()=>i(new Error("Gambar tidak bisa dibuka.")),s.onload=()=>{const l=Math.min(1,1600/Math.max(s.width,s.height)),n=document.createElement("canvas");n.width=Math.round(s.width*l),n.height=Math.round(s.height*l),n.getContext("2d").drawImage(s,0,0,n.width,n.height),a(n.toDataURL("image/jpeg",.82).split(",")[1])},s.src=t.result},t.readAsDataURL(e)})},lihat(e){const a=S.idx.keg.get(e),i=S.idx.jur.get(e);if(!a||!i)return;const t=Jurnal.stat(a),s=(l,n)=>n?`<div><small>${l}</small>${multiline(n)}</div>`:"";UI.modal({title:"Jurnal KBM · "+D.short(a.Tanggal),size:"lg",body:`<div class="jr-meta mb-2"><span><b>${esc(a.Nama_Kegiatan)}</b></span><span>${esc(isGab(a)?"Gabungan":a.Jenjang+" · "+Store.kelName(a.ID_Kelompok))}</span><span>Pengajar: <b>${esc(Jurnal.pengajar(a)||"–")}</b></span><span>Hadir: <b>${t.n?t.H+"/"+t.n:"–"}</b></span></div>
+        <div class="jr-body">${s("Materi yang tersampaikan",i.Materi_Tersampaikan)}${s("Ringkasan pembelajaran",i.Ringkasan)}${s("Kendala",i.Kendala)}${s("Tindak lanjut",i.Tindak_Lanjut)}
+          ${Jurnal.foto(i).length?`<div><small>Foto dokumentasi</small><div class="jr-foto">${Jurnal.foto(i).map(l=>`<a href="${attr(l.u)}" target="_blank" rel="noopener"><i class="bi bi-image jr-ph"></i><img src="${attr(DRIVE_THUMB+l.id)}" alt="" loading="lazy" onerror="this.remove()"></a>`).join("")}</div></div>`:""}</div>
+        <p class="tiny muted mt-2">Diisi oleh ${esc(i.Diisi_Nama||i.Diisi_Oleh||"–")}${i.Diubah_Pada?" · "+esc(String(i.Diubah_Pada).slice(0,16).replace("T"," ")):""}</p>`,foot:`${Jurnal.can(a)?`<button class="btn btn-light" data-close onclick="setTimeout(() => Jurnal.form('${a.ID_Kegiatan}'), 60)"><i class="bi bi-pencil"></i> Ubah</button>`:""}<button class="btn btn-primary" data-close>Tutup</button>`})}};Pages.jurnal={list(){const e=S.ui.jur;e.bulan||(e.bulan=D.ym(new Date));const a=e.q.trim().toLowerCase();return Stats.held(Stats.kegMonth(e.bulan)).filter(i=>Jurnal.visible(i)&&(e.jenjang==="ALL"||(e.jenjang===GABUNGAN?isGab(i):i.Jenjang===e.jenjang))).filter(i=>{const t=S.idx.jur.get(i.ID_Kegiatan),s=Jurnal.terisi(t);return e.status==="ALL"||(e.status==="isi"?s:!s)}).filter(i=>!a||[i.Nama_Kegiatan,Jurnal.pengajar(i),(S.idx.jur.get(i.ID_Kegiatan)||{}).Materi_Tersampaikan].join(" ").toLowerCase().includes(a)).sort((i,t)=>(t.Tanggal+t.Waktu_Mulai).localeCompare(i.Tanggal+i.Waktu_Mulai))},set(e,a){S.ui.jur[e]=a,Pages.jurnal.render()},render(){const e=S.ui.jur;e.bulan||(e.bulan=D.ym(new Date));const a=$("#page-jurnal");if(!Store.absGate(e.bulan+"-01",()=>{S.page==="jurnal"&&Pages.jurnal.render()},a))return;const i=Stats.held(Stats.kegMonth(e.bulan)).filter(Jurnal.visible),t=Pages.jurnal.list(),s=i.filter(c=>Jurnal.terisi(S.idx.jur.get(c.ID_Kegiatan))),l=i.reduce((c,r)=>c+Jurnal.foto(S.idx.jur.get(r.ID_Kegiatan)).length,0),n=i.filter(c=>Jurnal.can(c)&&!Jurnal.terisi(S.idx.jur.get(c.ID_Kegiatan))).length,o=c=>{const r=S.idx.jur.get(c.ID_Kegiatan),p=Jurnal.terisi(r),m=Jurnal.stat(c),k=Jurnal.can(c),u=D.parse(c.Tanggal);return`<div class="card jr-card"><div class="row"><div class="jmt-date"><b>${u.getDate()}</b><small>${esc(BULAN[u.getMonth()].slice(0,3))}</small></div>
+        <div class="grow"><div class="row-wrap" style="gap:8px"><b>${esc(c.Nama_Kegiatan)}</b>${p?'<span class="badge b-ok"><i class="bi bi-check2"></i> Terisi</span>':'<span class="badge b-warn">Belum diisi</span>'}</div>
+          <div class="jr-meta"><span>${esc(D.day(c.Tanggal))} · ${esc(c.Waktu_Mulai)}–${esc(c.Waktu_Selesai)}</span><span>${esc(isGab(c)?gabJenis(c)[1]:c.Jenjang+(c.Kelas?" "+c.Kelas:""))}${Store.allKel()&&!isGab(c)?" · "+esc(Store.kelName(c.ID_Kelompok)):""}</span>
+            <span>Pengajar: <b>${esc(Jurnal.pengajar(c)||"–")}</b></span><span>Hadir: <b>${m.n?m.H+"/"+m.n+" ("+Math.round(m.pct)+"%)":"belum diabsen"}</b></span></div></div>
+        <div class="row" style="gap:6px;flex:none">${p?`<button class="btn btn-light btn-sm" onclick="Jurnal.lihat('${c.ID_Kegiatan}')"><i class="bi bi-eye"></i> Lihat</button>`:""}
+          ${k?`<button class="btn ${p?"btn-light":"btn-primary"} btn-sm" onclick="Jurnal.form('${c.ID_Kegiatan}')"><i class="bi bi-${p?"pencil":"journal-plus"}"></i> ${p?"Ubah":"Isi Jurnal"}</button>`:""}</div></div>
+        ${p?`<div class="jr-body"><div><small>Materi tersampaikan</small>${esc(r.Materi_Tersampaikan)}</div>${r.Ringkasan?`<div class="clamp">${esc(r.Ringkasan)}</div>`:""}
+          ${r.Kendala||r.Tindak_Lanjut?`<div class="jr-meta" style="margin:0">${r.Kendala?`<span><i class="bi bi-exclamation-triangle"></i> ${esc(r.Kendala.slice(0,90))}${r.Kendala.length>90?"…":""}</span>`:""}${r.Tindak_Lanjut?`<span><i class="bi bi-arrow-return-right"></i> ${esc(r.Tindak_Lanjut.slice(0,90))}${r.Tindak_Lanjut.length>90?"…":""}</span>`:""}</div>`:""}
+          ${Jurnal.foto(r).length?`<div class="jr-foto">${Jurnal.foto(r).map(b=>`<a href="${attr(b.u)}" target="_blank" rel="noopener"><i class="bi bi-image jr-ph"></i><img src="${attr(DRIVE_THUMB+b.id)}" alt="" loading="lazy" onerror="this.remove()"></a>`).join("")}</div>`:""}</div>`:""}</div>`};a.innerHTML=pageHead('Pembinaan <i class="bi bi-chevron-right"></i> <b>Jurnal KBM</b>',"Jurnal Kegiatan Belajar Mengajar","Catatan pembelajaran tiap sesi pengajian: materi yang tersampaikan, ringkasan, kendala, tindak lanjut, dan foto dokumentasi. Kehadiran & pengajar terisi otomatis.",`<button class="btn btn-light" onclick="Pages.jurnal.exportXlsx()"><i class="bi bi-file-earmark-excel"></i> Ekspor Excel</button>
+       <button class="btn btn-primary" onclick="Pages.jurnal.print()"><i class="bi bi-printer"></i> Cetak / PDF</button>`)+`
       <div class="grid-4 mb-3">
-        <div class="card kpi compact"><div class="kpi-label">Sesi berlangsung</div><div class="kpi-icon"><i class="bi bi-calendar-check"></i></div><div class="kpi-value">${semua.length}</div><div class="kpi-foot"><span>${esc(D.monthLabel(f.bulan))}</span></div></div>
-        <div class="card kpi compact"><div class="kpi-label">Jurnal terisi</div><div class="kpi-icon"><i class="bi bi-journal-check"></i></div><div class="kpi-value">${isi.length}</div><div class="kpi-foot"><span>${semua.length ? Math.round(isi.length / semua.length * 100) + '% sesi' : '–'}</span></div></div>
-        <div class="card kpi compact"><div class="kpi-label">Belum diisi</div><div class="kpi-icon"><i class="bi bi-hourglass-split"></i></div><div class="kpi-value">${semua.length - isi.length}</div><div class="kpi-foot"><span>${bisa ? bisa + ' bisa Anda isi' : 'semua beres'}</span></div></div>
-        <div class="card kpi compact"><div class="kpi-label">Foto dokumentasi</div><div class="kpi-icon"><i class="bi bi-images"></i></div><div class="kpi-value">${nFoto}</div><div class="kpi-foot"><span>bulan ini</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Sesi berlangsung</div><div class="kpi-icon"><i class="bi bi-calendar-check"></i></div><div class="kpi-value">${i.length}</div><div class="kpi-foot"><span>${esc(D.monthLabel(e.bulan))}</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Jurnal terisi</div><div class="kpi-icon"><i class="bi bi-journal-check"></i></div><div class="kpi-value">${s.length}</div><div class="kpi-foot"><span>${i.length?Math.round(s.length/i.length*100)+"% sesi":"–"}</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Belum diisi</div><div class="kpi-icon"><i class="bi bi-hourglass-split"></i></div><div class="kpi-value">${i.length-s.length}</div><div class="kpi-foot"><span>${n?n+" bisa Anda isi":"semua beres"}</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Foto dokumentasi</div><div class="kpi-icon"><i class="bi bi-images"></i></div><div class="kpi-value">${l}</div><div class="kpi-foot"><span>bulan ini</span></div></div>
       </div>
       <div class="card toolbar mb-3"><div class="row-wrap" style="gap:10px">
-        <select class="select" style="max-width:190px" aria-label="Bulan" onchange="Pages.jurnal.set('bulan', this.value)">${monthOptions(f.bulan)}</select>
-        <select class="select" style="max-width:190px" aria-label="Jenjang" onchange="Pages.jurnal.set('jenjang', this.value)">${opt('ALL', 'Semua jenjang', f.jenjang)}${Store.jj().map(j => opt(j, j, f.jenjang)).join('')}${Store.canPK() ? opt(PK, 'Pengajian Kelompok', f.jenjang) : ''}${Store.isSuper() ? '' : opt(GABUNGAN, 'Pengajian gabungan', f.jenjang)}</select>
-        <select class="select" style="max-width:170px" aria-label="Status jurnal" onchange="Pages.jurnal.set('status', this.value)">${opt('ALL', 'Semua status', f.status)}${opt('isi', 'Sudah diisi', f.status)}${opt('belum', 'Belum diisi', f.status)}</select>
-        <input class="input grow" style="min-width:180px" type="search" placeholder="Cari kegiatan, pengajar, materi…" value="${attr(f.q)}" oninput="S.ui.jur.q=this.value;clearTimeout(Pages.jurnal._t);Pages.jurnal._t=setTimeout(()=>Pages.jurnal.render(),250)">
+        <select class="select" style="max-width:190px" aria-label="Bulan" onchange="Pages.jurnal.set('bulan', this.value)">${monthOptions(e.bulan)}</select>
+        <select class="select" style="max-width:190px" aria-label="Jenjang" onchange="Pages.jurnal.set('jenjang', this.value)">${opt("ALL","Semua jenjang",e.jenjang)}${Store.jj().map(c=>opt(c,c,e.jenjang)).join("")}${Store.canPK()?opt(PK,"Pengajian Kelompok",e.jenjang):""}${Store.isSuper()?"":opt(GABUNGAN,"Pengajian gabungan",e.jenjang)}</select>
+        <select class="select" style="max-width:170px" aria-label="Status jurnal" onchange="Pages.jurnal.set('status', this.value)">${opt("ALL","Semua status",e.status)}${opt("isi","Sudah diisi",e.status)}${opt("belum","Belum diisi",e.status)}</select>
+        <input class="input grow" style="min-width:180px" type="search" placeholder="Cari kegiatan, pengajar, materi…" value="${attr(e.q)}" oninput="S.ui.jur.q=this.value;clearTimeout(Pages.jurnal._t);Pages.jurnal._t=setTimeout(()=>Pages.jurnal.render(),250)">
       </div></div>
-      <div class="list-stack" style="display:grid;gap:12px">${rows.length ? rows.map(card).join('') : `<div class="card">${emptyState('bi-journal-text', semua.length ? 'Tidak ada sesi yang cocok dengan filter.' : 'Belum ada sesi pengajian yang berlangsung di bulan ini.')}</div>`}</div>`;
-    const s = el.querySelector('input[type=search]'); if (s && f.q && document.activeElement === document.body) { s.focus(); s.setSelectionRange(f.q.length, f.q.length); }
-  },
-  /** Baris untuk cetak & Excel (urut tanggal naik). */
-  data() {
-    return Pages.jurnal.list().slice().reverse().map((k, i) => {
-      const r = S.idx.jur.get(k.ID_Kegiatan) || {}, st = Jurnal.stat(k);
-      return { k, r, st, row: { 'No': i + 1, 'Hari, Tanggal': D.day(k.Tanggal) + ', ' + D.long(k.Tanggal), 'Waktu': k.Waktu_Mulai + '–' + k.Waktu_Selesai,
-        'Kegiatan': k.Nama_Kegiatan, 'Jenjang': isGab(k) ? 'Gabungan' : k.Jenjang + (k.Kelas ? ' ' + k.Kelas : ''), 'Kelompok': isGab(k) ? 'Semua' : Store.kelName(k.ID_Kelompok),
-        'Pengajar': Jurnal.pengajar(k), 'Materi Tersampaikan': r.Materi_Tersampaikan || '', 'Hadir': st.H, 'Izin': st.I, 'Sakit': st.S, 'Alpa': st.A,
-        '% Hadir': st.n ? Math.round(st.pct * 10) / 10 : '', 'Ringkasan': r.Ringkasan || '', 'Kendala': r.Kendala || '', 'Tindak Lanjut': r.Tindak_Lanjut || '',
-        'Foto': Jurnal.foto(r).length, 'Diisi Oleh': r.Diisi_Nama || '' } };
-    });
-  },
-  exportXlsx() {
-    const d = Pages.jurnal.data();
-    if (!d.length) { UI.toast('Tidak ada sesi untuk diekspor.', 'warn'); return; }
-    Excel.export('Jurnal_KBM_' + S.ui.jur.bulan + '_' + D.today(), [{ name: 'Jurnal KBM', rows: d.map(x => x.row) }]);
-  },
-  print() {
-    const d = Pages.jurnal.data(), f = S.ui.jur;
-    if (!d.length) { UI.toast('Tidak ada sesi untuk dicetak.', 'warn'); return; }
-    const kel = Store.allKel() ? (Store.scopeKel() === 'ALL' ? 'Semua Kelompok' : Store.kelName(Store.scopeKel())) : Store.kelName(Store.myKel());
-    const nl = v => esc(v || '').replace(/\n/g, '<br>');
-    let pa = $('#printArea'); if (!pa) { pa = document.createElement('div'); pa.id = 'printArea'; document.body.appendChild(pa); }
-    pa.innerHTML = `<div class="rk-doc"><h2>Jurnal Kegiatan Belajar Mengajar (KBM)</h2>
-      <p>${esc(IdCard.org())} · ${esc(kel)} · ${esc(D.monthLabel(f.bulan))}${f.jenjang !== 'ALL' ? ' · ' + esc(f.jenjang) : ''} · ${d.length} sesi · dicetak ${esc(D.long(D.today()))}</p>
+      <div class="list-stack" style="display:grid;gap:12px">${t.length?t.map(o).join(""):`<div class="card">${emptyState("bi-journal-text",i.length?"Tidak ada sesi yang cocok dengan filter.":"Belum ada sesi pengajian yang berlangsung di bulan ini.")}</div>`}</div>`;const d=a.querySelector("input[type=search]");d&&e.q&&document.activeElement===document.body&&(d.focus(),d.setSelectionRange(e.q.length,e.q.length))},data(){return Pages.jurnal.list().slice().reverse().map((e,a)=>{const i=S.idx.jur.get(e.ID_Kegiatan)||{},t=Jurnal.stat(e);return{k:e,r:i,st:t,row:{No:a+1,"Hari, Tanggal":D.day(e.Tanggal)+", "+D.long(e.Tanggal),Waktu:e.Waktu_Mulai+"–"+e.Waktu_Selesai,Kegiatan:e.Nama_Kegiatan,Jenjang:isGab(e)?"Gabungan":e.Jenjang+(e.Kelas?" "+e.Kelas:""),Kelompok:isGab(e)?"Semua":Store.kelName(e.ID_Kelompok),Pengajar:Jurnal.pengajar(e),"Materi Tersampaikan":i.Materi_Tersampaikan||"",Hadir:t.H,Izin:t.I,Sakit:t.S,Alpa:t.A,"% Hadir":t.n?Math.round(t.pct*10)/10:"",Ringkasan:i.Ringkasan||"",Kendala:i.Kendala||"","Tindak Lanjut":i.Tindak_Lanjut||"",Foto:Jurnal.foto(i).length,"Diisi Oleh":i.Diisi_Nama||""}}})},exportXlsx(){const e=Pages.jurnal.data();if(!e.length){UI.toast("Tidak ada sesi untuk diekspor.","warn");return}Excel.export("Jurnal_KBM_"+S.ui.jur.bulan+"_"+D.today(),[{name:"Jurnal KBM",rows:e.map(a=>a.row)}])},print(){const e=Pages.jurnal.data(),a=S.ui.jur;if(!e.length){UI.toast("Tidak ada sesi untuk dicetak.","warn");return}const i=Store.allKel()?Store.scopeKel()==="ALL"?"Semua Kelompok":Store.kelName(Store.scopeKel()):Store.kelName(Store.myKel()),t=n=>esc(n||"").replace(/\n/g,"<br>");let s=$("#printArea");s||(s=document.createElement("div"),s.id="printArea",document.body.appendChild(s)),s.innerHTML=`<div class="rk-doc"><h2>Jurnal Kegiatan Belajar Mengajar (KBM)</h2>
+      <p>${esc(IdCard.org())} · ${esc(i)} · ${esc(D.monthLabel(a.bulan))}${a.jenjang!=="ALL"?" · "+esc(a.jenjang):""} · ${e.length} sesi · dicetak ${esc(D.long(D.today()))}</p>
       <table class="rk"><thead><tr><th>No</th><th>Hari, Tanggal</th><th>Kegiatan / Jenjang</th><th>Pengajar</th><th>Materi Tersampaikan</th><th>Kehadiran</th><th>Ringkasan · Kendala · Tindak Lanjut</th></tr></thead><tbody>
-      ${d.map(({ k, r, st, row }) => `<tr><td>${row.No}</td><td>${esc(row['Hari, Tanggal'])}<br><small>${esc(row.Waktu)}</small></td><td>${esc(k.Nama_Kegiatan)}<br><small>${esc(row.Jenjang)}${Store.allKel() ? ' · ' + esc(row.Kelompok) : ''}</small></td>
-        <td>${esc(row.Pengajar || '–')}</td><td>${nl(r.Materi_Tersampaikan) || '<i>belum diisi</i>'}</td><td>${st.n ? `H ${st.H} · I ${st.I}<br>S ${st.S} · A ${st.A}<br><b>${Math.round(st.pct)}%</b>` : '–'}</td>
-        <td>${r.Ringkasan ? nl(r.Ringkasan) : ''}${r.Kendala ? `<br><b>Kendala:</b> ${nl(r.Kendala)}` : ''}${r.Tindak_Lanjut ? `<br><b>Tindak lanjut:</b> ${nl(r.Tindak_Lanjut)}` : ''}</td></tr>`).join('')}
+      ${e.map(({k:n,r:o,st:d,row:c})=>`<tr><td>${c.No}</td><td>${esc(c["Hari, Tanggal"])}<br><small>${esc(c.Waktu)}</small></td><td>${esc(n.Nama_Kegiatan)}<br><small>${esc(c.Jenjang)}${Store.allKel()?" · "+esc(c.Kelompok):""}</small></td>
+        <td>${esc(c.Pengajar||"–")}</td><td>${t(o.Materi_Tersampaikan)||"<i>belum diisi</i>"}</td><td>${d.n?`H ${d.H} · I ${d.I}<br>S ${d.S} · A ${d.A}<br><b>${Math.round(d.pct)}%</b>`:"–"}</td>
+        <td>${o.Ringkasan?t(o.Ringkasan):""}${o.Kendala?`<br><b>Kendala:</b> ${t(o.Kendala)}`:""}${o.Tindak_Lanjut?`<br><b>Tindak lanjut:</b> ${t(o.Tindak_Lanjut)}`:""}</td></tr>`).join("")}
       </tbody></table>
-      <div class="jr-ttd"><div>Mengetahui,<br>Ketua / Penerobos Kelompok<div class="sp"></div>( ................................................ )</div><div>${esc(D.long(D.today()))}<br>Pengajar / Guru<div class="sp"></div>( ................................................ )</div></div></div>`;
-    document.body.classList.add('printing');
-    const done = () => { document.body.classList.remove('printing'); window.removeEventListener('afterprint', done); };
-    window.addEventListener('afterprint', done);
-    setTimeout(() => { try { window.print(); } catch (e) { UI.toast('Browser tidak mengizinkan cetak dari halaman ini.', 'warn'); } setTimeout(done, 1500); }, 300);
-  }
-};
-
-/* ───────────────────────── BUKU PENGHUBUNG (Admin) ───────────────────────── */
-const JENJANG_BUKU = ['PAUD/TK', 'Caberawit', 'Pra Remaja', 'Remaja', 'Usia Nikah'];
-const KATEGORI_BUKU = ['Perkembangan', 'Akhlak & Adab', 'Hafalan & Bacaan', 'Kehadiran', 'Pengumuman', 'Lainnya'];
-const KAT_ICON = { 'Perkembangan': 'bi-graph-up', 'Akhlak & Adab': 'bi-heart', 'Hafalan & Bacaan': 'bi-book', 'Kehadiran': 'bi-calendar-check', 'Pengumuman': 'bi-megaphone', 'Lainnya': 'bi-chat-left-text' };
-/** Nomor HP → format wa.me (62…). */
-const waNum = hp => { let n = String(hp || '').replace(/[^\d]/g, ''); if (n.startsWith('0')) n = '62' + n.slice(1); return n.length >= 9 ? n : ''; };
-// Catatan: tautan wa.me disusun tanpa dua garis miring berurutan di template literal (warisan versi Apps Script).
-const WA_BASE = 'https:' + '/' + '/wa.me/';
-const waLink = (hp, text) => { const n = waNum(hp); return n ? WA_BASE + n + '?text=' + encodeURIComponent(text) : ''; };
-const multiline = t => esc(t).replace(/\n/g, '<br>');
-
-Pages.buku = {
-  eligible() {
-    const f = S.ui.buku, q = f.q.trim().toLowerCase();
-    return Store.jamaahScope().filter(j => JENJANG_BUKU.includes(j.Jenjang) && j.Status_Aktif === 'Aktif' &&
-      (f.jenjang === 'ALL' || j.Jenjang === f.jenjang) && (f.jenjang !== 'Caberawit' || f.kelas === 'ALL' || j.Kelas === f.kelas) &&
-      (!q || (j.Nama_Lengkap + ' ' + j.ID_Jamaah + ' ' + (j.Nama_Wali || '')).toLowerCase().includes(q)))
-      .sort((a, b) => JENJANG.indexOf(a.Jenjang) - JENJANG.indexOf(b.Jenjang) || String(a.Kelas || '').localeCompare(String(b.Kelas || '')) || a.Nama_Lengkap.localeCompare(b.Nama_Lengkap));
-  },
-  notes(id) { return (S.idx.bukuJam.get(id) || []).slice().sort((a, b) => String(b.Tanggal + b.Dibuat_Pada).localeCompare(String(a.Tanggal + a.Dibuat_Pada))); },
-  isNewReply(b) { return b.Tanggapan_Wali && b.Waktu_Tanggapan && (Date.now() - new Date(String(b.Waktu_Tanggapan).replace(' ', 'T')).getTime()) < 7 * 864e5; },
-
-  render() {
-    const f = S.ui.buku;
-    const list = Pages.buku.eligible();
-    if (f.sel && !list.some(j => j.ID_Jamaah === f.sel)) f.sel = null;
-    if (!f.sel && list.length && window.innerWidth >= 1024) f.sel = list[0].ID_Jamaah;
-    const scopeIds = new Set(Store.jamaahScope().map(j => j.ID_Jamaah));
-    const all = S.d.buku.filter(b => scopeIds.has(b.ID_Jamaah));
-    const ym = D.ym(new Date());
-    const nMonth = all.filter(b => String(b.Tanggal).slice(0, 7) === ym).length;
-    const unread = all.filter(b => !b.Dibaca_Wali).length;
-    const replies = all.filter(Pages.buku.isNewReply).length;
-    const elig = Store.jamaahScope().filter(j => JENJANG_BUKU.includes(j.Jenjang) && j.Status_Aktif === 'Aktif');
-    const withPin = elig.filter(j => j.Punya_PIN === 'Ya').length;
-
-    $('#page-buku').innerHTML = pageHead('Pembinaan <i class="bi bi-chevron-right"></i> <b>Buku Penghubung</b>', 'Buku Penghubung Orang Tua / Wali',
-      `Catatan perkembangan jamaah PAUD/TK sampai Usia Nikah untuk orang tua/wali — ${esc(Store.scopeLabel())}. Wali membaca & membalas lewat menu Masuk sebagai Wali.`,
-      `<button class="btn btn-primary" onclick="Pages.buku.bulkForm()"><i class="bi bi-send-plus"></i> Catatan Massal</button>`) + `
+      <div class="jr-ttd"><div>Mengetahui,<br>Ketua / Penerobos Kelompok<div class="sp"></div>( ................................................ )</div><div>${esc(D.long(D.today()))}<br>Pengajar / Guru<div class="sp"></div>( ................................................ )</div></div></div>`,document.body.classList.add("printing");const l=()=>{document.body.classList.remove("printing"),window.removeEventListener("afterprint",l)};window.addEventListener("afterprint",l),setTimeout(()=>{try{window.print()}catch{UI.toast("Browser tidak mengizinkan cetak dari halaman ini.","warn")}setTimeout(l,1500)},300)}};const JENJANG_BUKU=["PAUD/TK","Caberawit","Pra Remaja","Remaja","Usia Nikah"],KATEGORI_BUKU=["Perkembangan","Akhlak & Adab","Hafalan & Bacaan","Kehadiran","Pengumuman","Lainnya"],KAT_ICON={Perkembangan:"bi-graph-up","Akhlak & Adab":"bi-heart","Hafalan & Bacaan":"bi-book",Kehadiran:"bi-calendar-check",Pengumuman:"bi-megaphone",Lainnya:"bi-chat-left-text"},waNum=e=>{let a=String(e||"").replace(/[^\d]/g,"");return a.startsWith("0")&&(a="62"+a.slice(1)),a.length>=9?a:""},WA_BASE="https://wa.me/",waLink=(e,a)=>{const i=waNum(e);return i?WA_BASE+i+"?text="+encodeURIComponent(a):""},multiline=e=>esc(e).replace(/\n/g,"<br>");Pages.buku={eligible(){const e=S.ui.buku,a=e.q.trim().toLowerCase();return Store.jamaahScope().filter(i=>JENJANG_BUKU.includes(i.Jenjang)&&i.Status_Aktif==="Aktif"&&(e.jenjang==="ALL"||i.Jenjang===e.jenjang)&&(e.jenjang!=="Caberawit"||e.kelas==="ALL"||i.Kelas===e.kelas)&&(!a||(i.Nama_Lengkap+" "+i.ID_Jamaah+" "+(i.Nama_Wali||"")).toLowerCase().includes(a))).sort((i,t)=>JENJANG.indexOf(i.Jenjang)-JENJANG.indexOf(t.Jenjang)||String(i.Kelas||"").localeCompare(String(t.Kelas||""))||i.Nama_Lengkap.localeCompare(t.Nama_Lengkap))},notes(e){return(S.idx.bukuJam.get(e)||[]).slice().sort((a,i)=>String(i.Tanggal+i.Dibuat_Pada).localeCompare(String(a.Tanggal+a.Dibuat_Pada)))},isNewReply(e){return e.Tanggapan_Wali&&e.Waktu_Tanggapan&&Date.now()-new Date(String(e.Waktu_Tanggapan).replace(" ","T")).getTime()<7*864e5},render(){const e=S.ui.buku,a=Pages.buku.eligible();e.sel&&!a.some(r=>r.ID_Jamaah===e.sel)&&(e.sel=null),!e.sel&&a.length&&window.innerWidth>=1024&&(e.sel=a[0].ID_Jamaah);const i=new Set(Store.jamaahScope().map(r=>r.ID_Jamaah)),t=S.d.buku.filter(r=>i.has(r.ID_Jamaah)),s=D.ym(new Date),l=t.filter(r=>String(r.Tanggal).slice(0,7)===s).length,n=t.filter(r=>!r.Dibaca_Wali).length,o=t.filter(Pages.buku.isNewReply).length,d=Store.jamaahScope().filter(r=>JENJANG_BUKU.includes(r.Jenjang)&&r.Status_Aktif==="Aktif"),c=d.filter(r=>r.Punya_PIN==="Ya").length;$("#page-buku").innerHTML=pageHead('Pembinaan <i class="bi bi-chevron-right"></i> <b>Buku Penghubung</b>',"Buku Penghubung Orang Tua / Wali",`Catatan perkembangan jamaah PAUD/TK sampai Usia Nikah untuk orang tua/wali — ${esc(Store.scopeLabel())}. Wali membaca & membalas lewat menu Masuk sebagai Wali.`,'<button class="btn btn-primary" onclick="Pages.buku.bulkForm()"><i class="bi bi-send-plus"></i> Catatan Massal</button>')+`
       <div class="grid-4">
-        <div class="card kpi compact"><div class="kpi-label">Catatan Bulan Ini</div><div class="kpi-icon"><i class="bi bi-journal-text"></i></div><div class="kpi-value">${F.num(nMonth)}</div><div class="kpi-foot"><span>${F.num(all.length)} total catatan</span></div></div>
-        <div class="card kpi compact"><div class="kpi-label">Belum Dibaca Wali</div><div class="kpi-icon ${unread ? 'warn' : ''}"><i class="bi bi-envelope"></i></div><div class="kpi-value">${F.num(unread)}</div><div class="kpi-foot"><span>Terbaca saat wali membuka aplikasi</span></div></div>
-        <div class="card kpi compact accent-gold"><div class="kpi-label">Tanggapan Wali</div><div class="kpi-icon gold"><i class="bi bi-reply"></i></div><div class="kpi-value">${F.num(replies)}</div><div class="kpi-foot"><span>7 hari terakhir</span></div></div>
-        <div class="card kpi compact"><div class="kpi-label">Wali Punya Akses</div><div class="kpi-icon"><i class="bi bi-key"></i></div><div class="kpi-value">${withPin}<small>/ ${elig.length}</small></div><div class="kpi-foot"><span>PIN wali sudah dibuat</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Catatan Bulan Ini</div><div class="kpi-icon"><i class="bi bi-journal-text"></i></div><div class="kpi-value">${F.num(l)}</div><div class="kpi-foot"><span>${F.num(t.length)} total catatan</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Belum Dibaca Wali</div><div class="kpi-icon ${n?"warn":""}"><i class="bi bi-envelope"></i></div><div class="kpi-value">${F.num(n)}</div><div class="kpi-foot"><span>Terbaca saat wali membuka aplikasi</span></div></div>
+        <div class="card kpi compact accent-gold"><div class="kpi-label">Tanggapan Wali</div><div class="kpi-icon gold"><i class="bi bi-reply"></i></div><div class="kpi-value">${F.num(o)}</div><div class="kpi-foot"><span>7 hari terakhir</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Wali Punya Akses</div><div class="kpi-icon"><i class="bi bi-key"></i></div><div class="kpi-value">${c}<small>/ ${d.length}</small></div><div class="kpi-foot"><span>PIN wali sudah dibuat</span></div></div>
       </div>
       <div class="card section-gap"><div class="chips">
-        <button class="chip ${f.jenjang === 'ALL' ? 'active' : ''}" onclick="Pages.buku.set('jenjang','ALL')">Semua Jenjang</button>
-        ${JENJANG_BUKU.map(j => `<button class="chip ${f.jenjang === j ? 'active' : ''}" onclick="Pages.buku.set('jenjang','${j}')"><span class="dot" style="background:${JJ_COLOR[j]}"></span> ${esc(j)}</button>`).join('')}</div>
-        <div class="toolbar mt-3"><label class="search-input"><i class="bi bi-search"></i><input class="input" id="bkSearch" placeholder="Cari jamaah atau nama wali…" value="${attr(f.q)}"></label>
-          ${f.jenjang === 'Caberawit' ? `<select class="select" aria-label="Kelas" onchange="Pages.buku.set('kelas',this.value)">${opt('ALL', 'Semua Kelas', f.kelas)}${KELAS.map(k => opt(k, 'Kelas ' + k, f.kelas)).join('')}</select>` : ''}</div></div>
-      ${list.length ? `<div class="grid grid-57 section-gap" id="bkGrid" style="align-items:start">
-        <div class="card flush bk-side"><div class="bk-list">${list.map(j => Pages.buku.item(j)).join('')}</div></div>
-        <div id="bkDetail">${f.sel ? Pages.buku.detail(f.sel) : `<div class="card">${emptyState('bi-hand-index', 'Pilih jamaah untuk melihat & menulis catatan.')}</div>`}</div>
-      </div>` : `<div class="card section-gap">${emptyState('bi-journal-x', elig.length ? 'Tidak ada jamaah yang cocok dengan filter.' : 'Belum ada jamaah PAUD/TK sampai Usia Nikah.')}</div>`}`;
-    $('#bkSearch').addEventListener('input', debounce(e => { S.ui.buku.q = e.target.value; const p = e.target.selectionStart; Pages.buku.render(); const i = $('#bkSearch'); i.focus(); i.setSelectionRange(p, p); }, 250));
-    if (f.sel && window.innerWidth < 1024 && f.scroll) { f.scroll = false; setTimeout(() => { const d = $('#bkDetail'); if (d) d.scrollIntoView({ behavior: 'smooth', block: 'start' }); }, 30); }
-  },
-  item(j) {
-    const ns = Pages.buku.notes(j.ID_Jamaah), last = ns[0];
-    const un = ns.filter(b => !b.Dibaca_Wali).length, rep = ns.filter(Pages.buku.isNewReply).length;
-    return `<button class="bk-item ${S.ui.buku.sel === j.ID_Jamaah ? 'active' : ''}" onclick="S.ui.buku.sel='${j.ID_Jamaah}';S.ui.buku.scroll=true;Pages.buku.render()">
-      ${avatar(j)}<span class="grow" style="min-width:0"><span class="row" style="gap:6px"><b class="ellipsis">${esc(j.Nama_Lengkap)}</b>${rep ? '<span class="badge b-gold"><i class="bi bi-reply"></i> Balasan</span>' : ''}</span>
-      <span class="row tiny muted" style="gap:6px;margin-top:2px">${jjBadge(j.Jenjang)}${kelasBadge(j.Kelas)}<span>${ns.length} catatan${un ? ` · <b style="color:var(--warn-text)">${un} belum dibaca</b>` : ''}</span></span>
-      ${last ? `<span class="tiny faint ellipsis" style="display:block;margin-top:2px">${esc(D.short(last.Tanggal))} · ${esc(String(last.Isi).slice(0, 70))}</span>` : ''}</span>
-      ${j.Punya_PIN === 'Ya' ? '<i class="bi bi-key-fill" title="Wali punya akses" style="color:var(--primary)"></i>' : '<i class="bi bi-key faint" title="PIN wali belum dibuat"></i>'}</button>`;
-  },
-  detail(id) {
-    const j = S.idx.jam.get(id);
-    if (!j) return '';
-    const ns = Pages.buku.notes(id);
-    const today = D.today();
-    return `<div class="card">
-      <div class="row" style="gap:12px;align-items:flex-start">${avatar(j, 'lg')}<div class="grow"><div class="card-title">${esc(j.Nama_Lengkap)}</div>
-        <div class="row-wrap mt-1" style="gap:6px">${jjBadge(j.Jenjang)}${kelasBadge(j.Kelas)}<span class="tiny muted mono">${esc(j.ID_Jamaah)}</span></div>
-        <div class="small muted mt-1"><i class="bi bi-person"></i> Wali: <b>${esc(j.Nama_Wali || '–')}</b> · <i class="bi bi-telephone"></i> ${esc(j.No_HP || '–')}</div></div></div>
+        <button class="chip ${e.jenjang==="ALL"?"active":""}" onclick="Pages.buku.set('jenjang','ALL')">Semua Jenjang</button>
+        ${JENJANG_BUKU.map(r=>`<button class="chip ${e.jenjang===r?"active":""}" onclick="Pages.buku.set('jenjang','${r}')"><span class="dot" style="background:${JJ_COLOR[r]}"></span> ${esc(r)}</button>`).join("")}</div>
+        <div class="toolbar mt-3"><label class="search-input"><i class="bi bi-search"></i><input class="input" id="bkSearch" placeholder="Cari jamaah atau nama wali…" value="${attr(e.q)}"></label>
+          ${e.jenjang==="Caberawit"?`<select class="select" aria-label="Kelas" onchange="Pages.buku.set('kelas',this.value)">${opt("ALL","Semua Kelas",e.kelas)}${KELAS.map(r=>opt(r,"Kelas "+r,e.kelas)).join("")}</select>`:""}</div></div>
+      ${a.length?`<div class="grid grid-57 section-gap" id="bkGrid" style="align-items:start">
+        <div class="card flush bk-side"><div class="bk-list">${a.map(r=>Pages.buku.item(r)).join("")}</div></div>
+        <div id="bkDetail">${e.sel?Pages.buku.detail(e.sel):`<div class="card">${emptyState("bi-hand-index","Pilih jamaah untuk melihat & menulis catatan.")}</div>`}</div>
+      </div>`:`<div class="card section-gap">${emptyState("bi-journal-x",d.length?"Tidak ada jamaah yang cocok dengan filter.":"Belum ada jamaah PAUD/TK sampai Usia Nikah.")}</div>`}`,$("#bkSearch").addEventListener("input",debounce(r=>{S.ui.buku.q=r.target.value;const p=r.target.selectionStart;Pages.buku.render();const m=$("#bkSearch");m.focus(),m.setSelectionRange(p,p)},250)),e.sel&&window.innerWidth<1024&&e.scroll&&(e.scroll=!1,setTimeout(()=>{const r=$("#bkDetail");r&&r.scrollIntoView({behavior:"smooth",block:"start"})},30))},item(e){const a=Pages.buku.notes(e.ID_Jamaah),i=a[0],t=a.filter(l=>!l.Dibaca_Wali).length,s=a.filter(Pages.buku.isNewReply).length;return`<button class="bk-item ${S.ui.buku.sel===e.ID_Jamaah?"active":""}" onclick="S.ui.buku.sel='${e.ID_Jamaah}';S.ui.buku.scroll=true;Pages.buku.render()">
+      ${avatar(e)}<span class="grow" style="min-width:0"><span class="row" style="gap:6px"><b class="ellipsis">${esc(e.Nama_Lengkap)}</b>${s?'<span class="badge b-gold"><i class="bi bi-reply"></i> Balasan</span>':""}</span>
+      <span class="row tiny muted" style="gap:6px;margin-top:2px">${jjBadge(e.Jenjang)}${kelasBadge(e.Kelas)}<span>${a.length} catatan${t?` · <b style="color:var(--warn-text)">${t} belum dibaca</b>`:""}</span></span>
+      ${i?`<span class="tiny faint ellipsis" style="display:block;margin-top:2px">${esc(D.short(i.Tanggal))} · ${esc(String(i.Isi).slice(0,70))}</span>`:""}</span>
+      ${e.Punya_PIN==="Ya"?'<i class="bi bi-key-fill" title="Wali punya akses" style="color:var(--primary)"></i>':'<i class="bi bi-key faint" title="PIN wali belum dibuat"></i>'}</button>`},detail(e){const a=S.idx.jam.get(e);if(!a)return"";const i=Pages.buku.notes(e),t=D.today();return`<div class="card">
+      <div class="row" style="gap:12px;align-items:flex-start">${avatar(a,"lg")}<div class="grow"><div class="card-title">${esc(a.Nama_Lengkap)}</div>
+        <div class="row-wrap mt-1" style="gap:6px">${jjBadge(a.Jenjang)}${kelasBadge(a.Kelas)}<span class="tiny muted mono">${esc(a.ID_Jamaah)}</span></div>
+        <div class="small muted mt-1"><i class="bi bi-person"></i> Wali: <b>${esc(a.Nama_Wali||"–")}</b> · <i class="bi bi-telephone"></i> ${esc(a.No_HP||"–")}</div></div></div>
       <div class="row-wrap mt-3">
-        <button class="btn btn-light btn-sm no-guru" onclick="Pages.buku.pin('${j.ID_Jamaah}')"><i class="bi bi-key"></i> ${j.Punya_PIN === 'Ya' ? 'Buat PIN Baru' : 'Buat Akses Wali'}</button>
-        ${waNum(j.No_HP) ? `<a class="btn btn-light btn-sm" target="_blank" rel="noopener" href="${attr(waLink(j.No_HP, `Assalamu'alaikum ${j.Nama_Wali || 'Bapak/Ibu'}, `))}"><i class="bi bi-whatsapp"></i> Chat Wali</a>` : '<span class="tiny faint">No. HP wali belum diisi</span>'}
+        <button class="btn btn-light btn-sm no-guru" onclick="Pages.buku.pin('${a.ID_Jamaah}')"><i class="bi bi-key"></i> ${a.Punya_PIN==="Ya"?"Buat PIN Baru":"Buat Akses Wali"}</button>
+        ${waNum(a.No_HP)?`<a class="btn btn-light btn-sm" target="_blank" rel="noopener" href="${attr(waLink(a.No_HP,`Assalamu'alaikum ${a.Nama_Wali||"Bapak/Ibu"}, `))}"><i class="bi bi-whatsapp"></i> Chat Wali</a>`:'<span class="tiny faint">No. HP wali belum diisi</span>'}
       </div>
-      <form id="bkForm" class="form-grid two mt-3" onsubmit="event.preventDefault();Pages.buku.save('${j.ID_Jamaah}')">
-        <label class="field"><span class="field-label">Kategori</span><select class="select" name="Kategori">${KATEGORI_BUKU.map(k => opt(k, k, 'Perkembangan')).join('')}</select></label>
-        <label class="field"><span class="field-label">Tanggal</span><input class="input" type="date" name="Tanggal" value="${today}" max="${today}"></label>
+      <form id="bkForm" class="form-grid two mt-3" onsubmit="event.preventDefault();Pages.buku.save('${a.ID_Jamaah}')">
+        <label class="field"><span class="field-label">Kategori</span><select class="select" name="Kategori">${KATEGORI_BUKU.map(s=>opt(s,s,"Perkembangan")).join("")}</select></label>
+        <label class="field"><span class="field-label">Tanggal</span><input class="input" type="date" name="Tanggal" value="${t}" max="${t}"></label>
         <label class="field span-2"><span class="field-label">Catatan untuk orang tua / wali</span><textarea class="input" name="Isi" rows="3" maxlength="2000" placeholder="mis. Alhamdulillah ananda sudah lancar membaca Iqro 3. Mohon dibantu muraja'ah di rumah 10 menit setiap hari."></textarea></label>
         <div class="span-2 row"><span class="tiny muted">Wali melihat catatan ini saat masuk sebagai wali.</span><span class="spacer"></span><button class="btn btn-primary btn-sm" type="submit"><i class="bi bi-send"></i> Kirim Catatan</button></div>
       </form></div>
-      <div class="card section-gap"><div class="card-head"><div class="card-title"><i class="bi bi-journal-richtext"></i> Riwayat Catatan <span class="badge b-outline">${ns.length}</span></div></div>
-        ${ns.length ? `<div class="bk-timeline">${ns.map(b => Pages.buku.note(b, j)).join('')}</div>` : emptyState('bi-journal', 'Belum ada catatan untuk jamaah ini.')}</div>`;
-  },
-  note(b, j) {
-    const tmp = String(b.ID_Catatan).startsWith('tmp-');
-    const wa = waLink(j.No_HP, `Assalamu'alaikum ${j.Nama_Wali || 'Bapak/Ibu'},\n\nBuku Penghubung *${j.Nama_Lengkap}* (${D.long(b.Tanggal)}) — ${b.Kategori}:\n${b.Isi}\n\nSilakan buka aplikasi Ayo Ngaji${S.d.settings.appUrl ? ' (' + S.d.settings.appUrl + ')' : ''} → Masuk sebagai Wali (ID Jamaah: ${j.ID_Jamaah}) untuk membaca & membalas.\n\n— ${b.Penulis || 'Pengurus'}`);
-    return `<div class="bk-note">
-      <div class="row" style="gap:8px"><span class="badge b-mint"><i class="bi ${KAT_ICON[b.Kategori] || 'bi-chat-left-text'}"></i> ${esc(b.Kategori)}</span><span class="tiny muted">${esc(D.long(b.Tanggal))} · ${esc(b.Penulis || '')}</span><span class="spacer"></span>
-        ${tmp ? '<span class="tiny muted"><i class="bi bi-arrow-repeat spin-icon"></i> Mengirim…</span>' : b.Dibaca_Wali ? `<span class="badge b-ok" title="Dibaca ${attr(b.Dibaca_Wali)}"><i class="bi bi-check2-all"></i> Dibaca wali</span>` : '<span class="badge b-warn"><i class="bi bi-check2"></i> Belum dibaca</span>'}</div>
-      <div class="bk-isi">${multiline(b.Isi)}</div>
-      ${b.Tanggapan_Wali ? `<div class="bk-reply"><div class="tiny muted mb-1"><i class="bi bi-reply-fill"></i> Tanggapan ${esc(j.Nama_Wali || 'wali')} · ${esc(D.rel(b.Waktu_Tanggapan))}</div>${multiline(b.Tanggapan_Wali)}</div>` : ''}
-      ${tmp ? '' : `<div class="row mt-2" style="gap:6px">${wa ? `<a class="btn btn-soft btn-sm" target="_blank" rel="noopener" href="${attr(wa)}"><i class="bi bi-whatsapp"></i> Kirim via WhatsApp</a>` : ''}<span class="spacer"></span>
-        <button class="icon-btn sm" aria-label="Hapus catatan" title="Hapus catatan" onclick="Pages.buku.remove('${b.ID_Catatan}')"><i class="bi bi-trash3" style="color:var(--bad)"></i></button></div>`}
-    </div>`;
-  },
-  set(k, v) { S.ui.buku[k] = v; if (k === 'jenjang') S.ui.buku.kelas = 'ALL'; Pages.buku.render(); },
+      <div class="card section-gap"><div class="card-head"><div class="card-title"><i class="bi bi-journal-richtext"></i> Riwayat Catatan <span class="badge b-outline">${i.length}</span></div></div>
+        ${i.length?`<div class="bk-timeline">${i.map(s=>Pages.buku.note(s,a)).join("")}</div>`:emptyState("bi-journal","Belum ada catatan untuk jamaah ini.")}</div>`},note(e,a){const i=String(e.ID_Catatan).startsWith("tmp-"),t=waLink(a.No_HP,`Assalamu'alaikum ${a.Nama_Wali||"Bapak/Ibu"},
 
-  /** Kirim catatan (1 jamaah atau banyak) secara optimistic. */
-  send(ids, rec, msg) {
-    const prev = S.d.buku;
-    const temps = ids.map((id, i) => { const j = S.idx.jam.get(id); return Object.assign({ ID_Catatan: 'tmp-' + Date.now() + '-' + i, ID_Jamaah: id, ID_Kelompok: j.ID_Kelompok, Penulis: S.user.Nama, Dibaca_Wali: '', Tanggapan_Wali: '', Waktu_Tanggapan: '', Dibuat_Pada: D.today() + ' 23:59:59' }, rec); });
-    return App.mutate({
-      apply: () => { S.d.buku = prev.concat(temps); },
-      rollback: () => { S.d.buku = prev; },
-      call: () => API.run('apiSaveCatatan', Object.assign({ ID_Jamaah: ids }, rec)),
-      onSaved: rows => { const t = new Set(temps.map(x => x.ID_Catatan)); S.d.buku = S.d.buku.filter(b => !t.has(b.ID_Catatan)).concat(rows); },
-      after: () => { if (S.page === 'buku') Pages.buku.render(); },
-      okMsg: msg
-    }).catch(() => {});
-  },
-  save(id) {
-    const f = $('#bkForm'), fd = Object.fromEntries(new FormData(f).entries());
-    if (!fd.Isi.trim()) { UI.toast('Tulis isi catatan terlebih dahulu.', 'warn'); f.Isi.focus(); return; }
-    Pages.buku.send([id], { Kategori: fd.Kategori, Tanggal: fd.Tanggal || D.today(), Isi: fd.Isi.trim() }, 'Catatan dikirim ke buku penghubung.');
-  },
-  async remove(idc) {
-    const b = S.d.buku.find(x => x.ID_Catatan === idc);
-    if (!b || !(await UI.confirm(`Hapus catatan tanggal <b>${esc(D.long(b.Tanggal))}</b>?${b.Tanggapan_Wali ? ' Tanggapan wali ikut terhapus.' : ''}`, { ok: 'Hapus', danger: true }))) return;
-    const prev = S.d.buku;
-    App.mutate({ apply: () => { S.d.buku = prev.filter(x => x.ID_Catatan !== idc); }, rollback: () => { S.d.buku = prev; }, call: () => API.run('apiDeleteCatatan', idc), okMsg: 'Catatan dihapus.' }).catch(() => {});
-  },
-  async pin(id) {
-    const j = S.idx.jam.get(id);
-    if (j.Punya_PIN === 'Ya' && !(await UI.confirm(`Buat PIN baru untuk wali <b>${esc(j.Nama_Lengkap)}</b>? PIN lama langsung tidak berlaku dan wali yang sedang masuk akan keluar otomatis.`, { ok: 'Buat PIN Baru' }))) return;
-    let r;
-    try { UI.toast('Membuat PIN…', 'info'); r = await API.run('apiResetPinWali', id); }
-    catch (e) { UI.toast(e.message, 'bad'); return; }
-    Store.upsert('jamaah', { ID_Jamaah: id, Punya_PIN: 'Ya' }, 'ID_Jamaah'); Store.index(); Store.persist();
-    if (S.page === 'buku') Pages.buku.render();
-    const text = `Assalamu'alaikum ${j.Nama_Wali || 'Bapak/Ibu'},\n\nBerikut akses Buku Penghubung Ayo Ngaji untuk ananda *${j.Nama_Lengkap}*:\n• ID Jamaah: *${j.ID_Jamaah}*\n• PIN: *${r.PIN}*\n\nBuka aplikasi Ayo Ngaji${S.d.settings.appUrl ? ' (' + S.d.settings.appUrl + ')' : ''}, pilih *Orang Tua / Wali*, lalu masukkan ID & PIN di atas. Mohon PIN tidak dibagikan ke orang lain.`;
-    const wa = waLink(j.No_HP, text);
-    const m = UI.modal({
-      title: 'Akses Orang Tua / Wali', size: 'md',
-      body: `<p class="muted small">Sampaikan ID & PIN ini kepada wali <b>${esc(j.Nama_Lengkap)}</b>. PIN hanya ditampilkan <b>sekali</b>; jika hilang, buat PIN baru.</p>
-        <div class="pin-box mt-3"><div><div class="tiny muted">ID JAMAAH</div><div class="mono pin-val">${esc(j.ID_Jamaah)}</div></div><div><div class="tiny muted">PIN</div><div class="mono pin-val">${esc(r.PIN)}</div></div></div>`,
-      foot: `<button class="btn btn-light" id="pinCopy"><i class="bi bi-copy"></i> Salin Pesan</button>${wa ? `<a class="btn btn-primary" target="_blank" rel="noopener" href="${attr(wa)}"><i class="bi bi-whatsapp"></i> Kirim via WhatsApp</a>` : '<button class="btn btn-primary" data-close>Selesai</button>'}`
-    });
-    $('#pinCopy', m.el).onclick = async () => { try { await navigator.clipboard.writeText(text); UI.toast('Pesan disalin.', 'ok'); } catch (e) { UI.toast('Tidak bisa menyalin otomatis. Salin manual ID & PIN di atas.', 'warn'); } };
-  },
-  bulkForm() {
-    const f = S.ui.buku;
-    const m = UI.modal({
-      title: 'Catatan Massal ke Orang Tua / Wali', size: 'lg',
-      body: `<form id="bkBulk" class="form-grid two">
-        <label class="field"><span class="field-label">Jenjang</span><select class="select" name="Jenjang">${JENJANG_BUKU.map(j => opt(j, j, f.jenjang === 'ALL' ? 'Caberawit' : f.jenjang)).join('')}</select></label>
-        <label class="field" id="bbKelas"><span class="field-label">Kelas</span><select class="select" name="Kelas">${opt('ALL', 'Semua Kelas', f.kelas)}${KELAS.map(k => opt(k, 'Kelas ' + k, f.kelas)).join('')}</select></label>
-        <label class="field"><span class="field-label">Kategori</span><select class="select" name="Kategori">${KATEGORI_BUKU.map(k => opt(k, k, 'Pengumuman')).join('')}</select></label>
+Buku Penghubung *${a.Nama_Lengkap}* (${D.long(e.Tanggal)}) — ${e.Kategori}:
+${e.Isi}
+
+Silakan buka aplikasi Ayo Ngaji${S.d.settings.appUrl?" ("+S.d.settings.appUrl+")":""} → Masuk sebagai Wali (ID Jamaah: ${a.ID_Jamaah}) untuk membaca & membalas.
+
+— ${e.Penulis||"Pengurus"}`);return`<div class="bk-note">
+      <div class="row" style="gap:8px"><span class="badge b-mint"><i class="bi ${KAT_ICON[e.Kategori]||"bi-chat-left-text"}"></i> ${esc(e.Kategori)}</span><span class="tiny muted">${esc(D.long(e.Tanggal))} · ${esc(e.Penulis||"")}</span><span class="spacer"></span>
+        ${i?'<span class="tiny muted"><i class="bi bi-arrow-repeat spin-icon"></i> Mengirim…</span>':e.Dibaca_Wali?`<span class="badge b-ok" title="Dibaca ${attr(e.Dibaca_Wali)}"><i class="bi bi-check2-all"></i> Dibaca wali</span>`:'<span class="badge b-warn"><i class="bi bi-check2"></i> Belum dibaca</span>'}</div>
+      <div class="bk-isi">${multiline(e.Isi)}</div>
+      ${e.Tanggapan_Wali?`<div class="bk-reply"><div class="tiny muted mb-1"><i class="bi bi-reply-fill"></i> Tanggapan ${esc(a.Nama_Wali||"wali")} · ${esc(D.rel(e.Waktu_Tanggapan))}</div>${multiline(e.Tanggapan_Wali)}</div>`:""}
+      ${i?"":`<div class="row mt-2" style="gap:6px">${t?`<a class="btn btn-soft btn-sm" target="_blank" rel="noopener" href="${attr(t)}"><i class="bi bi-whatsapp"></i> Kirim via WhatsApp</a>`:""}<span class="spacer"></span>
+        <button class="icon-btn sm" aria-label="Hapus catatan" title="Hapus catatan" onclick="Pages.buku.remove('${e.ID_Catatan}')"><i class="bi bi-trash3" style="color:var(--bad)"></i></button></div>`}
+    </div>`},set(e,a){S.ui.buku[e]=a,e==="jenjang"&&(S.ui.buku.kelas="ALL"),Pages.buku.render()},send(e,a,i){const t=S.d.buku,s=e.map((l,n)=>{const o=S.idx.jam.get(l);return Object.assign({ID_Catatan:"tmp-"+Date.now()+"-"+n,ID_Jamaah:l,ID_Kelompok:o.ID_Kelompok,Penulis:S.user.Nama,Dibaca_Wali:"",Tanggapan_Wali:"",Waktu_Tanggapan:"",Dibuat_Pada:D.today()+" 23:59:59"},a)});return App.mutate({apply:()=>{S.d.buku=t.concat(s)},rollback:()=>{S.d.buku=t},call:()=>API.run("apiSaveCatatan",Object.assign({ID_Jamaah:e},a)),onSaved:l=>{const n=new Set(s.map(o=>o.ID_Catatan));S.d.buku=S.d.buku.filter(o=>!n.has(o.ID_Catatan)).concat(l)},after:()=>{S.page==="buku"&&Pages.buku.render()},okMsg:i}).catch(()=>{})},save(e){const a=$("#bkForm"),i=Object.fromEntries(new FormData(a).entries());if(!i.Isi.trim()){UI.toast("Tulis isi catatan terlebih dahulu.","warn"),a.Isi.focus();return}Pages.buku.send([e],{Kategori:i.Kategori,Tanggal:i.Tanggal||D.today(),Isi:i.Isi.trim()},"Catatan dikirim ke buku penghubung.")},async remove(e){const a=S.d.buku.find(t=>t.ID_Catatan===e);if(!a||!await UI.confirm(`Hapus catatan tanggal <b>${esc(D.long(a.Tanggal))}</b>?${a.Tanggapan_Wali?" Tanggapan wali ikut terhapus.":""}`,{ok:"Hapus",danger:!0}))return;const i=S.d.buku;App.mutate({apply:()=>{S.d.buku=i.filter(t=>t.ID_Catatan!==e)},rollback:()=>{S.d.buku=i},call:()=>API.run("apiDeleteCatatan",e),okMsg:"Catatan dihapus."}).catch(()=>{})},async pin(e){const a=S.idx.jam.get(e);if(a.Punya_PIN==="Ya"&&!await UI.confirm(`Buat PIN baru untuk wali <b>${esc(a.Nama_Lengkap)}</b>? PIN lama langsung tidak berlaku dan wali yang sedang masuk akan keluar otomatis.`,{ok:"Buat PIN Baru"}))return;let i;try{UI.toast("Membuat PIN…","info"),i=await API.run("apiResetPinWali",e)}catch(n){UI.toast(n.message,"bad");return}Store.upsert("jamaah",{ID_Jamaah:e,Punya_PIN:"Ya"},"ID_Jamaah"),Store.index(),Store.persist(),S.page==="buku"&&Pages.buku.render();const t=`Assalamu'alaikum ${a.Nama_Wali||"Bapak/Ibu"},
+
+Berikut akses Buku Penghubung Ayo Ngaji untuk ananda *${a.Nama_Lengkap}*:
+• ID Jamaah: *${a.ID_Jamaah}*
+• PIN: *${i.PIN}*
+
+Buka aplikasi Ayo Ngaji${S.d.settings.appUrl?" ("+S.d.settings.appUrl+")":""}, pilih *Orang Tua / Wali*, lalu masukkan ID & PIN di atas. Mohon PIN tidak dibagikan ke orang lain.`,s=waLink(a.No_HP,t),l=UI.modal({title:"Akses Orang Tua / Wali",size:"md",body:`<p class="muted small">Sampaikan ID & PIN ini kepada wali <b>${esc(a.Nama_Lengkap)}</b>. PIN hanya ditampilkan <b>sekali</b>; jika hilang, buat PIN baru.</p>
+        <div class="pin-box mt-3"><div><div class="tiny muted">ID JAMAAH</div><div class="mono pin-val">${esc(a.ID_Jamaah)}</div></div><div><div class="tiny muted">PIN</div><div class="mono pin-val">${esc(i.PIN)}</div></div></div>`,foot:`<button class="btn btn-light" id="pinCopy"><i class="bi bi-copy"></i> Salin Pesan</button>${s?`<a class="btn btn-primary" target="_blank" rel="noopener" href="${attr(s)}"><i class="bi bi-whatsapp"></i> Kirim via WhatsApp</a>`:'<button class="btn btn-primary" data-close>Selesai</button>'}`});$("#pinCopy",l.el).onclick=async()=>{try{await navigator.clipboard.writeText(t),UI.toast("Pesan disalin.","ok")}catch{UI.toast("Tidak bisa menyalin otomatis. Salin manual ID & PIN di atas.","warn")}}},bulkForm(){const e=S.ui.buku,a=UI.modal({title:"Catatan Massal ke Orang Tua / Wali",size:"lg",body:`<form id="bkBulk" class="form-grid two">
+        <label class="field"><span class="field-label">Jenjang</span><select class="select" name="Jenjang">${JENJANG_BUKU.map(s=>opt(s,s,e.jenjang==="ALL"?"Caberawit":e.jenjang)).join("")}</select></label>
+        <label class="field" id="bbKelas"><span class="field-label">Kelas</span><select class="select" name="Kelas">${opt("ALL","Semua Kelas",e.kelas)}${KELAS.map(s=>opt(s,"Kelas "+s,e.kelas)).join("")}</select></label>
+        <label class="field"><span class="field-label">Kategori</span><select class="select" name="Kategori">${KATEGORI_BUKU.map(s=>opt(s,s,"Pengumuman")).join("")}</select></label>
         <label class="field"><span class="field-label">Tanggal</span><input class="input" type="date" name="Tanggal" value="${D.today()}" max="${D.today()}"></label>
         <label class="field span-2"><span class="field-label">Isi catatan</span><textarea class="input" name="Isi" rows="4" maxlength="2000" placeholder="mis. Pekan depan pengajian libur karena ujian sekolah. Mohon ananda tetap muraja'ah di rumah."></textarea></label>
         <div class="span-2"><div class="row"><span class="field-label">Penerima</span><span class="spacer"></span><label class="tiny"><input type="checkbox" id="bbAll" checked> Pilih semua</label></div><div id="bbList" class="bb-list mt-2"></div></div>
-        <div id="bbErr" class="form-error span-2" hidden></div></form>`,
-      foot: `<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="bbGo"><i class="bi bi-send"></i> Kirim</button>`
-    });
-    const form = $('#bkBulk', m.el);
-    const fill = () => {
-      const jj = form.Jenjang.value, kl = form.Kelas.value;
-      $('#bbKelas', m.el).hidden = jj !== 'Caberawit';
-      const rec = Store.jamaahScope().filter(j => j.Jenjang === jj && j.Status_Aktif === 'Aktif' && (jj !== 'Caberawit' || kl === 'ALL' || j.Kelas === kl)).sort((a, b) => a.Nama_Lengkap.localeCompare(b.Nama_Lengkap));
-      $('#bbList', m.el).innerHTML = rec.length ? rec.map(j => `<label class="bb-item"><input type="checkbox" name="r" value="${j.ID_Jamaah}" checked> <span>${esc(j.Nama_Lengkap)}${j.Kelas ? ' · ' + esc(j.Kelas) : ''}${Store.allKel() ? ` <span class="tiny faint">${esc(Store.kelName(j.ID_Kelompok))}</span>` : ''}</span></label>`).join('') : '<div class="muted small">Tidak ada jamaah aktif.</div>';
-      $('#bbAll', m.el).checked = true;
-    };
-    form.Jenjang.onchange = fill; form.Kelas.onchange = fill; fill();
-    $('#bbAll', m.el).onchange = e => $$('[name=r]', m.el).forEach(c => { c.checked = e.target.checked; });
-    $('#bbGo', m.el).onclick = () => {
-      const ids = $$('[name=r]:checked', m.el).map(c => c.value), isi = form.Isi.value.trim(), e = $('#bbErr', m.el);
-      if (!ids.length) { e.textContent = 'Pilih minimal satu penerima.'; e.hidden = false; return; }
-      if (!isi) { e.textContent = 'Tulis isi catatan.'; e.hidden = false; return; }
-      m.close();
-      Pages.buku.send(ids, { Kategori: form.Kategori.value, Tanggal: form.Tanggal.value || D.today(), Isi: isi }, `Catatan dikirim ke ${ids.length} wali.`);
-    };
-  }
-};
-
-/* ───────────────────────── BARCODE (Code 128-B) & ID CARD ───────────────────────── */
-/** Pembuat barcode Code 128 set B tanpa pustaka luar (dibaca scanner USB/Bluetooth & kamera). */
-const Barcode = {
-  P: ['212222', '222122', '222221', '121223', '121322', '131222', '122213', '122312', '132212', '221213', '221312', '231212', '112232', '122132', '122231', '113222', '123122', '123221', '223211', '221132',
-    '221231', '213212', '223112', '312131', '311222', '321122', '321221', '312212', '322112', '322211', '212123', '212321', '232121', '111323', '131123', '131321', '112313', '132113', '132311', '211313',
-    '231113', '231311', '112133', '112331', '132131', '113123', '113321', '133121', '313121', '211331', '231131', '213113', '213311', '213131', '311123', '311321', '331121', '312113', '312311', '332111',
-    '314111', '221411', '431111', '111224', '111422', '121124', '121421', '141122', '141221', '112214', '112412', '122114', '122411', '142112', '142211', '241211', '221114', '413111', '241112', '134111',
-    '111242', '121142', '121241', '114212', '124112', '124211', '411212', '421112', '421211', '212141', '214121', '412121', '111143', '111341', '131141', '114113', '114311', '411113', '411311', '113141',
-    '114131', '311141', '411131', '211412', '211214', '211232'],
-  /** Lebar modul bar/spasi bergantian, diawali bar. */
-  widths(text) {
-    const s = String(text);
-    const codes = [104];
-    for (const ch of s) { const c = ch.charCodeAt(0); if (c < 32 || c > 126) throw new Error('Karakter tidak didukung barcode: ' + ch); codes.push(c - 32); }
-    const chk = codes.reduce((sum, v, i) => sum + v * (i || 1), 0) % 103;
-    codes.push(chk);
-    return codes.map(c => Barcode.P[c]).join('') + '2331112';
-  },
-  svg(text, h = 46) {
-    const w = Barcode.widths(text);
-    const quiet = 10, total = [...w].reduce((a, b) => a + +b, 0) + quiet * 2;
-    let x = quiet, bars = '';
-    [...w].forEach((d, i) => { const n = +d; if (i % 2 === 0) bars += `<rect x="${x}" y="0" width="${n}" height="${h}"/>`; x += n; });
-    return `<svg class="bc" viewBox="0 0 ${total} ${h}" preserveAspectRatio="none" role="img" aria-label="Barcode ${attr(text)}"><rect width="${total}" height="${h}" fill="#fff"/><g fill="#000">${bars}</g></svg>`;
-  }
-};
-
-const IdCard = {
-  /** Pilihan cetak: orientasi kartu generus (L = lanskap, P = potret) & sertakan bagian belakang. */
-  opt: { orient: 'L', back: true },
-  loadOpt() { const o = LS.json('an_idc_opt'); if (o) { IdCard.opt.orient = o.orient === 'P' ? 'P' : 'L'; IdCard.opt.back = o.back !== false; } },
-  saveOpt() { LS.setJson('an_idc_opt', IdCard.opt); },
-  /** Jenjang Dewasa selalu lanskap; Balita–Usia Nikah mengikuti pilihan. */
-  orient(j) { return j.Jenjang === 'Dewasa' ? 'L' : IdCard.opt.orient; },
-  org() { return (S.d && S.d.settings && (S.d.settings.namaOrganisasi || S.d.settings.org)) || 'Ayo Ngaji'; },
-  /** Jenjang Balita–Usia Nikah = KARTU GENERUS; Dewasa = KARTU JAMAAH. */
-  title(j) { return j.Jenjang === 'Dewasa' ? 'KARTU JAMAAH' : 'KARTU GENERUS'; },
-  /** Data yang tercetak di kartu: Nama, Tempat/Tgl lahir, Kelompok, Alamat (+ jenjang di pita atas). */
-  fields(j) {
-    const ttl = [j.Tempat_Lahir, j.Tanggal_Lahir ? D.short(j.Tanggal_Lahir) : ''].filter(Boolean).join(', ') || '–';
-    return { tag: j.Jenjang + (j.Kelas ? ' · ' + j.Kelas : ''), rows: [['Nama', j.Nama_Lengkap], ['Tempat/Tgl Lahir', ttl], ['Kelompok', Store.kelName(j.ID_Kelompok)], ['Alamat', j.Alamat || '–']] };
-  },
-  /** Ketentuan di bagian belakang kartu. */
-  rules() {
-    return ['Kartu identitas resmi, tidak boleh dipindahtangankan.', 'Bawa & tunjukkan kartu (scan barcode) setiap pengajian.',
-      'Kartu hilang atau rusak? Segera lapor ke pengurus kelompok.', 'Menemukan kartu ini? Mohon kembalikan ke pengurus kelompok tertera.'];
-  },
-  kel(j) { return S.idx.kel.get(String(j.ID_Kelompok)) || {}; },
-  logoHtml(cls) { return `<span class="${cls} ${Logo.get() ? 'has-img' : ''}">${Logo.html()}</span>`; },
-  fotoHtml(j) {
-    const ini = esc(F.initials(j.Nama_Lengkap));
-    return j.Foto_URL ? `<img src="${attr(j.Foto_URL)}" alt="" referrerpolicy="no-referrer" onerror="this.parentNode.textContent='${ini}'">` : ini;
-  },
-
-  // ── Tampilan HTML (pratinjau & cetak) ──
-  html(j, side) { return side === 'back' ? IdCard.backHtml(j) : IdCard.orient(j) === 'P' ? IdCard.frontP(j) : IdCard.frontL(j); },
-  frontL(j) {
-    const f = IdCard.fields(j);
-    return `<div class="idc"><div class="idc-top">${IdCard.logoHtml('idc-logo')}<span class="grow"><b>${esc(IdCard.org())}</b><small>${IdCard.title(j)}</small></span><span class="idc-jj">${esc(f.tag)}</span></div>
-      <div class="idc-body"><div class="idc-foto">${IdCard.fotoHtml(j)}</div><table class="idc-tbl">${f.rows.map(([l, v], i) => `<tr><th>${l}</th><td>:</td><td><div class="${i === 0 ? 'idc-nama' : i === 3 ? 'idc-alamat' : 'idc-1'}">${esc(v)}</div></td></tr>`).join('')}</table></div>
-      <div class="idc-bc">${Barcode.svg(j.ID_Jamaah)}<div class="idc-id">${esc(j.ID_Jamaah)}</div></div></div>`;
-  },
-  frontP(j) {
-    const f = IdCard.fields(j);
-    return `<div class="idc p"><div class="idc-top">${IdCard.logoHtml('idc-logo')}<span class="grow"><b>${esc(IdCard.org())}</b><small>${IdCard.title(j)}</small></span></div>
-      <div class="idc-pbody"><div class="idc-foto">${IdCard.fotoHtml(j)}</div><div class="idc-pnama">${esc(j.Nama_Lengkap)}</div><span class="idc-pjj">${esc(f.tag)}</span>
-        <table class="idc-tbl">${f.rows.slice(1).map(([l, v], i) => `<tr><th>${l === 'Tempat/Tgl Lahir' ? 'TTL' : l}</th><td>:</td><td><div class="${i === 1 ? 'idc-1' : 'idc-2'}">${esc(v)}</div></td></tr>`).join('')}</table></div>
-      <div class="idc-bc">${Barcode.svg(j.ID_Jamaah)}<div class="idc-id">${esc(j.ID_Jamaah)}</div></div></div>`;
-  },
-  backHtml(j) {
-    const k = IdCard.kel(j), p = IdCard.orient(j) === 'P';
-    return `<div class="idc idc-back ${p ? 'p' : ''}">
-      <div class="idcb-head">${IdCard.logoHtml('idcb-logo')}<div class="idcb-org"><b>${esc(IdCard.org())}</b><small>${IdCard.title(j)}</small></div></div>
+        <div id="bbErr" class="form-error span-2" hidden></div></form>`,foot:'<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="bbGo"><i class="bi bi-send"></i> Kirim</button>'}),i=$("#bkBulk",a.el),t=()=>{const s=i.Jenjang.value,l=i.Kelas.value;$("#bbKelas",a.el).hidden=s!=="Caberawit";const n=Store.jamaahScope().filter(o=>o.Jenjang===s&&o.Status_Aktif==="Aktif"&&(s!=="Caberawit"||l==="ALL"||o.Kelas===l)).sort((o,d)=>o.Nama_Lengkap.localeCompare(d.Nama_Lengkap));$("#bbList",a.el).innerHTML=n.length?n.map(o=>`<label class="bb-item"><input type="checkbox" name="r" value="${o.ID_Jamaah}" checked> <span>${esc(o.Nama_Lengkap)}${o.Kelas?" · "+esc(o.Kelas):""}${Store.allKel()?` <span class="tiny faint">${esc(Store.kelName(o.ID_Kelompok))}</span>`:""}</span></label>`).join(""):'<div class="muted small">Tidak ada jamaah aktif.</div>',$("#bbAll",a.el).checked=!0};i.Jenjang.onchange=t,i.Kelas.onchange=t,t(),$("#bbAll",a.el).onchange=s=>$$("[name=r]",a.el).forEach(l=>{l.checked=s.target.checked}),$("#bbGo",a.el).onclick=()=>{const s=$$("[name=r]:checked",a.el).map(o=>o.value),l=i.Isi.value.trim(),n=$("#bbErr",a.el);if(!s.length){n.textContent="Pilih minimal satu penerima.",n.hidden=!1;return}if(!l){n.textContent="Tulis isi catatan.",n.hidden=!1;return}a.close(),Pages.buku.send(s,{Kategori:i.Kategori.value,Tanggal:i.Tanggal.value||D.today(),Isi:l},`Catatan dikirim ke ${s.length} wali.`)}}};const Barcode={P:["212222","222122","222221","121223","121322","131222","122213","122312","132212","221213","221312","231212","112232","122132","122231","113222","123122","123221","223211","221132","221231","213212","223112","312131","311222","321122","321221","312212","322112","322211","212123","212321","232121","111323","131123","131321","112313","132113","132311","211313","231113","231311","112133","112331","132131","113123","113321","133121","313121","211331","231131","213113","213311","213131","311123","311321","331121","312113","312311","332111","314111","221411","431111","111224","111422","121124","121421","141122","141221","112214","112412","122114","122411","142112","142211","241211","221114","413111","241112","134111","111242","121142","121241","114212","124112","124211","411212","421112","421211","212141","214121","412121","111143","111341","131141","114113","114311","411113","411311","113141","114131","311141","411131","211412","211214","211232"],widths(e){const a=String(e),i=[104];for(const s of a){const l=s.charCodeAt(0);if(l<32||l>126)throw new Error("Karakter tidak didukung barcode: "+s);i.push(l-32)}const t=i.reduce((s,l,n)=>s+l*(n||1),0)%103;return i.push(t),i.map(s=>Barcode.P[s]).join("")+"2331112"},svg(e,a=46){const i=Barcode.widths(e),t=10,s=[...i].reduce((o,d)=>o+ +d,0)+t*2;let l=t,n="";return[...i].forEach((o,d)=>{const c=+o;d%2===0&&(n+=`<rect x="${l}" y="0" width="${c}" height="${a}"/>`),l+=c}),`<svg class="bc" viewBox="0 0 ${s} ${a}" preserveAspectRatio="none" role="img" aria-label="Barcode ${attr(e)}"><rect width="${s}" height="${a}" fill="#fff"/><g fill="#000">${n}</g></svg>`}},IdCard={opt:{orient:"L",back:!0},loadOpt(){const e=LS.json("an_idc_opt");e&&(IdCard.opt.orient=e.orient==="P"?"P":"L",IdCard.opt.back=e.back!==!1)},saveOpt(){LS.setJson("an_idc_opt",IdCard.opt)},orient(e){return e.Jenjang==="Dewasa"?"L":IdCard.opt.orient},org(){return S.d&&S.d.settings&&(S.d.settings.namaOrganisasi||S.d.settings.org)||"Ayo Ngaji"},title(e){return e.Jenjang==="Dewasa"?"KARTU JAMAAH":"KARTU GENERUS"},fields(e){const a=[e.Tempat_Lahir,e.Tanggal_Lahir?D.short(e.Tanggal_Lahir):""].filter(Boolean).join(", ")||"–";return{tag:e.Jenjang+(e.Kelas?" · "+e.Kelas:""),rows:[["Nama",e.Nama_Lengkap],["Tempat/Tgl Lahir",a],["Kelompok",Store.kelName(e.ID_Kelompok)],["Alamat",e.Alamat||"–"]]}},rules(){return["Kartu identitas resmi, tidak boleh dipindahtangankan.","Bawa & tunjukkan kartu (scan barcode) setiap pengajian.","Kartu hilang atau rusak? Segera lapor ke pengurus kelompok.","Menemukan kartu ini? Mohon kembalikan ke pengurus kelompok tertera."]},kel(e){return S.idx.kel.get(String(e.ID_Kelompok))||{}},logoHtml(e){return`<span class="${e} ${Logo.get()?"has-img":""}">${Logo.html()}</span>`},fotoHtml(e){const a=esc(F.initials(e.Nama_Lengkap));return e.Foto_URL?`<img src="${attr(e.Foto_URL)}" alt="" referrerpolicy="no-referrer" onerror="this.parentNode.textContent='${a}'">`:a},html(e,a){return a==="back"?IdCard.backHtml(e):IdCard.orient(e)==="P"?IdCard.frontP(e):IdCard.frontL(e)},frontL(e){const a=IdCard.fields(e);return`<div class="idc"><div class="idc-top">${IdCard.logoHtml("idc-logo")}<span class="grow"><b>${esc(IdCard.org())}</b><small>${IdCard.title(e)}</small></span><span class="idc-jj">${esc(a.tag)}</span></div>
+      <div class="idc-body"><div class="idc-foto">${IdCard.fotoHtml(e)}</div><table class="idc-tbl">${a.rows.map(([i,t],s)=>`<tr><th>${i}</th><td>:</td><td><div class="${s===0?"idc-nama":s===3?"idc-alamat":"idc-1"}">${esc(t)}</div></td></tr>`).join("")}</table></div>
+      <div class="idc-bc">${Barcode.svg(e.ID_Jamaah)}<div class="idc-id">${esc(e.ID_Jamaah)}</div></div></div>`},frontP(e){const a=IdCard.fields(e);return`<div class="idc p"><div class="idc-top">${IdCard.logoHtml("idc-logo")}<span class="grow"><b>${esc(IdCard.org())}</b><small>${IdCard.title(e)}</small></span></div>
+      <div class="idc-pbody"><div class="idc-foto">${IdCard.fotoHtml(e)}</div><div class="idc-pnama">${esc(e.Nama_Lengkap)}</div><span class="idc-pjj">${esc(a.tag)}</span>
+        <table class="idc-tbl">${a.rows.slice(1).map(([i,t],s)=>`<tr><th>${i==="Tempat/Tgl Lahir"?"TTL":i}</th><td>:</td><td><div class="${s===1?"idc-1":"idc-2"}">${esc(t)}</div></td></tr>`).join("")}</table></div>
+      <div class="idc-bc">${Barcode.svg(e.ID_Jamaah)}<div class="idc-id">${esc(e.ID_Jamaah)}</div></div></div>`},backHtml(e){const a=IdCard.kel(e);return`<div class="idc idc-back ${IdCard.orient(e)==="P"?"p":""}">
+      <div class="idcb-head">${IdCard.logoHtml("idcb-logo")}<div class="idcb-org"><b>${esc(IdCard.org())}</b><small>${IdCard.title(e)}</small></div></div>
       <div class="idcb-rule"></div>
       <div class="idcb-h">Ketentuan Kartu</div>
-      <ol class="idcb-list">${IdCard.rules().map(r => `<li>${esc(r)}</li>`).join('')}</ol>
-      <div class="idcb-foot"><div class="idcb-kel"><small>Kelompok</small><b>${esc(k.Nama_Kelompok || Store.kelName(j.ID_Kelompok))}</b>${k.Desa_Daerah ? `<span>${esc(k.Desa_Daerah)}</span>` : ''}</div>
-        <div class="idcb-ttd"><small>Pengurus Kelompok</small><i></i><b>${esc(k.Nama_Pengurus || '........................')}</b></div></div>
-    </div>`;
-  },
-
-  // ── Kanvas 300 dpi untuk unduh JPG ──
-  async kit(W, H) {
-    const PX = 1012 / 85.6, mm = v => v * PX;
-    const c = document.createElement('canvas'); c.width = Math.round(mm(W)); c.height = Math.round(mm(H));
-    const x = c.getContext('2d');
-    try { if (document.fonts && document.fonts.ready) await document.fonts.ready; } catch (e) { /* abaikan */ }
-    const FONT = "'Plus Jakarta Sans', Inter, 'Segoe UI', Arial, sans-serif", MONO = "'JetBrains Mono', Consolas, 'Courier New', monospace";
-    const rr = (X, Y, w, h, R) => { x.beginPath(); x.moveTo(X + R, Y); x.arcTo(X + w, Y, X + w, Y + h, R); x.arcTo(X + w, Y + h, X, Y + h, R); x.arcTo(X, Y + h, X, Y, R); x.arcTo(X, Y, X + w, Y, R); x.closePath(); };
-    const wrap = (t, font, max, vw) => {
-      x.font = font; const words = String(t).split(/\s+/), out = []; let cur = '';
-      words.forEach(w => { const tt = cur ? cur + ' ' + w : w; if (x.measureText(tt).width <= vw) cur = tt; else { if (cur) out.push(cur); cur = w; } });
-      if (cur) out.push(cur);
-      if (out.length > max) { out.length = max; while (x.measureText(out[max - 1] + '…').width > vw && out[max - 1].length) out[max - 1] = out[max - 1].slice(0, -1); out[max - 1] += '…'; }
-      return out.map(l => { while (x.measureText(l).width > vw && l.length > 1) l = l.slice(0, -2) + '…'; return l; });
-    };
-    const logo = async (X, Y, S, onDark) => {
-      const lg = Logo.get();
-      if (lg) {
-        try {
-          const im = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = lg; });
-          x.fillStyle = '#FFFFFF'; rr(X, Y, S, S, S * 0.23); x.fill();
-          const box = S * 0.9, sc = Math.min(box / im.width, box / im.height), w = im.width * sc, h = im.height * sc;
-          x.save(); rr(X, Y, S, S, S * 0.23); x.clip(); x.drawImage(im, X + (S - w) / 2, Y + (S - h) / 2, w, h); x.restore();
-          return;
-        } catch (e) { /* pakai ikon bawaan */ }
-      }
-      x.fillStyle = onDark ? 'rgba(255,255,255,0.18)' : '#0F6B4F'; rr(X, Y, S, S, S * 0.23); x.fill();
-      x.fillStyle = '#FFFFFF'; const bw = S * 0.29, bh = S * 0.57, gy = Y + S * 0.215;
-      rr(X + S * 0.185, gy, bw, bh, S * 0.05); x.fill(); rr(X + S * 0.525, gy, bw, bh, S * 0.05); x.fill();
-    };
-    const barcode = (id, top, h, side) => {
-      const wd = Barcode.widths(id), mods = [...wd].reduce((a, b) => a + +b, 0);
-      const area = c.width - mm(side * 2), m = Math.max(2, Math.floor(area / (mods + 20)));
-      let bx = Math.round((c.width - m * mods) / 2);
-      x.fillStyle = '#000000';
-      [...wd].forEach((d, i) => { const w = +d * m; if (i % 2 === 0) x.fillRect(bx, Math.round(mm(top)), w, Math.round(mm(h))); bx += w; });
-      c.dataset.module = m;
-    };
-    const frame = () => { x.strokeStyle = '#CFE3D9'; x.lineWidth = mm(0.3); rr(mm(0.15), mm(0.15), c.width - mm(0.3), c.height - mm(0.3), mm(3.1)); x.stroke(); };
-    x.fillStyle = '#FFFFFF'; x.fillRect(0, 0, c.width, c.height);
-    return { c, x, mm, rr, wrap, logo, barcode, frame, FONT, MONO };
-  },
-  /** Foto dari server lain bisa "mengunci" kanvas; diuji dulu agar JPG tetap bisa dibuat (fallback inisial). */
-  async foto(j) {
-    if (!j.Foto_URL) return null;
-    try {
-      const img = await new Promise((res, rej) => { const im = new Image(); im.crossOrigin = 'anonymous'; im.referrerPolicy = 'no-referrer'; im.onload = () => res(im); im.onerror = rej; im.src = j.Foto_URL; setTimeout(rej, 6000); });
-      const t = document.createElement('canvas'); t.width = t.height = 2; t.getContext('2d').drawImage(img, 0, 0, 2, 2); t.toDataURL();
-      return img;
-    } catch (e) { return null; }
-  },
-  async canvas(j, side) {
-    const p = IdCard.orient(j) === 'P';
-    if (side === 'back') return IdCard.canvasBack(j, p);
-    return p ? IdCard.canvasP(j) : IdCard.canvasL(j);
-  },
-  async drawFoto(K, j, fx, fy, fw, fh) {
-    const { x, mm, rr, FONT } = K;
-    x.fillStyle = '#E6F4EE'; rr(fx, fy, fw, fh, mm(1.5)); x.fill();
-    const img = await IdCard.foto(j);
-    if (img) {
-      x.save(); rr(fx, fy, fw, fh, mm(1.5)); x.clip();
-      const sc = Math.max(fw / img.width, fh / img.height), w = img.width * sc, h = img.height * sc;
-      x.drawImage(img, fx + (fw - w) / 2, fy + (fh - h) / 2, w, h); x.restore();
-    } else { x.fillStyle = '#0F6B4F'; x.font = `700 ${fw * 0.33}px ${FONT}`; x.textAlign = 'center'; x.fillText(F.initials(j.Nama_Lengkap), fx + fw / 2, fy + fh / 2 + fw * 0.12); x.textAlign = 'left'; }
-    x.strokeStyle = '#CFE3D9'; x.lineWidth = mm(0.3); rr(fx, fy, fw, fh, mm(1.5)); x.stroke();
-  },
-  async canvasL(j) {
-    const K = await IdCard.kit(85.6, 54), { c, x, mm, rr, wrap, FONT, MONO } = K;
-    x.save(); rr(0, 0, c.width, c.height, mm(3.2)); x.clip();
-    x.strokeStyle = 'rgba(15,107,79,0.06)'; x.lineWidth = mm(3); x.beginPath(); x.arc(c.width + mm(5), mm(21), mm(13.5), 0, Math.PI * 2); x.stroke();
-    const g = x.createLinearGradient(0, 0, c.width, 0); g.addColorStop(0, '#0F6B4F'); g.addColorStop(1, '#1E9E6A');
-    x.fillStyle = g; x.fillRect(0, 0, c.width, mm(10.2));
-    x.fillStyle = '#C9A227'; x.fillRect(0, mm(10.2), c.width, mm(0.8));
-    await K.logo(mm(3), mm(2.1), mm(6), true);
-    x.textBaseline = 'alphabetic'; x.fillStyle = '#FFFFFF';
-    x.font = `800 ${mm(3.2)}px ${FONT}`; x.fillText(IdCard.org(), mm(10.6), mm(5.3));
-    x.font = `600 ${mm(2.05)}px ${FONT}`; x.globalAlpha = 0.85; x.fillText(IdCard.title(j).split('').join(' '), mm(10.6), mm(8.3)); x.globalAlpha = 1;
-    await IdCard.drawFoto(K, j, mm(3), mm(13.2), mm(15), mm(18));
-    const fd = IdCard.fields(j), ix = mm(21), lw = mm(19.5), vx = ix + lw + mm(1.6), vw = c.width - vx - mm(3);
-    let y = mm(15.9);
-    fd.rows.forEach(([lab, val], i) => {
-      const font = i === 0 ? `800 ${mm(2.9)}px ${FONT}` : `500 ${mm(2.35)}px ${FONT}`;
-      const lines = wrap(val, font, i === 0 || i === 3 ? 2 : 1, vw);
-      x.font = `600 ${mm(2.15)}px ${FONT}`; x.fillStyle = '#5B7268'; x.fillText(lab, ix, y); x.fillText(':', ix + lw, y);
-      x.font = font; x.fillStyle = i === 0 ? '#10231B' : '#2E4239';
-      lines.forEach((l, k) => { x.fillText(l, vx, y + k * mm(i === 0 ? 3.4 : 2.9)); });
-      y += lines.length * mm(i === 0 ? 3.4 : 2.9) + mm(1.1);
-    });
-    x.font = `700 ${mm(2.2)}px ${FONT}`; const tw = x.measureText(fd.tag).width + mm(3.2);
-    x.fillStyle = 'rgba(255,255,255,0.18)'; rr(c.width - mm(3) - tw, mm(3.1), tw, mm(4.2), mm(2.1)); x.fill();
-    x.fillStyle = '#FFFFFF'; x.textAlign = 'center'; x.fillText(fd.tag, c.width - mm(3) - tw / 2, mm(5.95)); x.textAlign = 'left';
-    K.barcode(j.ID_Jamaah, 39.3, 9, 3);
-    x.font = `500 ${mm(2.4)}px ${MONO}`; x.textAlign = 'center'; x.fillStyle = '#10231B';
-    x.fillText(String(j.ID_Jamaah).split('').join(' '), c.width / 2, mm(51.7)); x.textAlign = 'left';
-    x.restore(); K.frame();
-    return c;
-  },
-  async canvasP(j) {
-    const K = await IdCard.kit(54, 85.6), { c, x, mm, rr, wrap, FONT, MONO } = K;
-    const W = c.width, cx = W / 2;
-    x.save(); rr(0, 0, W, c.height, mm(3.2)); x.clip();
-    x.strokeStyle = 'rgba(15,107,79,0.06)'; x.lineWidth = mm(3); x.beginPath(); x.arc(W + mm(4), mm(40), mm(14), 0, Math.PI * 2); x.stroke();
-    x.beginPath(); x.arc(-mm(6), mm(58), mm(11), 0, Math.PI * 2); x.stroke();
-    const g = x.createLinearGradient(0, 0, W, 0); g.addColorStop(0, '#0F6B4F'); g.addColorStop(1, '#1E9E6A');
-    x.fillStyle = g; x.fillRect(0, 0, W, mm(12.6));
-    x.fillStyle = '#C9A227'; x.fillRect(0, mm(12.6), W, mm(0.8));
-    await K.logo(mm(3), mm(3), mm(6.6), true);
-    x.fillStyle = '#FFFFFF'; x.font = `800 ${mm(3.1)}px ${FONT}`;
-    x.fillText(wrap(IdCard.org(), x.font, 1, W - mm(14))[0], mm(11.4), mm(6.6));
-    x.font = `600 ${mm(1.9)}px ${FONT}`; x.globalAlpha = 0.85; x.fillText(IdCard.title(j).split('').join(' '), mm(11.4), mm(9.9)); x.globalAlpha = 1;
-    const fw = mm(20), fh = mm(24);
-    await IdCard.drawFoto(K, j, cx - fw / 2, mm(16.2), fw, fh);
-    // nama (tengah, 2 baris)
-    const nf = `800 ${mm(3)}px ${FONT}`, nl = wrap(j.Nama_Lengkap, nf, 2, W - mm(6));
-    x.font = nf; x.fillStyle = '#10231B'; x.textAlign = 'center';
-    let y = mm(44.6); nl.forEach(l => { x.fillText(l, cx, y); y += mm(3.5); });
-    // pita jenjang
-    const fd = IdCard.fields(j);
-    x.font = `700 ${mm(2.05)}px ${FONT}`; const tw = x.measureText(fd.tag).width + mm(3.6);
-    x.fillStyle = '#E6F4EE'; rr(cx - tw / 2, y - mm(2.2), tw, mm(3.8), mm(1.9)); x.fill();
-    x.fillStyle = '#0F6B4F'; x.fillText(fd.tag, cx, y + mm(0.35)); x.textAlign = 'left';
-    y += mm(5.6);
-    // TTL, Kelompok, Alamat
-    const ix = mm(3.4), lw = mm(12.6), vx = ix + lw + mm(1.4), vw = W - vx - mm(3);
-    const lim = mm(68.6);
-    fd.rows.slice(1).forEach(([lab, val], i) => {
-      if (y > lim) return;
-      const font = `500 ${mm(2.15)}px ${FONT}`;
-      let lines = wrap(val, font, i === 1 ? 1 : 2, vw);
-      while (lines.length > 1 && y + (lines.length - 1) * mm(2.7) > lim) lines = wrap(val, font, lines.length - 1, vw);
-      x.font = `600 ${mm(1.95)}px ${FONT}`; x.fillStyle = '#5B7268'; x.fillText(lab === 'Tempat/Tgl Lahir' ? 'TTL' : lab, ix, y); x.fillText(':', ix + lw, y);
-      x.font = font; x.fillStyle = '#2E4239';
-      lines.forEach((l, k) => x.fillText(l, vx, y + k * mm(2.7)));
-      y += lines.length * mm(2.7) + mm(0.9);
-    });
-    K.barcode(j.ID_Jamaah, 71.2, 8.2, 2.6);
-    x.font = `500 ${mm(2.2)}px ${MONO}`; x.textAlign = 'center'; x.fillStyle = '#10231B';
-    x.fillText(String(j.ID_Jamaah).split('').join(' '), cx, mm(82.6)); x.textAlign = 'left';
-    x.restore(); K.frame();
-    return c;
-  },
-  async canvasBack(j, p) {
-    const W0 = p ? 54 : 85.6, H0 = p ? 85.6 : 54;
-    const K = await IdCard.kit(W0, H0), { c, x, mm, rr, wrap, FONT } = K;
-    const W = c.width, H = c.height;
-    x.save(); rr(0, 0, W, H, mm(3.2)); x.clip();
-    const g = x.createLinearGradient(0, 0, W, H); g.addColorStop(0, '#0B5A42'); g.addColorStop(1, '#16875A');
-    x.fillStyle = g; x.fillRect(0, 0, W, H);
-    x.strokeStyle = 'rgba(255,255,255,0.07)'; x.lineWidth = mm(3);
-    x.beginPath(); x.arc(W + mm(2), -mm(2), mm(p ? 16 : 18), 0, Math.PI * 2); x.stroke();
-    x.beginPath(); x.arc(-mm(4), H + mm(3), mm(p ? 13 : 12), 0, Math.PI * 2); x.stroke();
-    x.fillStyle = '#C9A227'; x.fillRect(0, H - mm(1.2), W, mm(1.2));
-    const k = IdCard.kel(j), side = mm(p ? 3.6 : 4.2);
-    let y;
-    if (p) {
-      const S = mm(13); await K.logo(W / 2 - S / 2, mm(5), S, true);
-      x.textAlign = 'center'; x.fillStyle = '#FFFFFF'; x.font = `800 ${mm(3.3)}px ${FONT}`;
-      x.fillText(wrap(IdCard.org(), x.font, 1, W - side * 2)[0], W / 2, mm(23.2));
-      x.font = `700 ${mm(1.95)}px ${FONT}`; x.fillStyle = '#E9C95A'; x.fillText(IdCard.title(j).split('').join(' '), W / 2, mm(26.8));
-      x.textAlign = 'left'; y = mm(29.4);
-    } else {
-      const S = mm(10.5); await K.logo(side, mm(4.2), S, true);
-      x.fillStyle = '#FFFFFF'; x.font = `800 ${mm(3.6)}px ${FONT}`; x.fillText(IdCard.org(), side + S + mm(3), mm(9));
-      x.font = `700 ${mm(2.05)}px ${FONT}`; x.fillStyle = '#E9C95A'; x.fillText(IdCard.title(j).split('').join(' '), side + S + mm(3), mm(12.6));
-      y = mm(16.6);
-    }
-    x.fillStyle = 'rgba(233,201,90,0.55)'; x.fillRect(side, y, W - side * 2, mm(0.35));
-    y += mm(p ? 4.6 : 4.2);
-    x.fillStyle = '#E9C95A'; x.font = `800 ${mm(2.05)}px ${FONT}`; x.fillText('KETENTUAN KARTU', side, y);
-    y += mm(p ? 3.6 : 3.4);
-    const rf = `500 ${mm(p ? 1.95 : 2.05)}px ${FONT}`, lh = mm(p ? 2.55 : 2.7), nx = side + mm(3.2), vw = W - nx - side;
-    IdCard.rules().forEach((r, i) => {
-      const lines = wrap(r, rf, 3, vw);
-      x.font = `800 ${mm(p ? 1.95 : 2.05)}px ${FONT}`; x.fillStyle = '#E9C95A'; x.fillText((i + 1) + '.', side, y);
-      x.font = rf; x.fillStyle = 'rgba(255,255,255,0.93)';
-      lines.forEach((l, n) => x.fillText(l, nx, y + n * lh));
-      y += lines.length * lh + mm(p ? 1.1 : 0.7);
-    });
-    // kaki: kelompok & pengurus
-    const fy = H - mm(p ? 15.4 : 11.4);
-    x.fillStyle = 'rgba(255,255,255,0.12)'; rr(side, fy - mm(1.6), W - side * 2, mm(p ? 12.4 : 9.4), mm(1.6)); x.fill();
-    const colW = (W - side * 2) / 2, kx = side + mm(2), tx = side + colW + mm(1);
-    const kelName = k.Nama_Kelompok || Store.kelName(j.ID_Kelompok);
-    x.font = `600 ${mm(1.7)}px ${FONT}`; x.fillStyle = 'rgba(255,255,255,0.7)'; x.fillText('KELOMPOK', kx, fy + mm(1.4)); x.fillText('PENGURUS KELOMPOK', tx, fy + mm(1.4));
-    x.font = `800 ${mm(2.2)}px ${FONT}`; x.fillStyle = '#FFFFFF';
-    const kl = wrap(kelName, x.font, p ? 2 : 1, colW - mm(3));
-    kl.forEach((l, n) => x.fillText(l, kx, fy + mm(4.2) + n * mm(2.6)));
-    if (k.Desa_Daerah) { x.font = `500 ${mm(1.8)}px ${FONT}`; x.fillStyle = 'rgba(255,255,255,0.8)'; x.fillText(wrap(k.Desa_Daerah, x.font, 1, colW - mm(3))[0], kx, fy + mm(4.2) + kl.length * mm(2.6) + mm(0.2)); }
-    x.fillStyle = 'rgba(255,255,255,0.55)'; x.fillRect(tx, fy + mm(p ? 7.2 : 4.6), colW - mm(3), mm(0.25));
-    x.font = `700 ${mm(1.95)}px ${FONT}`; x.fillStyle = '#FFFFFF';
-    x.fillText(wrap(k.Nama_Pengurus || '', x.font, 1, colW - mm(3))[0] || '', tx, fy + mm(p ? 9.6 : 6.9));
-    x.restore();
-    x.strokeStyle = '#0B5A42'; x.lineWidth = mm(0.3); rr(mm(0.15), mm(0.15), W - mm(0.3), H - mm(0.3), mm(3.1)); x.stroke();
-    return c;
-  },
-
-  fileName(j, side) { return ('IDCard_' + j.ID_Jamaah + '_' + j.Nama_Lengkap + (side === 'back' ? '_belakang' : '')).replace(/[^\w\-]+/g, '_').slice(0, 90) + '.jpg'; },
-  /** Unduh satu sisi kartu sebagai JPG. Bila browser memblokir unduhan dari dalam aplikasi, gambar ditampilkan untuk disimpan manual. */
-  async jpg(id, silent, side) {
-    const j = S.idx.jam.get(id);
-    if (!j) return;
-    const c = await IdCard.canvas(j, side);
-    const url = c.toDataURL('image/jpeg', 0.95);
-    try {
-      const a = document.createElement('a'); a.href = url; a.download = IdCard.fileName(j, side); document.body.appendChild(a); a.click(); a.remove();
-      if (!silent) UI.toast('ID Card ' + j.Nama_Lengkap + (side === 'back' ? ' (belakang)' : '') + ' diunduh (JPG).', 'ok');
-    } catch (e) { IdCard.showJpg(j, url, side); }
-    return url;
-  },
-  showJpg(j, url, side) {
-    UI.modal({ title: 'ID Card (JPG)', size: 'md', body: `<p class="muted small">Jika unduhan tidak berjalan: tekan lama gambar (HP) atau klik kanan → <b>Simpan gambar</b>.</p><img src="${url}" alt="ID Card ${attr(j.Nama_Lengkap)}" style="width:100%;border-radius:10px;border:1px solid var(--border)">`,
-      foot: `<a class="btn btn-primary" href="${url}" download="${attr(IdCard.fileName(j, side))}"><i class="bi bi-download"></i> Unduh JPG</a>` });
-  },
-  async jpgAll(ids, btn) {
-    const sides = IdCard.opt.back ? ['front', 'back'] : ['front'];
-    const n = ids.length * sides.length;
-    if (n > 1 && !(await UI.confirm(`Unduh <b>${n}</b> file JPG${sides.length > 1 ? ' (depan & belakang)' : ''}? Browser mungkin meminta izin <i>unduh banyak file</i> — pilih Izinkan.`, { ok: 'Unduh' }))) return;
-    UI.busy(btn, true, 'Membuat JPG…');
-    try {
-      let i = 0;
-      for (const id of ids) for (const sd of sides) { i++; btn.innerHTML = `<i class="bi bi-hourglass-split"></i> ${i}/${n}`; await IdCard.jpg(id, true, sd); await new Promise(r => setTimeout(r, 350)); }
-      UI.toast(n + ' file ID Card diunduh (JPG).', 'ok');
-    } catch (e) { UI.toast('Gagal membuat JPG: ' + e.message, 'bad'); } finally { UI.busy(btn, false); }
-  },
-  /** Pratinjau + cetak (A4; lanskap 10 kartu/lembar, potret 9 kartu/lembar; ukuran KTP 85,6 × 54 mm). */
-  preview(ids) {
-    IdCard.loadOpt();
-    const list = ids.map(id => S.idx.jam.get(id)).filter(Boolean);
-    if (!list.length) { UI.toast('Tidak ada jamaah untuk dicetak.', 'warn'); return; }
-    const anyGen = list.some(j => j.Jenjang !== 'Dewasa'), anyDws = list.some(j => j.Jenjang === 'Dewasa');
-    const m = UI.modal({ title: `ID Card (${list.length})`, size: 'lg',
-      body: `<div class="idc-opts">
-          ${anyGen ? `<div><span class="field-label small">Orientasi kartu generus</span><div class="seg-tabs" id="idcOrient" role="tablist">
-            <button type="button" data-o="L" class="${IdCard.opt.orient === 'L' ? 'active' : ''}"><i class="bi bi-credit-card-2-front"></i> Lanskap</button>
-            <button type="button" data-o="P" class="${IdCard.opt.orient === 'P' ? 'active' : ''}"><i class="bi bi-person-badge"></i> Potret</button></div></div>` : ''}
-          <label class="check-row"><input type="checkbox" id="idcBack" ${IdCard.opt.back ? 'checked' : ''}> <span>Sertakan bagian belakang <span class="tiny muted">(cetak & JPG)</span></span></label>
+      <ol class="idcb-list">${IdCard.rules().map(t=>`<li>${esc(t)}</li>`).join("")}</ol>
+      <div class="idcb-foot"><div class="idcb-kel"><small>Kelompok</small><b>${esc(a.Nama_Kelompok||Store.kelName(e.ID_Kelompok))}</b>${a.Desa_Daerah?`<span>${esc(a.Desa_Daerah)}</span>`:""}</div>
+        <div class="idcb-ttd"><small>Pengurus Kelompok</small><i></i><b>${esc(a.Nama_Pengurus||"........................")}</b></div></div>
+    </div>`},async kit(e,a){const i=11.822429906542057,t=k=>k*i,s=document.createElement("canvas");s.width=Math.round(t(e)),s.height=Math.round(t(a));const l=s.getContext("2d");try{document.fonts&&document.fonts.ready&&await document.fonts.ready}catch{}const n="'Plus Jakarta Sans', Inter, 'Segoe UI', Arial, sans-serif",o="'JetBrains Mono', Consolas, 'Courier New', monospace",d=(k,u,b,h,_)=>{l.beginPath(),l.moveTo(k+_,u),l.arcTo(k+b,u,k+b,u+h,_),l.arcTo(k+b,u+h,k,u+h,_),l.arcTo(k,u+h,k,u,_),l.arcTo(k,u,k+b,u,_),l.closePath()},c=(k,u,b,h)=>{l.font=u;const _=String(k).split(/\s+/),g=[];let v="";if(_.forEach(j=>{const f=v?v+" "+j:j;l.measureText(f).width<=h?v=f:(v&&g.push(v),v=j)}),v&&g.push(v),g.length>b){for(g.length=b;l.measureText(g[b-1]+"…").width>h&&g[b-1].length;)g[b-1]=g[b-1].slice(0,-1);g[b-1]+="…"}return g.map(j=>{for(;l.measureText(j).width>h&&j.length>1;)j=j.slice(0,-2)+"…";return j})},r=async(k,u,b,h)=>{const _=Logo.get();if(_)try{const f=await new Promise((A,w)=>{const L=new Image;L.onload=()=>A(L),L.onerror=w,L.src=_});l.fillStyle="#FFFFFF",d(k,u,b,b,b*.23),l.fill();const K=b*.9,I=Math.min(K/f.width,K/f.height),P=f.width*I,y=f.height*I;l.save(),d(k,u,b,b,b*.23),l.clip(),l.drawImage(f,k+(b-P)/2,u+(b-y)/2,P,y),l.restore();return}catch{}l.fillStyle=h?"rgba(255,255,255,0.18)":"#0F6B4F",d(k,u,b,b,b*.23),l.fill(),l.fillStyle="#FFFFFF";const g=b*.29,v=b*.57,j=u+b*.215;d(k+b*.185,j,g,v,b*.05),l.fill(),d(k+b*.525,j,g,v,b*.05),l.fill()},p=(k,u,b,h)=>{const _=Barcode.widths(k),g=[..._].reduce((K,I)=>K+ +I,0),v=s.width-t(h*2),j=Math.max(2,Math.floor(v/(g+20)));let f=Math.round((s.width-j*g)/2);l.fillStyle="#000000",[..._].forEach((K,I)=>{const P=+K*j;I%2===0&&l.fillRect(f,Math.round(t(u)),P,Math.round(t(b))),f+=P}),s.dataset.module=j},m=()=>{l.strokeStyle="#CFE3D9",l.lineWidth=t(.3),d(t(.15),t(.15),s.width-t(.3),s.height-t(.3),t(3.1)),l.stroke()};return l.fillStyle="#FFFFFF",l.fillRect(0,0,s.width,s.height),{c:s,x:l,mm:t,rr:d,wrap:c,logo:r,barcode:p,frame:m,FONT:n,MONO:o}},async foto(e){if(!e.Foto_URL)return null;try{const a=await new Promise((t,s)=>{const l=new Image;l.crossOrigin="anonymous",l.referrerPolicy="no-referrer",l.onload=()=>t(l),l.onerror=s,l.src=e.Foto_URL,setTimeout(s,6e3)}),i=document.createElement("canvas");return i.width=i.height=2,i.getContext("2d").drawImage(a,0,0,2,2),i.toDataURL(),a}catch{return null}},async canvas(e,a){const i=IdCard.orient(e)==="P";return a==="back"?IdCard.canvasBack(e,i):i?IdCard.canvasP(e):IdCard.canvasL(e)},async drawFoto(e,a,i,t,s,l){const{x:n,mm:o,rr:d,FONT:c}=e;n.fillStyle="#E6F4EE",d(i,t,s,l,o(1.5)),n.fill();const r=await IdCard.foto(a);if(r){n.save(),d(i,t,s,l,o(1.5)),n.clip();const p=Math.max(s/r.width,l/r.height),m=r.width*p,k=r.height*p;n.drawImage(r,i+(s-m)/2,t+(l-k)/2,m,k),n.restore()}else n.fillStyle="#0F6B4F",n.font=`700 ${s*.33}px ${c}`,n.textAlign="center",n.fillText(F.initials(a.Nama_Lengkap),i+s/2,t+l/2+s*.12),n.textAlign="left";n.strokeStyle="#CFE3D9",n.lineWidth=o(.3),d(i,t,s,l,o(1.5)),n.stroke()},async canvasL(e){const a=await IdCard.kit(85.6,54),{c:i,x:t,mm:s,rr:l,wrap:n,FONT:o,MONO:d}=a;t.save(),l(0,0,i.width,i.height,s(3.2)),t.clip(),t.strokeStyle="rgba(15,107,79,0.06)",t.lineWidth=s(3),t.beginPath(),t.arc(i.width+s(5),s(21),s(13.5),0,Math.PI*2),t.stroke();const c=t.createLinearGradient(0,0,i.width,0);c.addColorStop(0,"#0F6B4F"),c.addColorStop(1,"#1E9E6A"),t.fillStyle=c,t.fillRect(0,0,i.width,s(10.2)),t.fillStyle="#C9A227",t.fillRect(0,s(10.2),i.width,s(.8)),await a.logo(s(3),s(2.1),s(6),!0),t.textBaseline="alphabetic",t.fillStyle="#FFFFFF",t.font=`800 ${s(3.2)}px ${o}`,t.fillText(IdCard.org(),s(10.6),s(5.3)),t.font=`600 ${s(2.05)}px ${o}`,t.globalAlpha=.85,t.fillText(IdCard.title(e).split("").join(" "),s(10.6),s(8.3)),t.globalAlpha=1,await IdCard.drawFoto(a,e,s(3),s(13.2),s(15),s(18));const r=IdCard.fields(e),p=s(21),m=s(19.5),k=p+m+s(1.6),u=i.width-k-s(3);let b=s(15.9);r.rows.forEach(([_,g],v)=>{const j=v===0?`800 ${s(2.9)}px ${o}`:`500 ${s(2.35)}px ${o}`,f=n(g,j,v===0||v===3?2:1,u);t.font=`600 ${s(2.15)}px ${o}`,t.fillStyle="#5B7268",t.fillText(_,p,b),t.fillText(":",p+m,b),t.font=j,t.fillStyle=v===0?"#10231B":"#2E4239",f.forEach((K,I)=>{t.fillText(K,k,b+I*s(v===0?3.4:2.9))}),b+=f.length*s(v===0?3.4:2.9)+s(1.1)}),t.font=`700 ${s(2.2)}px ${o}`;const h=t.measureText(r.tag).width+s(3.2);return t.fillStyle="rgba(255,255,255,0.18)",l(i.width-s(3)-h,s(3.1),h,s(4.2),s(2.1)),t.fill(),t.fillStyle="#FFFFFF",t.textAlign="center",t.fillText(r.tag,i.width-s(3)-h/2,s(5.95)),t.textAlign="left",a.barcode(e.ID_Jamaah,39.3,9,3),t.font=`500 ${s(2.4)}px ${d}`,t.textAlign="center",t.fillStyle="#10231B",t.fillText(String(e.ID_Jamaah).split("").join(" "),i.width/2,s(51.7)),t.textAlign="left",t.restore(),a.frame(),i},async canvasP(e){const a=await IdCard.kit(54,85.6),{c:i,x:t,mm:s,rr:l,wrap:n,FONT:o,MONO:d}=a,c=i.width,r=c/2;t.save(),l(0,0,c,i.height,s(3.2)),t.clip(),t.strokeStyle="rgba(15,107,79,0.06)",t.lineWidth=s(3),t.beginPath(),t.arc(c+s(4),s(40),s(14),0,Math.PI*2),t.stroke(),t.beginPath(),t.arc(-s(6),s(58),s(11),0,Math.PI*2),t.stroke();const p=t.createLinearGradient(0,0,c,0);p.addColorStop(0,"#0F6B4F"),p.addColorStop(1,"#1E9E6A"),t.fillStyle=p,t.fillRect(0,0,c,s(12.6)),t.fillStyle="#C9A227",t.fillRect(0,s(12.6),c,s(.8)),await a.logo(s(3),s(3),s(6.6),!0),t.fillStyle="#FFFFFF",t.font=`800 ${s(3.1)}px ${o}`,t.fillText(n(IdCard.org(),t.font,1,c-s(14))[0],s(11.4),s(6.6)),t.font=`600 ${s(1.9)}px ${o}`,t.globalAlpha=.85,t.fillText(IdCard.title(e).split("").join(" "),s(11.4),s(9.9)),t.globalAlpha=1;const m=s(20),k=s(24);await IdCard.drawFoto(a,e,r-m/2,s(16.2),m,k);const u=`800 ${s(3)}px ${o}`,b=n(e.Nama_Lengkap,u,2,c-s(6));t.font=u,t.fillStyle="#10231B",t.textAlign="center";let h=s(44.6);b.forEach(P=>{t.fillText(P,r,h),h+=s(3.5)});const _=IdCard.fields(e);t.font=`700 ${s(2.05)}px ${o}`;const g=t.measureText(_.tag).width+s(3.6);t.fillStyle="#E6F4EE",l(r-g/2,h-s(2.2),g,s(3.8),s(1.9)),t.fill(),t.fillStyle="#0F6B4F",t.fillText(_.tag,r,h+s(.35)),t.textAlign="left",h+=s(5.6);const v=s(3.4),j=s(12.6),f=v+j+s(1.4),K=c-f-s(3),I=s(68.6);return _.rows.slice(1).forEach(([P,y],A)=>{if(h>I)return;const w=`500 ${s(2.15)}px ${o}`;let L=n(y,w,A===1?1:2,K);for(;L.length>1&&h+(L.length-1)*s(2.7)>I;)L=n(y,w,L.length-1,K);t.font=`600 ${s(1.95)}px ${o}`,t.fillStyle="#5B7268",t.fillText(P==="Tempat/Tgl Lahir"?"TTL":P,v,h),t.fillText(":",v+j,h),t.font=w,t.fillStyle="#2E4239",L.forEach((T,J)=>t.fillText(T,f,h+J*s(2.7))),h+=L.length*s(2.7)+s(.9)}),a.barcode(e.ID_Jamaah,71.2,8.2,2.6),t.font=`500 ${s(2.2)}px ${d}`,t.textAlign="center",t.fillStyle="#10231B",t.fillText(String(e.ID_Jamaah).split("").join(" "),r,s(82.6)),t.textAlign="left",t.restore(),a.frame(),i},async canvasBack(e,a){const i=a?54:85.6,t=a?85.6:54,s=await IdCard.kit(i,t),{c:l,x:n,mm:o,rr:d,wrap:c,FONT:r}=s,p=l.width,m=l.height;n.save(),d(0,0,p,m,o(3.2)),n.clip();const k=n.createLinearGradient(0,0,p,m);k.addColorStop(0,"#0B5A42"),k.addColorStop(1,"#16875A"),n.fillStyle=k,n.fillRect(0,0,p,m),n.strokeStyle="rgba(255,255,255,0.07)",n.lineWidth=o(3),n.beginPath(),n.arc(p+o(2),-o(2),o(a?16:18),0,Math.PI*2),n.stroke(),n.beginPath(),n.arc(-o(4),m+o(3),o(a?13:12),0,Math.PI*2),n.stroke(),n.fillStyle="#C9A227",n.fillRect(0,m-o(1.2),p,o(1.2));const u=IdCard.kel(e),b=o(a?3.6:4.2);let h;if(a){const w=o(13);await s.logo(p/2-w/2,o(5),w,!0),n.textAlign="center",n.fillStyle="#FFFFFF",n.font=`800 ${o(3.3)}px ${r}`,n.fillText(c(IdCard.org(),n.font,1,p-b*2)[0],p/2,o(23.2)),n.font=`700 ${o(1.95)}px ${r}`,n.fillStyle="#E9C95A",n.fillText(IdCard.title(e).split("").join(" "),p/2,o(26.8)),n.textAlign="left",h=o(29.4)}else{const w=o(10.5);await s.logo(b,o(4.2),w,!0),n.fillStyle="#FFFFFF",n.font=`800 ${o(3.6)}px ${r}`,n.fillText(IdCard.org(),b+w+o(3),o(9)),n.font=`700 ${o(2.05)}px ${r}`,n.fillStyle="#E9C95A",n.fillText(IdCard.title(e).split("").join(" "),b+w+o(3),o(12.6)),h=o(16.6)}n.fillStyle="rgba(233,201,90,0.55)",n.fillRect(b,h,p-b*2,o(.35)),h+=o(a?4.6:4.2),n.fillStyle="#E9C95A",n.font=`800 ${o(2.05)}px ${r}`,n.fillText("KETENTUAN KARTU",b,h),h+=o(a?3.6:3.4);const _=`500 ${o(a?1.95:2.05)}px ${r}`,g=o(a?2.55:2.7),v=b+o(3.2),j=p-v-b;IdCard.rules().forEach((w,L)=>{const T=c(w,_,3,j);n.font=`800 ${o(a?1.95:2.05)}px ${r}`,n.fillStyle="#E9C95A",n.fillText(L+1+".",b,h),n.font=_,n.fillStyle="rgba(255,255,255,0.93)",T.forEach((J,M)=>n.fillText(J,v,h+M*g)),h+=T.length*g+o(a?1.1:.7)});const f=m-o(a?15.4:11.4);n.fillStyle="rgba(255,255,255,0.12)",d(b,f-o(1.6),p-b*2,o(a?12.4:9.4),o(1.6)),n.fill();const K=(p-b*2)/2,I=b+o(2),P=b+K+o(1),y=u.Nama_Kelompok||Store.kelName(e.ID_Kelompok);n.font=`600 ${o(1.7)}px ${r}`,n.fillStyle="rgba(255,255,255,0.7)",n.fillText("KELOMPOK",I,f+o(1.4)),n.fillText("PENGURUS KELOMPOK",P,f+o(1.4)),n.font=`800 ${o(2.2)}px ${r}`,n.fillStyle="#FFFFFF";const A=c(y,n.font,a?2:1,K-o(3));return A.forEach((w,L)=>n.fillText(w,I,f+o(4.2)+L*o(2.6))),u.Desa_Daerah&&(n.font=`500 ${o(1.8)}px ${r}`,n.fillStyle="rgba(255,255,255,0.8)",n.fillText(c(u.Desa_Daerah,n.font,1,K-o(3))[0],I,f+o(4.2)+A.length*o(2.6)+o(.2))),n.fillStyle="rgba(255,255,255,0.55)",n.fillRect(P,f+o(a?7.2:4.6),K-o(3),o(.25)),n.font=`700 ${o(1.95)}px ${r}`,n.fillStyle="#FFFFFF",n.fillText(c(u.Nama_Pengurus||"",n.font,1,K-o(3))[0]||"",P,f+o(a?9.6:6.9)),n.restore(),n.strokeStyle="#0B5A42",n.lineWidth=o(.3),d(o(.15),o(.15),p-o(.3),m-o(.3),o(3.1)),n.stroke(),l},fileName(e,a){return("IDCard_"+e.ID_Jamaah+"_"+e.Nama_Lengkap+(a==="back"?"_belakang":"")).replace(/[^\w\-]+/g,"_").slice(0,90)+".jpg"},async jpg(e,a,i){const t=S.idx.jam.get(e);if(!t)return;const l=(await IdCard.canvas(t,i)).toDataURL("image/jpeg",.95);try{const n=document.createElement("a");n.href=l,n.download=IdCard.fileName(t,i),document.body.appendChild(n),n.click(),n.remove(),a||UI.toast("ID Card "+t.Nama_Lengkap+(i==="back"?" (belakang)":"")+" diunduh (JPG).","ok")}catch{IdCard.showJpg(t,l,i)}return l},showJpg(e,a,i){UI.modal({title:"ID Card (JPG)",size:"md",body:`<p class="muted small">Jika unduhan tidak berjalan: tekan lama gambar (HP) atau klik kanan → <b>Simpan gambar</b>.</p><img src="${a}" alt="ID Card ${attr(e.Nama_Lengkap)}" style="width:100%;border-radius:10px;border:1px solid var(--border)">`,foot:`<a class="btn btn-primary" href="${a}" download="${attr(IdCard.fileName(e,i))}"><i class="bi bi-download"></i> Unduh JPG</a>`})},async jpgAll(e,a){const i=IdCard.opt.back?["front","back"]:["front"],t=e.length*i.length;if(!(t>1&&!await UI.confirm(`Unduh <b>${t}</b> file JPG${i.length>1?" (depan & belakang)":""}? Browser mungkin meminta izin <i>unduh banyak file</i> — pilih Izinkan.`,{ok:"Unduh"}))){UI.busy(a,!0,"Membuat JPG…");try{let s=0;for(const l of e)for(const n of i)s++,a.innerHTML=`<i class="bi bi-hourglass-split"></i> ${s}/${t}`,await IdCard.jpg(l,!0,n),await new Promise(o=>setTimeout(o,350));UI.toast(t+" file ID Card diunduh (JPG).","ok")}catch(s){UI.toast("Gagal membuat JPG: "+s.message,"bad")}finally{UI.busy(a,!1)}}},preview(e){IdCard.loadOpt();const a=e.map(n=>S.idx.jam.get(n)).filter(Boolean);if(!a.length){UI.toast("Tidak ada jamaah untuk dicetak.","warn");return}const i=a.some(n=>n.Jenjang!=="Dewasa"),t=a.some(n=>n.Jenjang==="Dewasa"),s=UI.modal({title:`ID Card (${a.length})`,size:"lg",body:`<div class="idc-opts">
+          ${i?`<div><span class="field-label small">Orientasi kartu generus</span><div class="seg-tabs" id="idcOrient" role="tablist">
+            <button type="button" data-o="L" class="${IdCard.opt.orient==="L"?"active":""}"><i class="bi bi-credit-card-2-front"></i> Lanskap</button>
+            <button type="button" data-o="P" class="${IdCard.opt.orient==="P"?"active":""}"><i class="bi bi-person-badge"></i> Potret</button></div></div>`:""}
+          <label class="check-row"><input type="checkbox" id="idcBack" ${IdCard.opt.back?"checked":""}> <span>Sertakan bagian belakang <span class="tiny muted">(cetak & JPG)</span></span></label>
         </div>
         <p class="muted small" id="idcInfo"></p>
-        <div class="idc-grid" id="idcGrid"></div>${list.length > 30 ? `<p class="tiny muted mt-2">Pratinjau 30 kartu pertama; semua ${list.length} kartu ikut dicetak.</p>` : ''}`,
-      foot: `<button class="btn btn-light" data-close>Tutup</button><button class="btn btn-light" id="idcJpg"><i class="bi bi-file-earmark-image"></i> ${list.length > 1 ? 'Unduh Semua JPG' : 'Unduh JPG'}</button><button class="btn btn-primary" id="idcPrint"><i class="bi bi-printer"></i> Cetak / Simpan PDF</button>` });
-    const draw = () => {
-      const back = IdCard.opt.back;
-      const nL = list.filter(j => IdCard.orient(j) === 'L').length, nP = list.length - nL;
-      const sheets = Math.ceil(nL / 10) + Math.ceil(nP / 9);
-      $('#idcInfo', m.el).innerHTML = `Ukuran KTP 85,6 × 54 mm · ${sheets} lembar A4${back ? ` + ${sheets} lembar belakang` : ''}.${anyGen && anyDws ? ' Kartu jenjang Dewasa tetap lanskap.' : ''}${back ? ' Untuk cetak bolak-balik pilih <b>Dua sisi · balik di tepi panjang</b>.' : ''}`;
-      $('#idcGrid', m.el).className = 'idc-grid' + (IdCard.opt.orient === 'P' && anyGen ? ' has-p' : '');
-      $('#idcGrid', m.el).innerHTML = list.slice(0, 30).map(j => `<div class="idc-item"><div class="idc-pair ${IdCard.orient(j) === 'P' ? 'p' : ''}">${IdCard.html(j)}${back ? IdCard.html(j, 'back') : ''}</div>
-        <div class="row" style="gap:6px;justify-content:center"><button class="btn btn-light btn-sm" onclick="IdCard.jpg('${j.ID_Jamaah}')"><i class="bi bi-file-earmark-image"></i> Depan JPG</button>${back ? `<button class="btn btn-light btn-sm" onclick="IdCard.jpg('${j.ID_Jamaah}', false, 'back')"><i class="bi bi-file-earmark-image"></i> Belakang JPG</button>` : ''}</div></div>`).join('');
-    };
-    draw();
-    $$('#idcOrient button', m.el).forEach(b => b.onclick = () => { IdCard.opt.orient = b.dataset.o; IdCard.saveOpt(); $$('#idcOrient button', m.el).forEach(x => x.classList.toggle('active', x === b)); draw(); });
-    $('#idcBack', m.el).onchange = e => { IdCard.opt.back = e.target.checked; IdCard.saveOpt(); draw(); };
-    $('#idcPrint', m.el).onclick = () => IdCard.print(list);
-    $('#idcJpg', m.el).onclick = e => IdCard.jpgAll(list.map(j => j.ID_Jamaah), e.currentTarget);
-  },
-  /** Susun lembar A4. Lembar belakang dicerminkan per baris agar pas saat cetak bolak-balik (balik di tepi panjang). */
-  sheets(list) {
-    const out = [];
-    [['L', 2, 10], ['P', 3, 9]].forEach(([o, cols, per]) => {
-      const arr = list.filter(j => IdCard.orient(j) === o);
-      for (let i = 0; i < arr.length; i += per) {
-        const page = arr.slice(i, i + per);
-        out.push({ o, side: 'front', cells: page });
-        if (IdCard.opt.back) {
-          const cells = [];
-          for (let r = 0; r < page.length; r += cols) { const row = page.slice(r, r + cols); while (row.length < cols) row.push(null); cells.push(...row.reverse()); }
-          out.push({ o, side: 'back', cells });
-        }
-      }
-    });
-    return out;
-  },
-  print(list) {
-    let pa = $('#printArea');
-    if (!pa) { pa = document.createElement('div'); pa.id = 'printArea'; document.body.appendChild(pa); }
-    pa.innerHTML = IdCard.sheets(list).map(s => `<div class="idc-sheet ${s.o === 'P' ? 'p' : ''}">${s.cells.map(j => j ? IdCard.html(j, s.side) : '<div class="idc-blank"></div>').join('')}</div>`).join('');
-    document.body.classList.add('printing');
-    const done = () => { document.body.classList.remove('printing'); window.removeEventListener('afterprint', done); };
-    window.addEventListener('afterprint', done);
-    setTimeout(() => { try { window.print(); } catch (e) { UI.toast('Browser tidak mengizinkan cetak dari halaman ini. Buka aplikasi langsung (bukan di dalam blog) lalu coba lagi.', 'warn'); } setTimeout(done, 1500); }, 300);
-  }
-};
-
-/* Scan kartu di halaman Absensi: scanner USB/Bluetooth (mengetik + Enter), kamera, atau ketik ID manual. */
-const Scan = {
-  last: {},
-  open() {
-    const k = S.idx.keg.get(S.ui.abs.kegId);
-    if (!k) return;
-    if (Pages.absensi.locked(k)) { UI.toast('Absensi sesi ini terkunci.', 'warn'); return; }
-    Scan.log = [];
-    const m = UI.modal({ title: 'Scan Kartu Jamaah', size: 'md',
-      body: `<div class="muted small mb-2">${esc(k.Nama_Kegiatan)} · ${esc(D.long(k.Tanggal))}</div>
+        <div class="idc-grid" id="idcGrid"></div>${a.length>30?`<p class="tiny muted mt-2">Pratinjau 30 kartu pertama; semua ${a.length} kartu ikut dicetak.</p>`:""}`,foot:`<button class="btn btn-light" data-close>Tutup</button><button class="btn btn-light" id="idcJpg"><i class="bi bi-file-earmark-image"></i> ${a.length>1?"Unduh Semua JPG":"Unduh JPG"}</button><button class="btn btn-primary" id="idcPrint"><i class="bi bi-printer"></i> Cetak / Simpan PDF</button>`}),l=()=>{const n=IdCard.opt.back,o=a.filter(r=>IdCard.orient(r)==="L").length,d=a.length-o,c=Math.ceil(o/10)+Math.ceil(d/9);$("#idcInfo",s.el).innerHTML=`Ukuran KTP 85,6 × 54 mm · ${c} lembar A4${n?` + ${c} lembar belakang`:""}.${i&&t?" Kartu jenjang Dewasa tetap lanskap.":""}${n?" Untuk cetak bolak-balik pilih <b>Dua sisi · balik di tepi panjang</b>.":""}`,$("#idcGrid",s.el).className="idc-grid"+(IdCard.opt.orient==="P"&&i?" has-p":""),$("#idcGrid",s.el).innerHTML=a.slice(0,30).map(r=>`<div class="idc-item"><div class="idc-pair ${IdCard.orient(r)==="P"?"p":""}">${IdCard.html(r)}${n?IdCard.html(r,"back"):""}</div>
+        <div class="row" style="gap:6px;justify-content:center"><button class="btn btn-light btn-sm" onclick="IdCard.jpg('${r.ID_Jamaah}')"><i class="bi bi-file-earmark-image"></i> Depan JPG</button>${n?`<button class="btn btn-light btn-sm" onclick="IdCard.jpg('${r.ID_Jamaah}', false, 'back')"><i class="bi bi-file-earmark-image"></i> Belakang JPG</button>`:""}</div></div>`).join("")};l(),$$("#idcOrient button",s.el).forEach(n=>n.onclick=()=>{IdCard.opt.orient=n.dataset.o,IdCard.saveOpt(),$$("#idcOrient button",s.el).forEach(o=>o.classList.toggle("active",o===n)),l()}),$("#idcBack",s.el).onchange=n=>{IdCard.opt.back=n.target.checked,IdCard.saveOpt(),l()},$("#idcPrint",s.el).onclick=()=>IdCard.print(a),$("#idcJpg",s.el).onclick=n=>IdCard.jpgAll(a.map(o=>o.ID_Jamaah),n.currentTarget)},sheets(e){const a=[];return[["L",2,10],["P",3,9]].forEach(([i,t,s])=>{const l=e.filter(n=>IdCard.orient(n)===i);for(let n=0;n<l.length;n+=s){const o=l.slice(n,n+s);if(a.push({o:i,side:"front",cells:o}),IdCard.opt.back){const d=[];for(let c=0;c<o.length;c+=t){const r=o.slice(c,c+t);for(;r.length<t;)r.push(null);d.push(...r.reverse())}a.push({o:i,side:"back",cells:d})}}}),a},print(e){let a=$("#printArea");a||(a=document.createElement("div"),a.id="printArea",document.body.appendChild(a)),a.innerHTML=IdCard.sheets(e).map(t=>`<div class="idc-sheet ${t.o==="P"?"p":""}">${t.cells.map(s=>s?IdCard.html(s,t.side):'<div class="idc-blank"></div>').join("")}</div>`).join(""),document.body.classList.add("printing");const i=()=>{document.body.classList.remove("printing"),window.removeEventListener("afterprint",i)};window.addEventListener("afterprint",i),setTimeout(()=>{try{window.print()}catch{UI.toast("Browser tidak mengizinkan cetak dari halaman ini. Buka aplikasi langsung (bukan di dalam blog) lalu coba lagi.","warn")}setTimeout(i,1500)},300)}},Scan={last:{},open(){const e=S.idx.keg.get(S.ui.abs.kegId);if(!e)return;if(Pages.absensi.locked(e)){UI.toast("Absensi sesi ini terkunci.","warn");return}Scan.log=[];const a=UI.modal({title:"Scan Kartu Jamaah",size:"md",body:`<div class="muted small mb-2">${esc(e.Nama_Kegiatan)} · ${esc(D.long(e.Tanggal))}</div>
         <div id="scanFlash" class="scan-flash" aria-live="polite"><i class="bi bi-upc-scan"></i> Siap memindai…</div>
         <form id="scanForm" class="row mt-3" style="gap:8px" autocomplete="off"><input class="input mono grow" id="scanInput" placeholder="Arahkan scanner ke barcode, atau ketik ID lalu Enter" aria-label="ID Jamaah dari barcode">
           <button class="btn btn-primary" type="submit"><i class="bi bi-check2"></i></button></form>
         <div class="row mt-3" style="gap:8px"><button class="btn btn-light btn-sm" id="camBtn" type="button"><i class="bi bi-camera"></i> Pakai Kamera</button><span class="tiny muted" id="camInfo"></span></div>
         <div class="scan-cam" id="camBox" hidden><video id="camVideo" playsinline muted></video><div class="scan-aim"></div></div>
-        <div class="mt-3"><div class="tiny muted mb-1">Terpindai sesi ini <b id="scanCount">0</b> · tersimpan sebagai draf sampai Anda menekan Simpan</div><ul class="scan-log" id="scanLog"></ul></div>`,
-      foot: `<button class="btn btn-light" data-close>Tutup</button><button class="btn btn-primary" id="scanSave"><i class="bi bi-floppy"></i> Simpan Absensi</button>`,
-      onClose: () => Scan.stopCam() });
-    const inp = $('#scanInput', m.el);
-    $('#scanForm', m.el).onsubmit = e => { e.preventDefault(); const v = inp.value; inp.value = ''; Scan.handle(v); inp.focus(); };
-    $('#camBtn', m.el).onclick = () => Scan.cam ? Scan.stopCam() : Scan.startCam();
-    $('#scanSave', m.el).onclick = () => { m.close(); Pages.absensi.save(false, $('#absSaveTop'), true); }; // scan: wajar bila baru sebagian yang hadir
-    setTimeout(() => inp.focus(), 50);
-    Scan.modal = m;
-  },
-  handle(raw) {
-    const id = String(raw || '').trim().toUpperCase().replace(/\s+/g, '');
-    if (!id) return;
-    const now = Date.now();
-    if (Scan.last[id] && now - Scan.last[id] < 2500) return; // abaikan pindaian ganda beruntun (kamera)
-    Scan.last[id] = now;
-    const k = S.idx.keg.get(S.ui.abs.kegId), j = S.idx.jam.get(id);
-    const show = (cls, html) => { const f = $('#scanFlash'); if (f) { f.className = 'scan-flash ' + cls; f.innerHTML = html; } };
-    if (!j) { Scan.beep(false); show('bad', `<i class="bi bi-x-circle"></i> ID <b>${esc(id)}</b> tidak dikenal.`); return; }
-    const inRoster = Pages.absensi.roster(k).some(x => x.ID_Jamaah === id);
-    if (!inRoster) {
-      const why = j.Status_Aktif !== 'Aktif' ? 'status ' + (STATUS_JM[j.Status_Aktif] || [j.Status_Aktif])[0] : isGab(k) && !gabPeserta(k, j) ? 'peserta ' + gabJenis(k)[1] + ': ' + gabJenis(k)[2].toLowerCase() : j.ID_Kelompok !== k.ID_Kelompok && !isGab(k) ? 'beda kelompok (' + Store.kelName(j.ID_Kelompok) + ')' : j.Jenjang !== k.Jenjang && !isGab(k) ? 'jenjang ' + j.Jenjang : k.Kelas && j.Kelas !== k.Kelas ? 'kelas ' + (j.Kelas || '-') : 'tidak termasuk sesi ini';
-      Scan.beep(false); show('warn', `<i class="bi bi-exclamation-triangle"></i> <b>${esc(j.Nama_Lengkap)}</b> bukan peserta sesi ini — ${esc(why)}.`); return;
-    }
-    const d = Pages.absensi.draft(k), already = d[id] && d[id].s === 'H';
-    if (!already) Pages.absensi.set(id, 'H');
-    Scan.beep(true);
-    show('ok', `${avatar(j)} <span><b>${esc(j.Nama_Lengkap)}</b><br><span class="tiny">${already ? 'Sudah tercatat hadir' : 'Hadir ✓'} · ${esc(j.Jenjang)}${j.Kelas ? ' ' + esc(j.Kelas) : ''}</span></span>`);
-    if (!already) {
-      Scan.log.unshift({ id, nama: j.Nama_Lengkap, t: new Date().toTimeString().slice(0, 5) });
-      const ul = $('#scanLog'); if (ul) ul.innerHTML = Scan.log.slice(0, 30).map(x => `<li><span class="mono tiny muted">${x.t}</span> ${esc(x.nama)} <span class="tiny muted mono">${esc(x.id)}</span></li>`).join('');
-      const c = $('#scanCount'); if (c) c.textContent = Scan.log.length;
-    }
-  },
-  beep(ok) {
-    try {
-      const A = Scan.ac || (Scan.ac = new (window.AudioContext || window.webkitAudioContext)());
-      const o = A.createOscillator(), g = A.createGain();
-      o.frequency.value = ok ? 1046 : 220; o.type = ok ? 'sine' : 'square'; g.gain.value = 0.08;
-      o.connect(g); g.connect(A.destination); o.start(); o.stop(A.currentTime + (ok ? 0.12 : 0.3));
-    } catch (e) { /* tanpa suara */ }
-    if (navigator.vibrate) navigator.vibrate(ok ? 60 : [80, 60, 80]);
-  },
-  async startCam() {
-    const info = $('#camInfo'), box = $('#camBox'), v = $('#camVideo');
-    info.textContent = 'Membuka kamera…';
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
-      Scan.cam = stream; v.srcObject = stream; box.hidden = false; await v.play();
-      $('#camBtn').innerHTML = '<i class="bi bi-camera-video-off"></i> Matikan Kamera';
-      let det = null;
-      if ('BarcodeDetector' in window) { try { det = new window.BarcodeDetector({ formats: ['code_128', 'qr_code'] }); } catch (e) { det = null; } }
-      if (det) {
-        info.textContent = 'Arahkan barcode ke kotak.';
-        const loop = async () => { if (!Scan.cam) return; try { const r = await det.detect(v); if (r && r[0]) Scan.handle(r[0].rawValue); } catch (e) { /* lanjut */ } Scan.timer = setTimeout(loop, 250); };
-        loop();
-      } else {
-        info.textContent = 'Memuat pembaca barcode…';
-        await Scan.loadZXing();
-        const reader = new window.ZXing.BrowserMultiFormatReader();
-        Scan.zx = reader;
-        stream.getTracks().forEach(t => t.stop());
-        reader.decodeFromVideoDevice(undefined, v, res => { if (res) Scan.handle(res.getText()); });
-        info.textContent = 'Arahkan barcode ke kotak.';
-      }
-    } catch (e) {
-      Scan.stopCam();
-      info.textContent = e && e.name === 'NotAllowedError' ? 'Izin kamera ditolak atau tidak tersedia di halaman ini. Gunakan scanner barcode atau ketik ID.' : 'Kamera tidak bisa dipakai di sini (' + (e.message || e.name || 'galat') + '). Gunakan scanner barcode atau ketik ID.';
-    }
-  },
-  loadZXing() {
-    if (window.ZXing) return Promise.resolve();
-    return new Promise((res, rej) => {
-      const s = document.createElement('script');
-      s.src = 'https:' + '/' + '/cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js';
-      s.onload = res; s.onerror = () => rej(new Error('pembaca barcode gagal dimuat'));
-      document.head.appendChild(s);
-    });
-  },
-  stopCam() {
-    clearTimeout(Scan.timer);
-    if (Scan.zx) { try { Scan.zx.reset(); } catch (e) { /* abaikan */ } Scan.zx = null; }
-    if (Scan.cam) { Scan.cam.getTracks().forEach(t => t.stop()); Scan.cam = null; }
-    const box = $('#camBox'); if (box) box.hidden = true;
-    const b = $('#camBtn'); if (b) b.innerHTML = '<i class="bi bi-camera"></i> Pakai Kamera';
-  }
-};
+        <div class="mt-3"><div class="tiny muted mb-1">Terpindai sesi ini <b id="scanCount">0</b> · tersimpan sebagai draf sampai Anda menekan Simpan</div><ul class="scan-log" id="scanLog"></ul></div>`,foot:'<button class="btn btn-light" data-close>Tutup</button><button class="btn btn-primary" id="scanSave"><i class="bi bi-floppy"></i> Simpan Absensi</button>',onClose:()=>Scan.stopCam()}),i=$("#scanInput",a.el);$("#scanForm",a.el).onsubmit=t=>{t.preventDefault();const s=i.value;i.value="",Scan.handle(s),i.focus()},$("#camBtn",a.el).onclick=()=>Scan.cam?Scan.stopCam():Scan.startCam(),$("#scanSave",a.el).onclick=()=>{a.close(),Pages.absensi.save(!1,$("#absSaveTop"),!0)},setTimeout(()=>i.focus(),50),Scan.modal=a},handle(e){const a=String(e||"").trim().toUpperCase().replace(/\s+/g,"");if(!a)return;const i=Date.now();if(Scan.last[a]&&i-Scan.last[a]<2500)return;Scan.last[a]=i;const t=S.idx.keg.get(S.ui.abs.kegId),s=S.idx.jam.get(a),l=(c,r)=>{const p=$("#scanFlash");p&&(p.className="scan-flash "+c,p.innerHTML=r)};if(!s){Scan.beep(!1),l("bad",`<i class="bi bi-x-circle"></i> ID <b>${esc(a)}</b> tidak dikenal.`);return}if(!Pages.absensi.roster(t).some(c=>c.ID_Jamaah===a)){const c=s.Status_Aktif!=="Aktif"?"status "+(STATUS_JM[s.Status_Aktif]||[s.Status_Aktif])[0]:isGab(t)&&!gabPeserta(t,s)?"peserta "+gabJenis(t)[1]+": "+gabJenis(t)[2].toLowerCase():s.ID_Kelompok!==t.ID_Kelompok&&!isGab(t)?"beda kelompok ("+Store.kelName(s.ID_Kelompok)+")":s.Jenjang!==t.Jenjang&&!isGab(t)?"jenjang "+s.Jenjang:t.Kelas&&s.Kelas!==t.Kelas?"kelas "+(s.Kelas||"-"):"tidak termasuk sesi ini";Scan.beep(!1),l("warn",`<i class="bi bi-exclamation-triangle"></i> <b>${esc(s.Nama_Lengkap)}</b> bukan peserta sesi ini — ${esc(c)}.`);return}const o=Pages.absensi.draft(t),d=o[a]&&o[a].s==="H";if(d||Pages.absensi.set(a,"H"),Scan.beep(!0),l("ok",`${avatar(s)} <span><b>${esc(s.Nama_Lengkap)}</b><br><span class="tiny">${d?"Sudah tercatat hadir":"Hadir ✓"} · ${esc(s.Jenjang)}${s.Kelas?" "+esc(s.Kelas):""}</span></span>`),!d){Scan.log.unshift({id:a,nama:s.Nama_Lengkap,t:new Date().toTimeString().slice(0,5)});const c=$("#scanLog");c&&(c.innerHTML=Scan.log.slice(0,30).map(p=>`<li><span class="mono tiny muted">${p.t}</span> ${esc(p.nama)} <span class="tiny muted mono">${esc(p.id)}</span></li>`).join(""));const r=$("#scanCount");r&&(r.textContent=Scan.log.length)}},beep(e){try{const a=Scan.ac||(Scan.ac=new(window.AudioContext||window.webkitAudioContext)),i=a.createOscillator(),t=a.createGain();i.frequency.value=e?1046:220,i.type=e?"sine":"square",t.gain.value=.08,i.connect(t),t.connect(a.destination),i.start(),i.stop(a.currentTime+(e?.12:.3))}catch{}navigator.vibrate&&navigator.vibrate(e?60:[80,60,80])},async startCam(){const e=$("#camInfo"),a=$("#camBox"),i=$("#camVideo");e.textContent="Membuka kamera…";try{const t=await navigator.mediaDevices.getUserMedia({video:{facingMode:"environment"},audio:!1});Scan.cam=t,i.srcObject=t,a.hidden=!1,await i.play(),$("#camBtn").innerHTML='<i class="bi bi-camera-video-off"></i> Matikan Kamera';let s=null;if("BarcodeDetector"in window)try{s=new window.BarcodeDetector({formats:["code_128","qr_code"]})}catch{s=null}if(s){e.textContent="Arahkan barcode ke kotak.";const l=async()=>{if(Scan.cam){try{const n=await s.detect(i);n&&n[0]&&Scan.handle(n[0].rawValue)}catch{}Scan.timer=setTimeout(l,250)}};l()}else{e.textContent="Memuat pembaca barcode…",await Scan.loadZXing();const l=new window.ZXing.BrowserMultiFormatReader;Scan.zx=l,t.getTracks().forEach(n=>n.stop()),l.decodeFromVideoDevice(void 0,i,n=>{n&&Scan.handle(n.getText())}),e.textContent="Arahkan barcode ke kotak."}}catch(t){Scan.stopCam(),e.textContent=t&&t.name==="NotAllowedError"?"Izin kamera ditolak atau tidak tersedia di halaman ini. Gunakan scanner barcode atau ketik ID.":"Kamera tidak bisa dipakai di sini ("+(t.message||t.name||"galat")+"). Gunakan scanner barcode atau ketik ID."}},loadZXing(){return window.ZXing?Promise.resolve():new Promise((e,a)=>{const i=document.createElement("script");i.src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js",i.onload=e,i.onerror=()=>a(new Error("pembaca barcode gagal dimuat")),document.head.appendChild(i)})},stopCam(){if(clearTimeout(Scan.timer),Scan.zx){try{Scan.zx.reset()}catch{}Scan.zx=null}Scan.cam&&(Scan.cam.getTracks().forEach(i=>i.stop()),Scan.cam=null);const e=$("#camBox");e&&(e.hidden=!0);const a=$("#camBtn");a&&(a.innerHTML='<i class="bi bi-camera"></i> Pakai Kamera')}},JENJANG_MANDIRI=["Caberawit","Pra Remaja","Remaja","Usia Nikah","Dewasa"];function pinModal(e){const a=waLink(e.hp,e.text),i=UI.modal({title:e.title,size:"md",body:`<p class="muted small">${e.intro} PIN hanya ditampilkan <b>sekali</b>; jika hilang, buat PIN baru.</p>
+      <div class="pin-box mt-3"><div><div class="tiny muted">ID JAMAAH</div><div class="mono pin-val">${esc(e.id)}</div></div><div><div class="tiny muted">PIN</div><div class="mono pin-val">${esc(e.pin)}</div></div></div>`,foot:`<button class="btn btn-light" id="pinCopy"><i class="bi bi-copy"></i> Salin Pesan</button>${a?`<a class="btn btn-primary" target="_blank" rel="noopener" href="${attr(a)}"><i class="bi bi-whatsapp"></i> Kirim via WhatsApp</a>`:'<button class="btn btn-primary" data-close>Selesai</button>'}`});$("#pinCopy",i.el).onclick=async()=>{try{await navigator.clipboard.writeText(e.text),UI.toast("Pesan disalin.","ok")}catch{UI.toast("Tidak bisa menyalin otomatis. Salin manual ID & PIN di atas.","warn")}}}Pages.jamaah.pinMandiri=async function(e){const a=S.idx.jam.get(e);if(!a)return;if(!JENJANG_MANDIRI.includes(a.Jenjang)){UI.toast("Absen mandiri untuk jenjang Caberawit sampai Dewasa.","warn");return}if(a.Punya_PIN_Jamaah==="Ya"&&!await UI.confirm(`Buat PIN absen baru untuk <b>${esc(a.Nama_Lengkap)}</b>? PIN lama langsung tidak berlaku.`,{ok:"Buat PIN Baru"}))return;let i;try{UI.toast("Membuat PIN…","info"),i=await API.run("apiResetPinJamaah",e)}catch(s){UI.toast(s.message,"bad");return}Store.upsert("jamaah",{ID_Jamaah:e,Punya_PIN_Jamaah:"Ya"},"ID_Jamaah"),Store.index(),Store.persist(),S.page==="jamaah"&&Pages.jamaah.render();const t=S.d.settings.appUrl?" ("+S.d.settings.appUrl+")":"";pinModal({title:"Akses Absen Mandiri",id:a.ID_Jamaah,pin:i.PIN,hp:a.No_HP_Jamaah||a.No_HP,intro:`Sampaikan ID & PIN ini kepada <b>${esc(a.Nama_Lengkap)}</b>. Akun ini hanya untuk absen hadir saat pengajian berlangsung.`,text:`Assalamu'alaikum ${a.Nama_Lengkap},
 
-/* ───────────────────────── ABSEN MANDIRI JAMAAH ───────────────────────── */
-const JENJANG_MANDIRI = ['Caberawit', 'Pra Remaja', 'Remaja', 'Usia Nikah', 'Dewasa'];
-/** Modal PIN (dipakai untuk akses wali & absen mandiri). PIN hanya tampil sekali. */
-function pinModal(o) {
-  const wa = waLink(o.hp, o.text);
-  const m = UI.modal({
-    title: o.title, size: 'md',
-    body: `<p class="muted small">${o.intro} PIN hanya ditampilkan <b>sekali</b>; jika hilang, buat PIN baru.</p>
-      <div class="pin-box mt-3"><div><div class="tiny muted">ID JAMAAH</div><div class="mono pin-val">${esc(o.id)}</div></div><div><div class="tiny muted">PIN</div><div class="mono pin-val">${esc(o.pin)}</div></div></div>`,
-    foot: `<button class="btn btn-light" id="pinCopy"><i class="bi bi-copy"></i> Salin Pesan</button>${wa ? `<a class="btn btn-primary" target="_blank" rel="noopener" href="${attr(wa)}"><i class="bi bi-whatsapp"></i> Kirim via WhatsApp</a>` : '<button class="btn btn-primary" data-close>Selesai</button>'}`
-  });
-  $('#pinCopy', m.el).onclick = async () => { try { await navigator.clipboard.writeText(o.text); UI.toast('Pesan disalin.', 'ok'); } catch (e) { UI.toast('Tidak bisa menyalin otomatis. Salin manual ID & PIN di atas.', 'warn'); } };
-}
+Berikut akses Absen Mandiri Ayo Ngaji:
+• ID Jamaah: *${a.ID_Jamaah}*
+• PIN: *${i.PIN}*
 
-Pages.jamaah.pinMandiri = async function (id) {
-  const j = S.idx.jam.get(id);
-  if (!j) return;
-  if (!JENJANG_MANDIRI.includes(j.Jenjang)) { UI.toast('Absen mandiri untuk jenjang Caberawit sampai Dewasa.', 'warn'); return; }
-  if (j.Punya_PIN_Jamaah === 'Ya' && !(await UI.confirm(`Buat PIN absen baru untuk <b>${esc(j.Nama_Lengkap)}</b>? PIN lama langsung tidak berlaku.`, { ok: 'Buat PIN Baru' }))) return;
-  let r;
-  try { UI.toast('Membuat PIN…', 'info'); r = await API.run('apiResetPinJamaah', id); } catch (e) { UI.toast(e.message, 'bad'); return; }
-  Store.upsert('jamaah', { ID_Jamaah: id, Punya_PIN_Jamaah: 'Ya' }, 'ID_Jamaah'); Store.index(); Store.persist();
-  if (S.page === 'jamaah') Pages.jamaah.render();
-  const url = S.d.settings.appUrl ? ' (' + S.d.settings.appUrl + ')' : '';
-  pinModal({ title: 'Akses Absen Mandiri', id: j.ID_Jamaah, pin: r.PIN, hp: j.No_HP_Jamaah || j.No_HP,
-    intro: `Sampaikan ID & PIN ini kepada <b>${esc(j.Nama_Lengkap)}</b>. Akun ini hanya untuk absen hadir saat pengajian berlangsung.`,
-    text: `Assalamu'alaikum ${j.Nama_Lengkap},\n\nBerikut akses Absen Mandiri Ayo Ngaji:\n• ID Jamaah: *${j.ID_Jamaah}*\n• PIN: *${r.PIN}*\n\nSaat pengajian, buka aplikasi Ayo Ngaji${url}, pilih *Jamaah*, masuk dengan ID & PIN di atas, lalu masukkan *kode absen* yang ditampilkan pengurus di lokasi. Mohon PIN tidak dibagikan ke orang lain.` });
-};
-
-const JamaahApp = {
-  init(token) {
-    S.jtoken = token;
-    const snap = LS.json('an_jm_snap');
-    $('#splash').classList.add('hide'); $('#loginView').hidden = true; $('#appView').hidden = true; $('#waliView').hidden = false;
-    if (snap) { S.jd = snap; JamaahApp.render(); }
-    else $('#waliView').innerHTML = `<div class="wali-wrap"><div class="card">${emptyState('bi-hourglass-split', 'Memuat jadwal pengajian…')}</div></div>`;
-    JamaahApp.refresh();
-    if (!JamaahApp._t) JamaahApp._t = setInterval(() => { if (S.jtoken && document.visibilityState === 'visible') JamaahApp.refresh(); }, 60000);
-  },
-  async refresh() {
-    try { const d = await API.call('apiJamaahData', S.jtoken); S.jd = d; LS.setJson('an_jm_snap', d); JamaahApp.render(); }
-    catch (e) { if (e.code === 'AUTH') { UI.toast(e.message, 'warn'); JamaahApp.logout(true); } else if (!S.jd) $('#waliView').innerHTML = `<div class="wali-wrap"><div class="card">${emptyState('bi-wifi-off', e.message)}</div></div>`; }
-  },
-  async login(e) {
-    e.preventDefault();
-    const id = $('#jmId').value.trim().toUpperCase(), pin = $('#jmPin').value.replace(/\D/g, ''), err = $('#jmError');
-    err.hidden = true;
-    if (!id || pin.length !== 6) { err.textContent = 'Isi ID Jamaah dan PIN 6 angka.'; err.hidden = false; return; }
-    const btn = $('#jmBtn'); UI.busy(btn, true, 'Memeriksa…');
-    try {
-      const r = await API.call('apiJamaahLogin', id, pin);
-      LS.set('an_jm', r.token); LS.set('an_jm_id', id); LS.setJson('an_jm_snap', r.data);
-      $('#jmPin').value = '';
-      JamaahApp.init(r.token);
-    } catch (ex) { err.textContent = ex.message; err.hidden = false; } finally { UI.busy(btn, false); }
-  },
-  logout(silent) {
-    const t = S.jtoken; S.jtoken = null; S.jd = null;
-    LS.del('an_jm'); LS.del('an_jm_snap');
-    if (t && !silent) API.call('apiJamaahLogout', t).catch(() => {});
-    $('#waliView').hidden = true; $('#waliView').innerHTML = '';
-    App.showLogin(); App.loginMode('jamaah');
-  },
-  render() {
-    const d = S.jd, a = d.jamaah;
-    const izinBox = x => x.Status === 'I' ? `<div class="jm-izin"><i class="bi bi-envelope-paper"></i><div class="grow"><b>Izin tercatat</b>${x.Alasan ? `<div class="small">Alasan: ${esc(x.Alasan)}</div>` : ''}</div></div>` : '';
-    const canIzin = x => x.Status !== 'H' && (!x.Status || x.Status === 'I') && x.State !== 'tutup' && x.State !== 'terkunci' && !x.Terkunci;
-    const izinBtn = x => canIzin(x) ? `<button class="btn btn-light btn-block mt-2" type="button" onclick="JamaahApp.izin('${x.ID_Kegiatan}')"><i class="bi bi-envelope-paper"></i> ${x.Status === 'I' ? 'Ubah Alasan Izin' : 'Ajukan Izin (Tidak Hadir)'}</button>` : '';
-    const card = s => {
-      const done = s.Status === 'H';
-      const st = done ? `<div class="jm-done"><i class="bi bi-check-circle-fill"></i> Hadir tercatat${s.Waktu_Absen ? ' · ' + esc(String(s.Waktu_Absen).slice(11, 16)) : ''}${s.Mandiri ? '' : ' (oleh pengurus)'}</div>`
-        : s.State === 'buka' ? `<form class="jm-form" onsubmit="event.preventDefault();JamaahApp.absen('${s.ID_Kegiatan}',this)"><label class="field"><span class="field-label">Kode absen dari pengurus</span>
+Saat pengajian, buka aplikasi Ayo Ngaji${t}, pilih *Jamaah*, masuk dengan ID & PIN di atas, lalu masukkan *kode absen* yang ditampilkan pengurus di lokasi. Mohon PIN tidak dibagikan ke orang lain.`})};const JamaahApp={init(e){S.jtoken=e;const a=LS.json("an_jm_snap");$("#splash").classList.add("hide"),$("#loginView").hidden=!0,$("#appView").hidden=!0,$("#waliView").hidden=!1,a?(S.jd=a,JamaahApp.render()):$("#waliView").innerHTML=`<div class="wali-wrap"><div class="card">${emptyState("bi-hourglass-split","Memuat jadwal pengajian…")}</div></div>`,JamaahApp.refresh(),JamaahApp._t||(JamaahApp._t=setInterval(()=>{S.jtoken&&document.visibilityState==="visible"&&JamaahApp.refresh()},6e4))},async refresh(){try{const e=await API.call("apiJamaahData",S.jtoken);S.jd=e,LS.setJson("an_jm_snap",e),JamaahApp.render()}catch(e){e.code==="AUTH"?(UI.toast(e.message,"warn"),JamaahApp.logout(!0)):S.jd||($("#waliView").innerHTML=`<div class="wali-wrap"><div class="card">${emptyState("bi-wifi-off",e.message)}</div></div>`)}},async login(e){e.preventDefault();const a=$("#jmId").value.trim().toUpperCase(),i=$("#jmPin").value.replace(/\D/g,""),t=$("#jmError");if(t.hidden=!0,!a||i.length!==6){t.textContent="Isi ID Jamaah dan PIN 6 angka.",t.hidden=!1;return}const s=$("#jmBtn");UI.busy(s,!0,"Memeriksa…");try{const l=await API.call("apiJamaahLogin",a,i);LS.set("an_jm",l.token),LS.set("an_jm_id",a),LS.setJson("an_jm_snap",l.data),$("#jmPin").value="",JamaahApp.init(l.token)}catch(l){t.textContent=l.message,t.hidden=!1}finally{UI.busy(s,!1)}},logout(e){const a=S.jtoken;S.jtoken=null,S.jd=null,LS.del("an_jm"),LS.del("an_jm_snap"),a&&!e&&API.call("apiJamaahLogout",a).catch(()=>{}),$("#waliView").hidden=!0,$("#waliView").innerHTML="",App.showLogin(),App.loginMode("jamaah")},render(){const e=S.jd,a=e.jamaah,i=n=>n.Status==="I"?`<div class="jm-izin"><i class="bi bi-envelope-paper"></i><div class="grow"><b>Izin tercatat</b>${n.Alasan?`<div class="small">Alasan: ${esc(n.Alasan)}</div>`:""}</div></div>`:"",t=n=>n.Status!=="H"&&(!n.Status||n.Status==="I")&&n.State!=="tutup"&&n.State!=="terkunci"&&!n.Terkunci,s=n=>t(n)?`<button class="btn btn-light btn-block mt-2" type="button" onclick="JamaahApp.izin('${n.ID_Kegiatan}')"><i class="bi bi-envelope-paper"></i> ${n.Status==="I"?"Ubah Alasan Izin":"Ajukan Izin (Tidak Hadir)"}</button>`:"",l=n=>{const o=n.Status==="H",d=o?`<div class="jm-done"><i class="bi bi-check-circle-fill"></i> Hadir tercatat${n.Waktu_Absen?" · "+esc(String(n.Waktu_Absen).slice(11,16)):""}${n.Mandiri?"":" (oleh pengurus)"}</div>`:n.State==="buka"?`<form class="jm-form" onsubmit="event.preventDefault();JamaahApp.absen('${n.ID_Kegiatan}',this)"><label class="field"><span class="field-label">Kode absen dari pengurus</span>
             <input class="input mono jm-kode" name="kode" inputmode="numeric" maxlength="4" placeholder="••••" autocomplete="off" aria-label="Kode absen"></label>
-            <button class="btn btn-primary btn-block" type="submit"><i class="bi bi-fingerprint"></i> Absen Hadir</button></form>`
-        : s.State === 'belum' ? `<div class="note mt-2"><i class="bi bi-clock"></i><div>Absen dibuka pukul <b>${esc(s.Buka)}</b>.</div></div>`
-        : s.State === 'terkunci' ? `<div class="note gold mt-2"><i class="bi bi-lock"></i><div>Absensi sesi ini sudah dikunci pengurus.${s.Status ? ' Status Anda: <b>' + esc(ST_LABEL[s.Status] || s.Status) + '</b>.' : ''}</div></div>`
-        : `<div class="note gold mt-2"><i class="bi bi-clock-history"></i><div>Waktu absen sudah ditutup (pukul ${esc(s.Tutup)}).${s.Status ? ' Status Anda: <b>' + esc(ST_LABEL[s.Status] || s.Status) + '</b>.' : ' Hubungi pengurus bila Anda hadir.'}</div></div>`;
-      return `<div class="card mb-3 ${done ? 'jm-ok' : ''}"><div class="row" style="gap:8px">${s.Gabungan ? '<span class="badge b-gold"><i class="bi bi-people-fill"></i> Gabungan</span>' : s.PK ? jjBadge(PK) : jjBadge(a.Jenjang)}<span class="spacer"></span><span class="tiny muted"><i class="bi bi-clock"></i> ${esc(s.Waktu_Mulai)}–${esc(s.Waktu_Selesai)}</span></div>
-        <h3 class="mt-2" style="margin-bottom:2px">${esc(s.Nama_Kegiatan)}</h3><div class="tiny muted"><i class="bi bi-geo-alt"></i> ${esc(s.Tempat || '–')}</div>${(s.Susunan || []).length ? `<ol class="jm-sus">${s.Susunan.map(x => `<li><b>${esc(x.m || '–')}</b>${x.p || x.d ? `<span>${esc(x.p || '')}${x.p && x.d ? ' · ' : ''}${x.d ? menit(x.d) : ''}</span>` : ''}</li>`).join('')}</ol>` : ''}${izinBox(s)}${st}${izinBtn(s)}</div>`;
-    };
-    $('#waliView').innerHTML = `<div class="wali-top"><div class="wali-wrap row"><div class="brand-mark app-logo ${Logo.get() ? 'has-img' : ''}">${Logo.html()}</div><div class="grow"><b>Ayo Ngaji</b><div class="tiny muted">Jadwal &amp; Absen Jamaah</div></div>
+            <button class="btn btn-primary btn-block" type="submit"><i class="bi bi-fingerprint"></i> Absen Hadir</button></form>`:n.State==="belum"?`<div class="note mt-2"><i class="bi bi-clock"></i><div>Absen dibuka pukul <b>${esc(n.Buka)}</b>.</div></div>`:n.State==="terkunci"?`<div class="note gold mt-2"><i class="bi bi-lock"></i><div>Absensi sesi ini sudah dikunci pengurus.${n.Status?" Status Anda: <b>"+esc(ST_LABEL[n.Status]||n.Status)+"</b>.":""}</div></div>`:`<div class="note gold mt-2"><i class="bi bi-clock-history"></i><div>Waktu absen sudah ditutup (pukul ${esc(n.Tutup)}).${n.Status?" Status Anda: <b>"+esc(ST_LABEL[n.Status]||n.Status)+"</b>.":" Hubungi pengurus bila Anda hadir."}</div></div>`;return`<div class="card mb-3 ${o?"jm-ok":""}"><div class="row" style="gap:8px">${n.Gabungan?'<span class="badge b-gold"><i class="bi bi-people-fill"></i> Gabungan</span>':n.PK?jjBadge(PK):jjBadge(a.Jenjang)}<span class="spacer"></span><span class="tiny muted"><i class="bi bi-clock"></i> ${esc(n.Waktu_Mulai)}–${esc(n.Waktu_Selesai)}</span></div>
+        <h3 class="mt-2" style="margin-bottom:2px">${esc(n.Nama_Kegiatan)}</h3><div class="tiny muted"><i class="bi bi-geo-alt"></i> ${esc(n.Tempat||"–")}</div>${(n.Susunan||[]).length?`<ol class="jm-sus">${n.Susunan.map(c=>`<li><b>${esc(c.m||"–")}</b>${c.p||c.d?`<span>${esc(c.p||"")}${c.p&&c.d?" · ":""}${c.d?menit(c.d):""}</span>`:""}</li>`).join("")}</ol>`:""}${i(n)}${d}${s(n)}</div>`};$("#waliView").innerHTML=`<div class="wali-top"><div class="wali-wrap row"><div class="brand-mark app-logo ${Logo.get()?"has-img":""}">${Logo.html()}</div><div class="grow"><b>Ayo Ngaji</b><div class="tiny muted">Jadwal &amp; Absen Jamaah</div></div>
         <button class="icon-btn" aria-label="Ganti tema" onclick="UI.theme(document.documentElement.dataset.theme==='dark'?'light':'dark')"><i class="bi bi-circle-half"></i></button>
         <button class="btn btn-light btn-sm" onclick="JamaahApp.logout()"><i class="bi bi-box-arrow-right"></i> Keluar</button></div></div>
       <div class="wali-wrap">
-        <div class="card wali-child"><div class="row" style="gap:14px">${avatar(a, 'lg')}<div class="grow"><div class="tiny muted">Assalamu'alaikum,</div><h2 style="margin:0">${esc(a.Nama_Lengkap)}</h2>
+        <div class="card wali-child"><div class="row" style="gap:14px">${avatar(a,"lg")}<div class="grow"><div class="tiny muted">Assalamu'alaikum,</div><h2 style="margin:0">${esc(a.Nama_Lengkap)}</h2>
           <div class="row-wrap mt-1" style="gap:6px">${jjBadge(a.Jenjang)}${kelasBadge(a.Kelas)}<span class="tiny muted"><i class="bi bi-geo-alt"></i> ${esc(a.Kelompok)}</span></div></div></div>
-          ${d.rekap ? `<button type="button" class="jm-rk-pill mt-3" onclick="document.getElementById('jmRekap').scrollIntoView({behavior:'smooth'})"><i class="bi bi-bar-chart-line"></i><span class="grow">Kehadiran saya (12 bulan): <b>${d.rekap.pct === null ? '–' : String(d.rekap.pct).replace('.', ',') + '%'}</b> · ${d.rekap.H} hadir dari ${d.rekap.tercatat} sesi</span><i class="bi bi-chevron-down"></i></button>` : ''}</div>
+          ${e.rekap?`<button type="button" class="jm-rk-pill mt-3" onclick="document.getElementById('jmRekap').scrollIntoView({behavior:'smooth'})"><i class="bi bi-bar-chart-line"></i><span class="grow">Kehadiran saya (12 bulan): <b>${e.rekap.pct===null?"–":String(e.rekap.pct).replace(".",",")+"%"}</b> · ${e.rekap.H} hadir dari ${e.rekap.tercatat} sesi</span><i class="bi bi-chevron-down"></i></button>`:""}</div>
         <div class="row mt-3 mb-2"><b><i class="bi bi-calendar-check"></i> Pengajian Hari Ini</b><span class="spacer"></span><span class="tiny muted">${esc(D.long(D.today()))}</span></div>
-        ${d.hariIni.length ? d.hariIni.map(card).join('') : `<div class="card mb-3">${emptyState('bi-calendar-x', 'Tidak ada pengajian untuk Anda hari ini.')}</div>`}
-        <div class="row mt-4 mb-2" id="jmJadwal"><b class="grow"><i class="bi bi-calendar-week"></i> Jadwal Pengajian <span class="badge b-outline">${d.mendatang.length}</span></b>${d.mendatang.length ? `<a class="btn btn-light btn-sm" target="_blank" rel="noopener" href="${attr(JamaahApp.waUrl())}"><i class="bi bi-whatsapp" style="color:#25D366"></i> Bagikan</a>` : ''}</div>
-        ${d.mendatang.length ? (() => {
-          const show = JamaahApp.all ? d.mendatang : d.mendatang.slice(0, 6), by = new Map();
-          show.forEach(x => { if (!by.has(x.Tanggal)) by.set(x.Tanggal, []); by.get(x.Tanggal).push(x); });
-          return [...by].map(([tg, list]) => `<div class="jm-day"><div class="jm-day-h"><b>${esc(D.dayLong(tg))}</b><span class="tiny muted">${(() => { const n = Math.round((D.parse(tg) - D.parse(D.today())) / 864e5); return n === 1 ? 'Besok' : n + ' hari lagi'; })()}</span></div>
-            ${list.map(x => `<div class="card jm-sched mb-2"><div class="row" style="gap:8px">${x.Gabungan ? '<span class="badge b-gold"><i class="bi bi-people-fill"></i> Gabungan</span>' : x.PK ? jjBadge(PK) : jjBadge(a.Jenjang)}<span class="spacer"></span><span class="tiny muted"><i class="bi bi-clock"></i> ${esc(x.Waktu_Mulai)}–${esc(x.Waktu_Selesai || '')}</span></div>
-              <div class="cell-strong mt-1">${esc(x.Nama_Kegiatan)}</div><div class="tiny muted"><i class="bi bi-geo-alt"></i> ${esc(x.Tempat || '–')}</div>
-              ${(x.Susunan || []).length ? `<ol class="jm-sus">${x.Susunan.map(m => `<li><b>${esc(m.m || '–')}</b>${m.p || m.d ? `<span>${esc(m.p || '')}${m.p && m.d ? ' · ' : ''}${m.d ? menit(m.d) : ''}</span>` : ''}</li>`).join('')}</ol>` : ''}
-              ${x.Keterangan ? `<div class="tiny muted mt-1"><i class="bi bi-info-circle"></i> ${esc(x.Keterangan)}</div>` : ''}
-              ${x.Status === 'I' ? `<div class="tiny mt-2" style="color:var(--warn-text)"><i class="bi bi-envelope-paper"></i> Izin${x.Alasan ? ': ' + esc(x.Alasan) : ''}</div>` : x.Status ? `<div class="tiny mt-2 muted">Status: ${esc(ST_LABEL[x.Status] || x.Status)}</div>` : ''}
-              ${x.ID_Kegiatan && canIzin(x) ? `<div class="mt-2"><button class="btn btn-light btn-sm" onclick="JamaahApp.izin('${x.ID_Kegiatan}')"><i class="bi bi-envelope-paper"></i> ${x.Status === 'I' ? 'Ubah Alasan Izin' : 'Ajukan Izin'}</button></div>` : ''}</div>`).join('')}</div>`).join('')
-            + (d.mendatang.length > 6 ? `<button class="btn btn-light btn-block mt-2" onclick="JamaahApp.all=!JamaahApp.all;JamaahApp.render()"><i class="bi bi-chevron-${JamaahApp.all ? 'up' : 'down'}"></i> ${JamaahApp.all ? 'Tampilkan lebih sedikit' : 'Lihat semua jadwal (' + d.mendatang.length + ')'}</button>` : '');
-        })() : `<div class="card">${emptyState('bi-calendar-x', 'Belum ada jadwal pengajian untuk Anda dalam 60 hari ke depan.')}</div>`}
-        ${JamaahApp.rekapHtml(d.rekap)}
-        <p class="tiny muted center mt-3">Akun jamaah: lihat jadwal, absen kehadiran, izin & rekap absensi · diperbarui ${esc(D.rel(d.serverTime))}</p>
-      </div>`;
-  },
-  /** Rekap absensi jamaah sendiri: persentase 12 bulan, jumlah H/I/S/A, grafik per bulan & riwayat. */
-  rekapHtml(r) {
-    if (!r) return '';
-    const pct = r.pct, warna = pct === null ? 'var(--muted)' : pct >= 80 ? 'var(--ok)' : pct >= 60 ? 'var(--warn)' : 'var(--bad)';
-    const nilai = pct === null ? '–' : String(pct).replace('.', ',') + '%';
-    const ket = pct === null ? 'Belum ada catatan absensi.' : pct >= 80 ? 'Alhamdulillah, kehadiran sangat baik. Pertahankan!' : pct >= 60 ? 'Kehadiran cukup — ayo lebih rajin hadir.' : 'Kehadiran masih kurang — yuk usahakan hadir di setiap pengajian.';
-    const ST = { H: ['Hadir', 'b-ok'], I: ['Izin', 'b-warn'], S: ['Sakit', 'b-gold'], A: ['Alpa', 'b-bad'] };
-    const list = JamaahApp.rAll ? r.riwayat : r.riwayat.slice(0, 8);
-    const bulan = r.bulan.slice(-6);
-    return `<div class="row mt-4 mb-2" id="jmRekap"><b class="grow"><i class="bi bi-bar-chart-line"></i> Rekap Absensi Saya</b><span class="tiny muted">sejak ${esc(D.monthLabel(r.dari.slice(0, 7)))}</span></div>
+        ${e.hariIni.length?e.hariIni.map(l).join(""):`<div class="card mb-3">${emptyState("bi-calendar-x","Tidak ada pengajian untuk Anda hari ini.")}</div>`}
+        <div class="row mt-4 mb-2" id="jmJadwal"><b class="grow"><i class="bi bi-calendar-week"></i> Jadwal Pengajian <span class="badge b-outline">${e.mendatang.length}</span></b>${e.mendatang.length?`<a class="btn btn-light btn-sm" target="_blank" rel="noopener" href="${attr(JamaahApp.waUrl())}"><i class="bi bi-whatsapp" style="color:#25D366"></i> Bagikan</a>`:""}</div>
+        ${e.mendatang.length?(()=>{const n=JamaahApp.all?e.mendatang:e.mendatang.slice(0,6),o=new Map;return n.forEach(d=>{o.has(d.Tanggal)||o.set(d.Tanggal,[]),o.get(d.Tanggal).push(d)}),[...o].map(([d,c])=>`<div class="jm-day"><div class="jm-day-h"><b>${esc(D.dayLong(d))}</b><span class="tiny muted">${(()=>{const r=Math.round((D.parse(d)-D.parse(D.today()))/864e5);return r===1?"Besok":r+" hari lagi"})()}</span></div>
+            ${c.map(r=>`<div class="card jm-sched mb-2"><div class="row" style="gap:8px">${r.Gabungan?'<span class="badge b-gold"><i class="bi bi-people-fill"></i> Gabungan</span>':r.PK?jjBadge(PK):jjBadge(a.Jenjang)}<span class="spacer"></span><span class="tiny muted"><i class="bi bi-clock"></i> ${esc(r.Waktu_Mulai)}–${esc(r.Waktu_Selesai||"")}</span></div>
+              <div class="cell-strong mt-1">${esc(r.Nama_Kegiatan)}</div><div class="tiny muted"><i class="bi bi-geo-alt"></i> ${esc(r.Tempat||"–")}</div>
+              ${(r.Susunan||[]).length?`<ol class="jm-sus">${r.Susunan.map(p=>`<li><b>${esc(p.m||"–")}</b>${p.p||p.d?`<span>${esc(p.p||"")}${p.p&&p.d?" · ":""}${p.d?menit(p.d):""}</span>`:""}</li>`).join("")}</ol>`:""}
+              ${r.Keterangan?`<div class="tiny muted mt-1"><i class="bi bi-info-circle"></i> ${esc(r.Keterangan)}</div>`:""}
+              ${r.Status==="I"?`<div class="tiny mt-2" style="color:var(--warn-text)"><i class="bi bi-envelope-paper"></i> Izin${r.Alasan?": "+esc(r.Alasan):""}</div>`:r.Status?`<div class="tiny mt-2 muted">Status: ${esc(ST_LABEL[r.Status]||r.Status)}</div>`:""}
+              ${r.ID_Kegiatan&&t(r)?`<div class="mt-2"><button class="btn btn-light btn-sm" onclick="JamaahApp.izin('${r.ID_Kegiatan}')"><i class="bi bi-envelope-paper"></i> ${r.Status==="I"?"Ubah Alasan Izin":"Ajukan Izin"}</button></div>`:""}</div>`).join("")}</div>`).join("")+(e.mendatang.length>6?`<button class="btn btn-light btn-block mt-2" onclick="JamaahApp.all=!JamaahApp.all;JamaahApp.render()"><i class="bi bi-chevron-${JamaahApp.all?"up":"down"}"></i> ${JamaahApp.all?"Tampilkan lebih sedikit":"Lihat semua jadwal ("+e.mendatang.length+")"}</button>`:"")})():`<div class="card">${emptyState("bi-calendar-x","Belum ada jadwal pengajian untuk Anda dalam 60 hari ke depan.")}</div>`}
+        ${JamaahApp.rekapHtml(e.rekap)}
+        <p class="tiny muted center mt-3">Akun jamaah: lihat jadwal, absen kehadiran, izin & rekap absensi · diperbarui ${esc(D.rel(e.serverTime))}</p>
+      </div>`},rekapHtml(e){if(!e)return"";const a=e.pct,i=a===null?"var(--muted)":a>=80?"var(--ok)":a>=60?"var(--warn)":"var(--bad)",t=a===null?"–":String(a).replace(".",",")+"%",s=a===null?"Belum ada catatan absensi.":a>=80?"Alhamdulillah, kehadiran sangat baik. Pertahankan!":a>=60?"Kehadiran cukup — ayo lebih rajin hadir.":"Kehadiran masih kurang — yuk usahakan hadir di setiap pengajian.",l={H:["Hadir","b-ok"],I:["Izin","b-warn"],S:["Sakit","b-gold"],A:["Alpa","b-bad"]},n=JamaahApp.rAll?e.riwayat:e.riwayat.slice(0,8),o=e.bulan.slice(-6);return`<div class="row mt-4 mb-2" id="jmRekap"><b class="grow"><i class="bi bi-bar-chart-line"></i> Rekap Absensi Saya</b><span class="tiny muted">sejak ${esc(D.monthLabel(e.dari.slice(0,7)))}</span></div>
       <div class="card jm-rekap"><div class="row" style="gap:16px;align-items:center">
-          <div class="jm-ring" style="--p:${pct || 0};--c:${warna}"><b>${nilai}</b><small>hadir</small></div>
-          <div class="grow"><div class="small">${esc(ket)}</div><div class="tiny muted mt-1">Dihitung dari ${r.tercatat} sesi yang tercatat${r.belum ? ` · ${r.belum} sesi belum dicatat pengurus` : ''}.</div></div></div>
-        <div class="jm-cnt mt-3">${['H', 'I', 'S', 'A'].map(k => `<div class="jm-cnt-i"><b>${r[k]}</b><span class="badge ${ST[k][1]}">${ST[k][0]}</span></div>`).join('')}</div>
-        ${bulan.length ? `<div class="jm-bars mt-3" aria-label="Persentase hadir per bulan">${bulan.map(b => `<div class="jm-bar" title="${attr(D.monthLabel(b.ym))}: ${b.pct === null ? 'belum ada catatan' : b.H + ' dari ' + b.n + ' sesi'}"><span class="jm-bar-v">${b.pct === null ? '–' : Math.round(b.pct) + '%'}</span><div class="jm-bar-t"><i style="height:${b.pct || 0}%"></i></div><small>${esc(BULAN[+b.ym.slice(5) - 1].slice(0, 3))}</small></div>`).join('')}</div>` : ''}
+          <div class="jm-ring" style="--p:${a||0};--c:${i}"><b>${t}</b><small>hadir</small></div>
+          <div class="grow"><div class="small">${esc(s)}</div><div class="tiny muted mt-1">Dihitung dari ${e.tercatat} sesi yang tercatat${e.belum?` · ${e.belum} sesi belum dicatat pengurus`:""}.</div></div></div>
+        <div class="jm-cnt mt-3">${["H","I","S","A"].map(d=>`<div class="jm-cnt-i"><b>${e[d]}</b><span class="badge ${l[d][1]}">${l[d][0]}</span></div>`).join("")}</div>
+        ${o.length?`<div class="jm-bars mt-3" aria-label="Persentase hadir per bulan">${o.map(d=>`<div class="jm-bar" title="${attr(D.monthLabel(d.ym))}: ${d.pct===null?"belum ada catatan":d.H+" dari "+d.n+" sesi"}"><span class="jm-bar-v">${d.pct===null?"–":Math.round(d.pct)+"%"}</span><div class="jm-bar-t"><i style="height:${d.pct||0}%"></i></div><small>${esc(BULAN[+d.ym.slice(5)-1].slice(0,3))}</small></div>`).join("")}</div>`:""}
       </div>
-      ${r.riwayat.length ? `<div class="card mt-2" style="padding:6px 0">${list.map(x => `<div class="jm-hist"><div class="grow"><div class="small"><b>${esc(x.Nama_Kegiatan)}</b></div><div class="tiny muted">${esc(D.dayLong(x.Tanggal))} · ${esc(x.Waktu_Mulai)}${x.Gabungan ? ' · Gabungan' : x.PK ? ' · Pengajian Kelompok' : ''}${x.Status === 'I' && x.Alasan ? ' · ' + esc(x.Alasan) : ''}</div></div>
-          ${x.Status ? `<span class="badge ${ST[x.Status][1]}">${ST[x.Status][0]}${x.Status === 'H' && x.Mandiri ? ' <i class="bi bi-phone"></i>' : ''}</span>` : '<span class="badge b-outline">Belum dicatat</span>'}</div>`).join('')}
-        ${r.riwayat.length > 8 ? `<button class="btn btn-light btn-sm" style="margin:8px 12px" onclick="JamaahApp.rAll=!JamaahApp.rAll;JamaahApp.render();document.getElementById('jmRekap').scrollIntoView()"><i class="bi bi-chevron-${JamaahApp.rAll ? 'up' : 'down'}"></i> ${JamaahApp.rAll ? 'Tampilkan lebih sedikit' : 'Lihat semua riwayat (' + r.riwayat.length + ')'}</button>` : ''}</div>` : ''}`;
-  },
-  /** Teks jadwal (hari ini + mendatang) untuk dibagikan jamaah via WhatsApp. */
-  waUrl() {
-    const d = S.jd, t = D.today();
-    const items = d.hariIni.map(x => Object.assign({ Tanggal: t }, x)).concat(d.mendatang).slice(0, 15).map(x => ({ Tanggal: x.Tanggal, Waktu_Mulai: x.Waktu_Mulai, Waktu_Selesai: x.Waktu_Selesai || '', Nama: x.Nama_Kegiatan, Tempat: x.Tempat || '', Ket: x.Keterangan || '', Peserta: '', Materi: x.Susunan || [] }));
-    return JadwalWA.url(JadwalWA.text(items, 'JADWAL PENGAJIAN ' + d.jamaah.Kelompok.toUpperCase()));
-  },
-  /** Ajukan izin tidak hadir — alasan wajib (min. 5 karakter). */
-  izin(id) {
-    const s = S.jd.hariIni.find(x => x.ID_Kegiatan === id) || S.jd.mendatang.find(x => x.ID_Kegiatan === id);
-    if (!s) return;
-    const quick = ['Sakit', 'Ada keperluan keluarga', 'Kegiatan sekolah / kuliah', 'Bekerja', 'Sedang bepergian ke luar kota'];
-    const m = UI.modal({ title: 'Ajukan Izin', size: 'md',
-      body: `<p class="small" style="margin-top:0"><b>${esc(s.Nama_Kegiatan)}</b><br><span class="muted">${esc(D.long(s.Tanggal || D.today()))} · ${esc(s.Waktu_Mulai)}</span></p>
-        <label class="field"><span class="field-label">Alasan izin <span class="req">*</span></span><textarea class="textarea" id="izAlasan" rows="3" maxlength="200" placeholder="Tuliskan alasan Anda tidak dapat hadir">${esc(s.Alasan || '')}</textarea>
+      ${e.riwayat.length?`<div class="card mt-2" style="padding:6px 0">${n.map(d=>`<div class="jm-hist"><div class="grow"><div class="small"><b>${esc(d.Nama_Kegiatan)}</b></div><div class="tiny muted">${esc(D.dayLong(d.Tanggal))} · ${esc(d.Waktu_Mulai)}${d.Gabungan?" · Gabungan":d.PK?" · Pengajian Kelompok":""}${d.Status==="I"&&d.Alasan?" · "+esc(d.Alasan):""}</div></div>
+          ${d.Status?`<span class="badge ${l[d.Status][1]}">${l[d.Status][0]}${d.Status==="H"&&d.Mandiri?' <i class="bi bi-phone"></i>':""}</span>`:'<span class="badge b-outline">Belum dicatat</span>'}</div>`).join("")}
+        ${e.riwayat.length>8?`<button class="btn btn-light btn-sm" style="margin:8px 12px" onclick="JamaahApp.rAll=!JamaahApp.rAll;JamaahApp.render();document.getElementById('jmRekap').scrollIntoView()"><i class="bi bi-chevron-${JamaahApp.rAll?"up":"down"}"></i> ${JamaahApp.rAll?"Tampilkan lebih sedikit":"Lihat semua riwayat ("+e.riwayat.length+")"}</button>`:""}</div>`:""}`},waUrl(){const e=S.jd,a=D.today(),i=e.hariIni.map(t=>Object.assign({Tanggal:a},t)).concat(e.mendatang).slice(0,15).map(t=>({Tanggal:t.Tanggal,Waktu_Mulai:t.Waktu_Mulai,Waktu_Selesai:t.Waktu_Selesai||"",Nama:t.Nama_Kegiatan,Tempat:t.Tempat||"",Ket:t.Keterangan||"",Peserta:"",Materi:t.Susunan||[]}));return JadwalWA.url(JadwalWA.text(i,"JADWAL PENGAJIAN "+e.jamaah.Kelompok.toUpperCase()))},izin(e){const a=S.jd.hariIni.find(n=>n.ID_Kegiatan===e)||S.jd.mendatang.find(n=>n.ID_Kegiatan===e);if(!a)return;const i=["Sakit","Ada keperluan keluarga","Kegiatan sekolah / kuliah","Bekerja","Sedang bepergian ke luar kota"],t=UI.modal({title:"Ajukan Izin",size:"md",body:`<p class="small" style="margin-top:0"><b>${esc(a.Nama_Kegiatan)}</b><br><span class="muted">${esc(D.long(a.Tanggal||D.today()))} · ${esc(a.Waktu_Mulai)}</span></p>
+        <label class="field"><span class="field-label">Alasan izin <span class="req">*</span></span><textarea class="textarea" id="izAlasan" rows="3" maxlength="200" placeholder="Tuliskan alasan Anda tidak dapat hadir">${esc(a.Alasan||"")}</textarea>
           <span class="field-help"><span id="izCount">0</span>/200 · minimal 5 karakter. Alasan dikirim ke pengurus kelompok.</span></label>
-        <div class="chips mt-2">${quick.map(q => `<button type="button" class="chip" data-q="${attr(q)}">${esc(q)}</button>`).join('')}</div>
-        <div id="izErr" class="form-error mt-2" hidden></div>`,
-      foot: `<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="izSave"><i class="bi bi-send"></i> Kirim Izin</button>` });
-    const ta = $('#izAlasan', m.el), cnt = () => { $('#izCount', m.el).textContent = ta.value.trim().length; };
-    ta.oninput = cnt; cnt(); setTimeout(() => ta.focus(), 50);
-    $$('[data-q]', m.el).forEach(b => b.onclick = () => { ta.value = b.dataset.q + (ta.value.trim() && !quick.includes(ta.value.trim()) ? ' — ' + ta.value.trim() : ''); cnt(); ta.focus(); });
-    $('#izSave', m.el).onclick = async () => {
-      const why = ta.value.replace(/\s+/g, ' ').trim(), e = $('#izErr', m.el);
-      if (why.length < 5) { e.textContent = 'Alasan izin wajib diisi (minimal 5 karakter).'; e.hidden = false; ta.focus(); return; }
-      const btn = $('#izSave', m.el); UI.busy(btn, true, 'Mengirim…');
-      try {
-        const r = await API.call('apiJamaahIzin', S.jtoken, id, why);
-        Object.assign(s, { Status: 'I', Alasan: r.Alasan, Mandiri: true, Waktu_Absen: r.Waktu_Absen });
-        LS.setJson('an_jm_snap', S.jd); m.close(); JamaahApp.render();
-        UI.toast('Izin Anda terkirim ke pengurus.', 'ok');
-      } catch (ex) { UI.busy(btn, false); e.textContent = ex.message; e.hidden = false; if (ex.code === 'AUTH') { m.close(); JamaahApp.logout(true); } }
-    };
-  },
-  async absen(id, form) {
-    const kode = form.kode.value.replace(/\D/g, '');
-    if (kode.length !== 4) { UI.toast('Masukkan 4 angka kode absen.', 'warn'); form.kode.focus(); return; }
-    const btn = form.querySelector('button'); UI.busy(btn, true, 'Mencatat…');
-    try {
-      const r = await API.call('apiJamaahAbsen', S.jtoken, id, kode);
-      const s = S.jd.hariIni.find(x => x.ID_Kegiatan === id); Object.assign(s, { Status: 'H', Mandiri: true, Waktu_Absen: r.Waktu_Absen, Alasan: '' });
-      LS.setJson('an_jm_snap', S.jd); JamaahApp.render();
-      UI.toast('Alhamdulillah, kehadiran Anda tercatat.', 'ok');
-    } catch (e) { UI.busy(btn, false); UI.toast(e.message, 'bad'); if (e.code === 'AUTH') JamaahApp.logout(true); }
-  }
-};
-
-/* ───────────────────────── PORTAL ORANG TUA / WALI ───────────────────────── */
-const Wali = {
-  tab: 'buku',
-  init(token) {
-    S.wtoken = token;
-    const snap = LS.json('an_wali_snap');
-    $('#splash').classList.add('hide'); $('#loginView').hidden = true; $('#appView').hidden = true; $('#waliView').hidden = false;
-    if (snap) { S.wd = snap; Wali.render(); }
-    else $('#waliView').innerHTML = `<div class="wali-wrap"><div class="card">${emptyState('bi-hourglass-split', 'Memuat data ananda…')}</div></div>`;
-    Wali.refresh();
-    if (!Wali._t) Wali._t = setInterval(() => { if (S.wtoken && document.visibilityState === 'visible' && !$('#waliView').hidden) Wali.refresh(); }, 60000);
-  },
-  async refresh() {
-    try { const d = await API.call('apiWaliData', S.wtoken); S.wd = d; LS.setJson('an_wali_snap', d); Wali.render(); }
-    catch (e) { if (e.code === 'AUTH') { UI.toast(e.message, 'warn'); Wali.logout(true); } else if (!S.wd) $('#waliView').innerHTML = `<div class="wali-wrap"><div class="card">${emptyState('bi-wifi-off', e.message)}</div></div>`; }
-  },
-  async login(e) {
-    e.preventDefault();
-    const id = $('#waliId').value.trim().toUpperCase(), pin = $('#waliPin').value.replace(/\D/g, ''), err = $('#waliError');
-    err.hidden = true;
-    if (!id || pin.length !== 6) { err.textContent = 'Isi ID Jamaah dan PIN 6 angka.'; err.hidden = false; return; }
-    const btn = $('#waliBtn'); UI.busy(btn, true, 'Memeriksa…');
-    try {
-      const r = await API.call('apiWaliLogin', id, pin);
-      LS.set('an_wali', r.token); LS.set('an_wali_id', id); LS.setJson('an_wali_snap', r.data);
-      $('#waliPin').value = '';
-      Wali.init(r.token);
-      UI.toast(`Assalamu'alaikum, wali ${r.data.anak.Nama_Lengkap}.`, 'ok');
-    } catch (ex) { err.textContent = ex.message; err.hidden = false; } finally { UI.busy(btn, false); }
-  },
-  logout(silent) {
-    const t = S.wtoken; S.wtoken = null; S.wd = null;
-    LS.del('an_wali'); LS.del('an_wali_snap');
-    if (t && !silent) API.call('apiWaliLogout', t).catch(() => {});
-    $('#waliView').hidden = true; $('#waliView').innerHTML = '';
-    App.showLogin(); App.loginMode('wali');
-  },
-  render() {
-    const d = S.wd, a = d.anak, t = Wali.tab;
-    const H = d.hadir.filter(x => x.Status === 'H').length, tot = d.hadir.length;
-    const done = d.capaian.filter(c => c.Status === 'Tercapai').length;
-    const unreplied = d.buku.filter(b => !b.Tanggapan_Wali).length;
-    $('#waliView').innerHTML = `<div class="wali-top"><div class="wali-wrap row"><div class="brand-mark app-logo ${Logo.get() ? 'has-img' : ''}">${Logo.html()}</div><div class="grow"><b>Ayo Ngaji</b><div class="tiny muted">Buku Penghubung Orang Tua / Wali</div></div>
+        <div class="chips mt-2">${i.map(n=>`<button type="button" class="chip" data-q="${attr(n)}">${esc(n)}</button>`).join("")}</div>
+        <div id="izErr" class="form-error mt-2" hidden></div>`,foot:'<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="izSave"><i class="bi bi-send"></i> Kirim Izin</button>'}),s=$("#izAlasan",t.el),l=()=>{$("#izCount",t.el).textContent=s.value.trim().length};s.oninput=l,l(),setTimeout(()=>s.focus(),50),$$("[data-q]",t.el).forEach(n=>n.onclick=()=>{s.value=n.dataset.q+(s.value.trim()&&!i.includes(s.value.trim())?" — "+s.value.trim():""),l(),s.focus()}),$("#izSave",t.el).onclick=async()=>{const n=s.value.replace(/\s+/g," ").trim(),o=$("#izErr",t.el);if(n.length<5){o.textContent="Alasan izin wajib diisi (minimal 5 karakter).",o.hidden=!1,s.focus();return}const d=$("#izSave",t.el);UI.busy(d,!0,"Mengirim…");try{const c=await API.call("apiJamaahIzin",S.jtoken,e,n);Object.assign(a,{Status:"I",Alasan:c.Alasan,Mandiri:!0,Waktu_Absen:c.Waktu_Absen}),LS.setJson("an_jm_snap",S.jd),t.close(),JamaahApp.render(),UI.toast("Izin Anda terkirim ke pengurus.","ok")}catch(c){UI.busy(d,!1),o.textContent=c.message,o.hidden=!1,c.code==="AUTH"&&(t.close(),JamaahApp.logout(!0))}}},async absen(e,a){const i=a.kode.value.replace(/\D/g,"");if(i.length!==4){UI.toast("Masukkan 4 angka kode absen.","warn"),a.kode.focus();return}const t=a.querySelector("button");UI.busy(t,!0,"Mencatat…");try{const s=await API.call("apiJamaahAbsen",S.jtoken,e,i),l=S.jd.hariIni.find(n=>n.ID_Kegiatan===e);Object.assign(l,{Status:"H",Mandiri:!0,Waktu_Absen:s.Waktu_Absen,Alasan:""}),LS.setJson("an_jm_snap",S.jd),JamaahApp.render(),UI.toast("Alhamdulillah, kehadiran Anda tercatat.","ok")}catch(s){UI.busy(t,!1),UI.toast(s.message,"bad"),s.code==="AUTH"&&JamaahApp.logout(!0)}}},Wali={tab:"buku",init(e){S.wtoken=e;const a=LS.json("an_wali_snap");$("#splash").classList.add("hide"),$("#loginView").hidden=!0,$("#appView").hidden=!0,$("#waliView").hidden=!1,a?(S.wd=a,Wali.render()):$("#waliView").innerHTML=`<div class="wali-wrap"><div class="card">${emptyState("bi-hourglass-split","Memuat data ananda…")}</div></div>`,Wali.refresh(),Wali._t||(Wali._t=setInterval(()=>{S.wtoken&&document.visibilityState==="visible"&&!$("#waliView").hidden&&Wali.refresh()},6e4))},async refresh(){try{const e=await API.call("apiWaliData",S.wtoken);S.wd=e,LS.setJson("an_wali_snap",e),Wali.render()}catch(e){e.code==="AUTH"?(UI.toast(e.message,"warn"),Wali.logout(!0)):S.wd||($("#waliView").innerHTML=`<div class="wali-wrap"><div class="card">${emptyState("bi-wifi-off",e.message)}</div></div>`)}},async login(e){e.preventDefault();const a=$("#waliId").value.trim().toUpperCase(),i=$("#waliPin").value.replace(/\D/g,""),t=$("#waliError");if(t.hidden=!0,!a||i.length!==6){t.textContent="Isi ID Jamaah dan PIN 6 angka.",t.hidden=!1;return}const s=$("#waliBtn");UI.busy(s,!0,"Memeriksa…");try{const l=await API.call("apiWaliLogin",a,i);LS.set("an_wali",l.token),LS.set("an_wali_id",a),LS.setJson("an_wali_snap",l.data),$("#waliPin").value="",Wali.init(l.token),UI.toast(`Assalamu'alaikum, wali ${l.data.anak.Nama_Lengkap}.`,"ok")}catch(l){t.textContent=l.message,t.hidden=!1}finally{UI.busy(s,!1)}},logout(e){const a=S.wtoken;S.wtoken=null,S.wd=null,LS.del("an_wali"),LS.del("an_wali_snap"),a&&!e&&API.call("apiWaliLogout",a).catch(()=>{}),$("#waliView").hidden=!0,$("#waliView").innerHTML="",App.showLogin(),App.loginMode("wali")},render(){const e=S.wd,a=e.anak,i=Wali.tab,t=e.hadir.filter(o=>o.Status==="H").length,s=e.hadir.length,l=e.capaian.filter(o=>o.Status==="Tercapai").length,n=e.buku.filter(o=>!o.Tanggapan_Wali).length;$("#waliView").innerHTML=`<div class="wali-top"><div class="wali-wrap row"><div class="brand-mark app-logo ${Logo.get()?"has-img":""}">${Logo.html()}</div><div class="grow"><b>Ayo Ngaji</b><div class="tiny muted">Buku Penghubung Orang Tua / Wali</div></div>
         <button class="icon-btn" aria-label="Ganti tema" onclick="UI.theme(document.documentElement.dataset.theme==='dark'?'light':'dark')"><i class="bi bi-circle-half"></i></button>
         <button class="btn btn-light btn-sm" onclick="Wali.logout()"><i class="bi bi-box-arrow-right"></i> Keluar</button></div></div>
       <div class="wali-wrap">
-        <div class="card wali-child"><div class="row" style="gap:14px">${avatar(a, 'lg')}<div class="grow"><div class="tiny muted">Ananda</div><h2 style="margin:0">${esc(a.Nama_Lengkap)}</h2>
+        <div class="card wali-child"><div class="row" style="gap:14px">${avatar(a,"lg")}<div class="grow"><div class="tiny muted">Ananda</div><h2 style="margin:0">${esc(a.Nama_Lengkap)}</h2>
           <div class="row-wrap mt-1" style="gap:6px">${jjBadge(a.Jenjang)}${kelasBadge(a.Kelas)}<span class="tiny muted"><i class="bi bi-geo-alt"></i> ${esc(a.Kelompok)}</span></div></div></div>
-          <div class="grid-3 mt-3 wali-stats"><div><div class="tiny muted">Catatan</div><b>${d.buku.length}</b></div><div><div class="tiny muted">Kehadiran 6 bln</div><b>${tot ? pct(H, tot).toFixed(0) + '%' : '–'}</b></div><div><div class="tiny muted">Target tercapai</div><b>${d.capaian.length ? done + '/' + d.capaian.length : '–'}</b></div></div></div>
-        <div class="seg-tabs mt-3 wali-tabs" role="tablist">${[['buku', 'bi-journal-richtext', 'Buku Penghubung'], ['hadir', 'bi-calendar-check', 'Kehadiran'], ['capaian', 'bi-award', 'Capaian']].map(([k, i, l]) => `<button role="tab" aria-selected="${t === k}" class="${t === k ? 'active' : ''}" onclick="Wali.tab='${k}';Wali.render()"><i class="bi ${i}"></i> ${l}</button>`).join('')}</div>
-        <div class="mt-3">${t === 'buku' ? Wali.buku(d, unreplied) : t === 'hadir' ? Wali.hadir(d) : Wali.capaian(d)}</div>
-        <p class="tiny muted center mt-3">Data diperbarui otomatis · ${esc(D.rel(d.serverTime))}</p>
-      </div>`;
-  },
-  buku(d) {
-    if (!d.buku.length) return `<div class="card">${emptyState('bi-journal', 'Belum ada catatan dari pengajar.')}</div>`;
-    return d.buku.map(b => `<div class="card bk-note wali-note mb-3">
-      <div class="row" style="gap:8px"><span class="badge b-mint"><i class="bi ${KAT_ICON[b.Kategori] || 'bi-chat-left-text'}"></i> ${esc(b.Kategori)}</span><span class="spacer"></span><span class="tiny muted">${esc(D.long(b.Tanggal))}</span></div>
-      <div class="bk-isi">${multiline(b.Isi)}</div><div class="tiny muted">— ${esc(b.Penulis || 'Pengajar')}</div>
-      ${b.Tanggapan_Wali ? `<div class="bk-reply mt-2"><div class="tiny muted mb-1"><i class="bi bi-reply-fill"></i> Tanggapan Anda · ${esc(D.rel(b.Waktu_Tanggapan))}</div>${multiline(b.Tanggapan_Wali)}</div>
-        <button class="btn btn-light btn-sm mt-2" onclick="Wali.edit('${b.ID_Catatan}')"><i class="bi bi-pencil"></i> Ubah tanggapan</button>`
-        : `<form class="mt-2" onsubmit="event.preventDefault();Wali.reply('${b.ID_Catatan}',this)"><textarea class="input" name="t" rows="2" maxlength="1000" placeholder="Tulis tanggapan untuk pengajar…" aria-label="Tanggapan"></textarea>
+          <div class="grid-3 mt-3 wali-stats"><div><div class="tiny muted">Catatan</div><b>${e.buku.length}</b></div><div><div class="tiny muted">Kehadiran 6 bln</div><b>${s?pct(t,s).toFixed(0)+"%":"–"}</b></div><div><div class="tiny muted">Target tercapai</div><b>${e.capaian.length?l+"/"+e.capaian.length:"–"}</b></div></div></div>
+        <div class="seg-tabs mt-3 wali-tabs" role="tablist">${[["buku","bi-journal-richtext","Buku Penghubung"],["hadir","bi-calendar-check","Kehadiran"],["capaian","bi-award","Capaian"]].map(([o,d,c])=>`<button role="tab" aria-selected="${i===o}" class="${i===o?"active":""}" onclick="Wali.tab='${o}';Wali.render()"><i class="bi ${d}"></i> ${c}</button>`).join("")}</div>
+        <div class="mt-3">${i==="buku"?Wali.buku(e,n):i==="hadir"?Wali.hadir(e):Wali.capaian(e)}</div>
+        <p class="tiny muted center mt-3">Data diperbarui otomatis · ${esc(D.rel(e.serverTime))}</p>
+      </div>`},buku(e){return e.buku.length?e.buku.map(a=>`<div class="card bk-note wali-note mb-3">
+      <div class="row" style="gap:8px"><span class="badge b-mint"><i class="bi ${KAT_ICON[a.Kategori]||"bi-chat-left-text"}"></i> ${esc(a.Kategori)}</span><span class="spacer"></span><span class="tiny muted">${esc(D.long(a.Tanggal))}</span></div>
+      <div class="bk-isi">${multiline(a.Isi)}</div><div class="tiny muted">— ${esc(a.Penulis||"Pengajar")}</div>
+      ${a.Tanggapan_Wali?`<div class="bk-reply mt-2"><div class="tiny muted mb-1"><i class="bi bi-reply-fill"></i> Tanggapan Anda · ${esc(D.rel(a.Waktu_Tanggapan))}</div>${multiline(a.Tanggapan_Wali)}</div>
+        <button class="btn btn-light btn-sm mt-2" onclick="Wali.edit('${a.ID_Catatan}')"><i class="bi bi-pencil"></i> Ubah tanggapan</button>`:`<form class="mt-2" onsubmit="event.preventDefault();Wali.reply('${a.ID_Catatan}',this)"><textarea class="input" name="t" rows="2" maxlength="1000" placeholder="Tulis tanggapan untuk pengajar…" aria-label="Tanggapan"></textarea>
           <div class="row mt-2"><span class="spacer"></span><button class="btn btn-primary btn-sm" type="submit"><i class="bi bi-send"></i> Kirim Tanggapan</button></div></form>`}
-    </div>`).join('');
-  },
-  hadir(d) {
-    const c = s => d.hadir.filter(x => x.Status === s).length, tot = d.hadir.length;
-    const lab = { H: ['Hadir', 'b-ok'], I: ['Izin', 'b-mint'], S: ['Sakit', 'b-warn'], A: ['Alpa', 'b-bad'] };
-    return `<div class="card"><div class="grid-4 wali-stats">${['H', 'I', 'S', 'A'].map(s => `<div><div class="tiny muted">${lab[s][0]}</div><b>${c(s)}</b></div>`).join('')}</div>
-      <div class="progress mt-3"><span style="width:${pct(c('H'), tot)}%"></span></div><div class="tiny muted mt-1">${tot ? pct(c('H'), tot).toFixed(1) + '% hadir dari ' + tot + ' sesi (6 bulan terakhir)' : 'Belum ada catatan kehadiran.'}</div></div>
-      ${tot ? `<div class="card flush mt-3">${d.hadir.map(x => `<div class="wali-row"><div class="grow"><b>${esc(x.Kegiatan)}</b><div class="tiny muted">${esc(D.long(x.Tanggal))}${x.Catatan ? ' · ' + esc(x.Catatan) : ''}</div></div><span class="badge ${lab[x.Status] ? lab[x.Status][1] : 'b-outline'}">${esc(lab[x.Status] ? lab[x.Status][0] : x.Status)}</span></div>`).join('')}</div>` : ''}`;
-  },
-  capaian(d) {
-    if (!d.capaian.length) return `<div class="card">${emptyState('bi-award', 'Belum ada target kurikulum untuk jenjang ini.')}</div>`;
-    const done = d.capaian.filter(c => c.Status === 'Tercapai').length;
-    const b = { Tercapai: 'b-ok', Proses: 'b-warn', Belum: 'b-outline' };
-    return `<div class="card"><div class="row"><b>Progres target kurikulum</b><span class="spacer"></span><b>${pct(done, d.capaian.length).toFixed(0)}%</b></div><div class="progress mt-2"><span style="width:${pct(done, d.capaian.length)}%"></span></div></div>
-      <div class="card flush mt-3">${d.capaian.map(c => `<div class="wali-row"><div class="grow"><b>${esc(c.Target)}</b><div class="tiny muted">${esc(c.Materi)}</div></div><span class="badge ${b[c.Status] || 'b-outline'}">${esc(c.Status)}</span></div>`).join('')}</div>`;
-  },
-  async reply(id, form) {
-    const t = form.t.value.trim();
-    if (!t) { UI.toast('Tulis tanggapan terlebih dahulu.', 'warn'); return; }
-    const b = S.wd.buku.find(x => x.ID_Catatan === id), prev = Object.assign({}, b);
-    Object.assign(b, { Tanggapan_Wali: t, Waktu_Tanggapan: D.today() + ' ' + new Date().toTimeString().slice(0, 8) });
-    Wali.render(); UI.toast('Tanggapan terkirim.', 'ok');
-    try { const r = await API.call('apiWaliTanggapan', S.wtoken, id, t); Object.assign(b, r); LS.setJson('an_wali_snap', S.wd); }
-    catch (e) { Object.assign(b, prev); Wali.render(); UI.toast('Gagal mengirim: ' + e.message, 'bad'); if (e.code === 'AUTH') Wali.logout(true); }
-  },
-  edit(id) {
-    const b = S.wd.buku.find(x => x.ID_Catatan === id);
-    const m = UI.modal({ title: 'Ubah Tanggapan', body: `<form id="wEdit"><textarea class="input" name="t" rows="4" maxlength="1000">${esc(b.Tanggapan_Wali)}</textarea></form>`,
-      foot: `<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="wEditGo"><i class="bi bi-send"></i> Simpan</button>` });
-    $('#wEditGo', m.el).onclick = () => { const f = $('#wEdit', m.el); m.close(); Wali.reply(id, f); };
-  }
-};
-
-/* ───────────────────────── PENGATURAN (Master) ───────────────────────── */
-Pages.pengaturan = {
-  render() {
-    const st = S.d.settings, usia = st.usia;
-    const jam = S.d.jamaah.filter(j => j.Status_Aktif === 'Aktif');
-    $('#page-pengaturan').innerHTML = pageHead('Sistem <i class="bi bi-chevron-right"></i> <b>Pengaturan & Konfigurasi</b>', 'Pengaturan Sistem & Konfigurasi Jenjang',
-      `Rentang usia otomatis ${JENJANG.length} jenjang, data kelompok binaan, koneksi Google Workspace, dan mitigasi kuota Apps Script.`, '') + `
+    </div>`).join(""):`<div class="card">${emptyState("bi-journal","Belum ada catatan dari pengajar.")}</div>`},hadir(e){const a=s=>e.hadir.filter(l=>l.Status===s).length,i=e.hadir.length,t={H:["Hadir","b-ok"],I:["Izin","b-mint"],S:["Sakit","b-warn"],A:["Alpa","b-bad"]};return`<div class="card"><div class="grid-4 wali-stats">${["H","I","S","A"].map(s=>`<div><div class="tiny muted">${t[s][0]}</div><b>${a(s)}</b></div>`).join("")}</div>
+      <div class="progress mt-3"><span style="width:${pct(a("H"),i)}%"></span></div><div class="tiny muted mt-1">${i?pct(a("H"),i).toFixed(1)+"% hadir dari "+i+" sesi (6 bulan terakhir)":"Belum ada catatan kehadiran."}</div></div>
+      ${i?`<div class="card flush mt-3">${e.hadir.map(s=>`<div class="wali-row"><div class="grow"><b>${esc(s.Kegiatan)}</b><div class="tiny muted">${esc(D.long(s.Tanggal))}${s.Catatan?" · "+esc(s.Catatan):""}</div></div><span class="badge ${t[s.Status]?t[s.Status][1]:"b-outline"}">${esc(t[s.Status]?t[s.Status][0]:s.Status)}</span></div>`).join("")}</div>`:""}`},capaian(e){if(!e.capaian.length)return`<div class="card">${emptyState("bi-award","Belum ada target kurikulum untuk jenjang ini.")}</div>`;const a=e.capaian.filter(t=>t.Status==="Tercapai").length,i={Tercapai:"b-ok",Proses:"b-warn",Belum:"b-outline"};return`<div class="card"><div class="row"><b>Progres target kurikulum</b><span class="spacer"></span><b>${pct(a,e.capaian.length).toFixed(0)}%</b></div><div class="progress mt-2"><span style="width:${pct(a,e.capaian.length)}%"></span></div></div>
+      <div class="card flush mt-3">${e.capaian.map(t=>`<div class="wali-row"><div class="grow"><b>${esc(t.Target)}</b><div class="tiny muted">${esc(t.Materi)}</div></div><span class="badge ${i[t.Status]||"b-outline"}">${esc(t.Status)}</span></div>`).join("")}</div>`},async reply(e,a){const i=a.t.value.trim();if(!i){UI.toast("Tulis tanggapan terlebih dahulu.","warn");return}const t=S.wd.buku.find(l=>l.ID_Catatan===e),s=Object.assign({},t);Object.assign(t,{Tanggapan_Wali:i,Waktu_Tanggapan:D.today()+" "+new Date().toTimeString().slice(0,8)}),Wali.render(),UI.toast("Tanggapan terkirim.","ok");try{const l=await API.call("apiWaliTanggapan",S.wtoken,e,i);Object.assign(t,l),LS.setJson("an_wali_snap",S.wd)}catch(l){Object.assign(t,s),Wali.render(),UI.toast("Gagal mengirim: "+l.message,"bad"),l.code==="AUTH"&&Wali.logout(!0)}},edit(e){const a=S.wd.buku.find(t=>t.ID_Catatan===e),i=UI.modal({title:"Ubah Tanggapan",body:`<form id="wEdit"><textarea class="input" name="t" rows="4" maxlength="1000">${esc(a.Tanggapan_Wali)}</textarea></form>`,foot:'<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="wEditGo"><i class="bi bi-send"></i> Simpan</button>'});$("#wEditGo",i.el).onclick=()=>{const t=$("#wEdit",i.el);i.close(),Wali.reply(e,t)}}};Pages.pengaturan={render(){const e=S.d.settings,a=e.usia,i=S.d.jamaah.filter(t=>t.Status_Aktif==="Aktif");$("#page-pengaturan").innerHTML=pageHead('Sistem <i class="bi bi-chevron-right"></i> <b>Pengaturan & Konfigurasi</b>',"Pengaturan Sistem & Konfigurasi Jenjang",`Rentang usia otomatis ${JENJANG.length} jenjang, data kelompok binaan, koneksi Google Workspace, dan mitigasi kuota Apps Script.`,"")+`
       <div class="grid-4">
-        <div class="card kpi compact"><div class="kpi-label">Koneksi Sheets</div><div class="kpi-icon"><i class="bi bi-table"></i></div><div class="cell-strong" style="font-size:17px">Tersambung</div><div class="kpi-foot">${st.spreadsheetUrl ? `<a href="${attr(st.spreadsheetUrl)}" target="_blank" rel="noopener">Buka Spreadsheet <i class="bi bi-box-arrow-up-right"></i></a>` : '<span>–</span>'}</div></div>
-        <div class="card kpi compact"><div class="kpi-label">Folder Drive</div><div class="kpi-icon"><i class="bi bi-folder2-open"></i></div><div class="cell-strong" style="font-size:17px">Ayo Ngaji</div><div class="kpi-foot">${st.folderUrl ? `<a href="${attr(st.folderUrl)}" target="_blank" rel="noopener">Buka Folder <i class="bi bi-box-arrow-up-right"></i></a>` : '<span>–</span>'}</div></div>
-        <div class="card kpi compact"><div class="kpi-label">Kategorisasi Usia</div><div class="kpi-icon gold"><i class="bi bi-diagram-2"></i></div><div class="kpi-value">${JENJANG.length}<small>jenjang</small></div><div class="kpi-foot"><span>${F.num(jam.length)} jamaah aktif</span><span>${jam.filter(j => j.Jenjang_Manual === 'Ya').length} manual</span></div></div>
-        <div class="card kpi compact"><div class="kpi-label">Kelompok Binaan</div><div class="kpi-icon"><i class="bi bi-houses"></i></div><div class="kpi-value">${S.d.kelompok.filter(k => k.Status_Aktif !== 'Nonaktif').length}</div><div class="kpi-foot"><span>${S.d.kelompok.length} total terdaftar</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Koneksi Sheets</div><div class="kpi-icon"><i class="bi bi-table"></i></div><div class="cell-strong" style="font-size:17px">Tersambung</div><div class="kpi-foot">${e.spreadsheetUrl?`<a href="${attr(e.spreadsheetUrl)}" target="_blank" rel="noopener">Buka Spreadsheet <i class="bi bi-box-arrow-up-right"></i></a>`:"<span>–</span>"}</div></div>
+        <div class="card kpi compact"><div class="kpi-label">Folder Drive</div><div class="kpi-icon"><i class="bi bi-folder2-open"></i></div><div class="cell-strong" style="font-size:17px">Ayo Ngaji</div><div class="kpi-foot">${e.folderUrl?`<a href="${attr(e.folderUrl)}" target="_blank" rel="noopener">Buka Folder <i class="bi bi-box-arrow-up-right"></i></a>`:"<span>–</span>"}</div></div>
+        <div class="card kpi compact"><div class="kpi-label">Kategorisasi Usia</div><div class="kpi-icon gold"><i class="bi bi-diagram-2"></i></div><div class="kpi-value">${JENJANG.length}<small>jenjang</small></div><div class="kpi-foot"><span>${F.num(i.length)} jamaah aktif</span><span>${i.filter(t=>t.Jenjang_Manual==="Ya").length} manual</span></div></div>
+        <div class="card kpi compact"><div class="kpi-label">Kelompok Binaan</div><div class="kpi-icon"><i class="bi bi-houses"></i></div><div class="kpi-value">${S.d.kelompok.filter(t=>t.Status_Aktif!=="Nonaktif").length}</div><div class="kpi-foot"><span>${S.d.kelompok.length} total terdaftar</span></div></div>
       </div>
       <div class="card section-gap"><div class="card-head"><div><div class="card-title"><i class="bi bi-image"></i> Logo Aplikasi</div><div class="card-sub">Tampil di halaman masuk, menu samping, portal jamaah & wali, dan ID Card. Gambar otomatis dikecilkan (maks. 256 px).</div></div></div>
         <div class="row" style="gap:18px;flex-wrap:wrap">
@@ -4735,33 +892,30 @@ Pages.pengaturan = {
           <div class="grow" style="min-width:220px">
             <div class="row" style="gap:8px;flex-wrap:wrap">
               <label class="btn btn-primary" style="cursor:pointer"><i class="bi bi-upload"></i> Unggah Logo Baru<input type="file" id="logoFile" accept="image/png,image/jpeg,image/webp" hidden></label>
-              ${Logo.get() ? '<button class="btn btn-light" id="logoReset"><i class="bi bi-arrow-counterclockwise"></i> Kembalikan Logo Bawaan</button>' : ''}
+              ${Logo.get()?'<button class="btn btn-light" id="logoReset"><i class="bi bi-arrow-counterclockwise"></i> Kembalikan Logo Bawaan</button>':""}
             </div>
             <div class="field-help mt-2">Saran: gambar persegi, latar polos/transparan (PNG), minimal 256×256 px.</div>
           </div>
         </div></div>
       <div class="card section-gap"><div class="card-head"><div><div class="card-title"><i class="bi bi-person-lines-fill"></i> Penentuan Otomatis Jenjang Berdasarkan Usia</div><div class="card-sub">Saat jamaah ditambah atau tanggal lahirnya diubah, jenjang dihitung otomatis dari usia (dalam tahun).</div></div></div>
-        <div class="usia-grid" id="usiaGrid">${JENJANG.map((j, i) => {
-          const n = jam.filter(x => x.Jenjang === j).length, last = i === JENJANG.length - 1;
-          return `<div class="usia-card ${j === 'Usia Nikah' ? 'gold' : j === 'Dewasa' ? 'ink' : ''}"><div class="row"><span class="tiny muted mono">JENJANG ${i + 1}</span><span class="spacer"></span><span class="badge b-outline">${esc(JJ_SUB[j])}</span></div>
-            <div class="card-title">${esc(j)}</div>
-            <div class="usia-inputs"><label class="field"><span class="tiny muted">Min (th)</span><input class="input sm" type="number" min="0" max="120" data-j="${j}" data-k="0" value="${attr(usia[j][0])}"></label><span class="muted" style="padding-bottom:8px">s/d</span>
-              <label class="field"><span class="tiny muted">Maks (th)</span><input class="input sm" type="number" min="0" max="120" data-j="${j}" data-k="1" value="${attr(usia[j][1])}" ${last ? 'placeholder="∞"' : ''}></label></div>
-            <div class="row tiny"><span class="muted">Kurikulum:</span><b style="color:var(--primary)">${j === 'Dewasa' ? 'Otonomi Kelompok' : 'Baku Pusat (Rapor)'}</b></div>
-            <div class="row tiny"><span class="muted">Terpetakan:</span><b>${n} (${F.pct(pct(n, jam.length))})</b></div>
-            <div class="progress ${j === 'Usia Nikah' ? 'gold' : 'dark'}"><span style="width:${pct(n, jam.length)}%"></span></div></div>`;
-        }).join('')}</div>
+        <div class="usia-grid" id="usiaGrid">${JENJANG.map((t,s)=>{const l=i.filter(o=>o.Jenjang===t).length,n=s===JENJANG.length-1;return`<div class="usia-card ${t==="Usia Nikah"?"gold":t==="Dewasa"?"ink":""}"><div class="row"><span class="tiny muted mono">JENJANG ${s+1}</span><span class="spacer"></span><span class="badge b-outline">${esc(JJ_SUB[t])}</span></div>
+            <div class="card-title">${esc(t)}</div>
+            <div class="usia-inputs"><label class="field"><span class="tiny muted">Min (th)</span><input class="input sm" type="number" min="0" max="120" data-j="${t}" data-k="0" value="${attr(a[t][0])}"></label><span class="muted" style="padding-bottom:8px">s/d</span>
+              <label class="field"><span class="tiny muted">Maks (th)</span><input class="input sm" type="number" min="0" max="120" data-j="${t}" data-k="1" value="${attr(a[t][1])}" ${n?'placeholder="∞"':""}></label></div>
+            <div class="row tiny"><span class="muted">Kurikulum:</span><b style="color:var(--primary)">${t==="Dewasa"?"Otonomi Kelompok":"Baku Pusat (Rapor)"}</b></div>
+            <div class="row tiny"><span class="muted">Terpetakan:</span><b>${l} (${F.pct(pct(l,i.length))})</b></div>
+            <div class="progress ${t==="Usia Nikah"?"gold":"dark"}"><span style="width:${pct(l,i.length)}%"></span></div></div>`}).join("")}</div>
         <div id="usiaErr" class="form-error mt-3" hidden></div>
         <div class="row-wrap mt-3"><span class="tiny muted"><i class="bi bi-info-circle"></i> Rentang tidak boleh tumpang tindih. Kosongkan "Maks" Dewasa untuk tanpa batas atas. Jenjang yang diatur manual tidak ikut dihitung ulang.</span><span class="spacer"></span>
           <button class="btn btn-light" onclick="Pages.pengaturan.recalc(this)"><i class="bi bi-arrow-repeat"></i> Hitung Ulang Jenjang Semua</button>
           <button class="btn btn-primary" onclick="Pages.pengaturan.saveUsia(this)"><i class="bi bi-check2-circle"></i> Simpan Rentang Usia</button></div></div>
-      ${Store.isMaster() ? `<div class="card section-gap" style="border-color:var(--bad)"><div class="card-head"><div><div class="card-title"><i class="bi bi-eraser"></i> Bersihkan Data</div><div class="card-sub">Hapus data contoh agar aplikasi mulai dari kosong. Kelompok, akun pengguna, dan pengaturan tidak ikut terhapus.</div></div>
-        <button class="btn btn-danger btn-sm" onclick="Pages.pengaturan.clearData()"><i class="bi bi-eraser"></i> Hapus Data Contoh…</button></div></div>` : ''}
+      ${Store.isMaster()?`<div class="card section-gap" style="border-color:var(--bad)"><div class="card-head"><div><div class="card-title"><i class="bi bi-eraser"></i> Bersihkan Data</div><div class="card-sub">Hapus data contoh agar aplikasi mulai dari kosong. Kelompok, akun pengguna, dan pengaturan tidak ikut terhapus.</div></div>
+        <button class="btn btn-danger btn-sm" onclick="Pages.pengaturan.clearData()"><i class="bi bi-eraser"></i> Hapus Data Contoh…</button></div></div>`:""}
       <div class="grid-2 section-gap">
         <div class="card flush"><div class="card-head" style="padding:18px 20px 0"><div><div class="card-title"><i class="bi bi-houses"></i> Kelompok Binaan</div><div class="card-sub">Data kelompok untuk pembagian akses dan laporan</div></div><button class="btn btn-primary btn-sm" onclick="Pages.pengaturan.kelForm()"><i class="bi bi-plus"></i> Kelompok</button></div>
           <div class="table-wrap"><table class="table stack"><thead><tr><th>Kelompok</th><th>Pengurus</th><th>Jamaah</th><th>Status</th><th class="actions"></th></tr></thead><tbody>
-          ${S.d.kelompok.map(k => `<tr><td class="td-main"><div class="cell-strong">${esc(k.Nama_Kelompok)}</div><div class="cell-sub">${esc(k.Desa_Daerah)} · <span class="mono">${esc(k.ID_Kelompok)}</span></div></td><td data-label="Pengurus"><div class="cell-strong">${esc(k.Nama_Pengurus || '–')}</div>${k.No_HP_Pengurus ? `<div class="cell-sub mono">${waLink(k.No_HP_Pengurus, '') ? `<a href="${attr(waLink(k.No_HP_Pengurus, "Assalamu'alaikum " + (k.Nama_Pengurus || '')))}" target="_blank" rel="noopener" title="Hubungi via WhatsApp"><i class="bi bi-whatsapp"></i> ${esc(k.No_HP_Pengurus)}</a>` : esc(k.No_HP_Pengurus)}</div>` : ''}</td><td data-label="Jamaah">${S.d.jamaah.filter(j => j.ID_Kelompok === k.ID_Kelompok && j.Status_Aktif === 'Aktif').length}</td>
-            <td data-label="Status">${k.Status_Aktif === 'Nonaktif' ? '<span class="badge b-bad">Nonaktif</span>' : '<span class="badge b-ok">Aktif</span>'}</td><td class="actions"><button class="icon-btn sm" aria-label="Ubah kelompok" onclick="Pages.pengaturan.kelForm('${k.ID_Kelompok}')"><i class="bi bi-pencil"></i></button><button class="icon-btn sm" aria-label="Hapus kelompok ${attr(k.Nama_Kelompok)}" title="Hapus kelompok" onclick="Pages.pengaturan.kelDelete('${k.ID_Kelompok}')"><i class="bi bi-trash3" style="color:var(--bad)"></i></button></td></tr>`).join('')}</tbody></table></div></div>
+          ${S.d.kelompok.map(t=>`<tr><td class="td-main"><div class="cell-strong">${esc(t.Nama_Kelompok)}</div><div class="cell-sub">${esc(t.Desa_Daerah)} · <span class="mono">${esc(t.ID_Kelompok)}</span></div></td><td data-label="Pengurus"><div class="cell-strong">${esc(t.Nama_Pengurus||"–")}</div>${t.No_HP_Pengurus?`<div class="cell-sub mono">${waLink(t.No_HP_Pengurus,"")?`<a href="${attr(waLink(t.No_HP_Pengurus,"Assalamu'alaikum "+(t.Nama_Pengurus||"")))}" target="_blank" rel="noopener" title="Hubungi via WhatsApp"><i class="bi bi-whatsapp"></i> ${esc(t.No_HP_Pengurus)}</a>`:esc(t.No_HP_Pengurus)}</div>`:""}</td><td data-label="Jamaah">${S.d.jamaah.filter(s=>s.ID_Kelompok===t.ID_Kelompok&&s.Status_Aktif==="Aktif").length}</td>
+            <td data-label="Status">${t.Status_Aktif==="Nonaktif"?'<span class="badge b-bad">Nonaktif</span>':'<span class="badge b-ok">Aktif</span>'}</td><td class="actions"><button class="icon-btn sm" aria-label="Ubah kelompok" onclick="Pages.pengaturan.kelForm('${t.ID_Kelompok}')"><i class="bi bi-pencil"></i></button><button class="icon-btn sm" aria-label="Hapus kelompok ${attr(t.Nama_Kelompok)}" title="Hapus kelompok" onclick="Pages.pengaturan.kelDelete('${t.ID_Kelompok}')"><i class="bi bi-trash3" style="color:var(--bad)"></i></button></td></tr>`).join("")}</tbody></table></div></div>
         <div class="card"><div class="card-head"><div><div class="card-title"><i class="bi bi-cpu"></i> Integrasi Apps Script & Mitigasi Kuota</div><div class="card-sub">Arsitektur untuk menjaga aplikasi cepat & aman dari batas eksekusi</div></div></div>
           <ul class="target-list">
             <li><i class="bi bi-lightning-charge"></i><div><b>Batch read/write</b> — satu getValues/setValues per sheet; absensi satu kelas = 1 panggilan.</div></li>
@@ -4772,158 +926,19 @@ Pages.pengaturan = {
           </ul>
           <div class="row-wrap mt-3"><button class="btn btn-light btn-sm" onclick="Pages.pengaturan.clearCache(this)"><i class="bi bi-trash3"></i> Bersihkan Cache Server</button><button class="btn btn-light btn-sm" onclick="App.refresh()"><i class="bi bi-arrow-clockwise"></i> Muat Ulang Data</button></div>
           <div class="note mt-3"><i class="bi bi-envelope"></i><div><b>Pengingat jadwal via email</b> (opsional): jalankan fungsi <span class="mono">pasangTriggerPengingat()</span> sekali di editor Apps Script. Admin Kelompok akan menerima email jadwal besok setiap pukul 18.00 WIB.</div></div></div>
-      </div>`;
-    Pages.pengaturan.bindLogo();
-  },
-  bindLogo() {
-    const inp = $('#logoFile'); if (!inp) return;
-    const save = (url, okMsg) => {
-      const prev = Logo.get();
-      App.mutate({
-        apply: () => { S.d.settings.logo = url; Logo.set(url); },
-        rollback: () => { S.d.settings.logo = prev; Logo.set(prev); },
-        call: () => API.run('apiSaveLogo', url),
-        okMsg
-      }).catch(() => {});
-    };
-    inp.onchange = async () => {
-      const f = inp.files && inp.files[0]; inp.value = '';
-      if (!f) return;
-      try { const url = await Logo.compress(f); save(url, 'Logo aplikasi diganti.'); }
-      catch (e) { UI.toast(e.message, 'bad'); }
-    };
-    const rs = $('#logoReset');
-    if (rs) rs.onclick = () => UI.confirm('Logo unggahan akan dihapus dan diganti ikon bawaan Ayo Ngaji.', { title: 'Kembalikan logo bawaan?', ok: 'Kembalikan' }).then(y => { if (y) save('', 'Logo dikembalikan ke bawaan.'); });
-  },
-  readUsia() {
-    const usia = {};
-    JENJANG.forEach(j => { usia[j] = [0, 0].map((_, k) => { const v = $(`#usiaGrid input[data-j="${j}"][data-k="${k}"]`).value; return v === '' ? '' : Number(v); }); });
-    return usia;
-  },
-  saveUsia(btn) {
-    const usia = Pages.pengaturan.readUsia(), err = $('#usiaErr');
-    let prevMax = -1, bad = '';
-    JENJANG.forEach((j, i) => {
-      const [a, b] = usia[j];
-      if (bad) return;
-      if (a === '' || (b === '' && i < JENJANG.length - 1)) bad = `Lengkapi rentang ${j}.`;
-      else if (b !== '' && b < a) bad = `Usia maksimum ${j} lebih kecil dari minimum.`;
-      else if (a <= prevMax) bad = `Rentang ${j} tumpang tindih dengan jenjang sebelumnya.`;
-      prevMax = b === '' ? 999 : b;
-    });
-    if (bad) { err.textContent = bad; err.hidden = false; return; }
-    err.hidden = true;
-    const prev = S.d.settings;
-    App.mutate({
-      apply: () => { S.d.settings = Object.assign({}, prev, { usia }); },
-      rollback: () => { S.d.settings = prev; },
-      call: () => API.run('apiSaveSettings', { usia }),
-      okMsg: 'Rentang usia disimpan. Klik "Hitung Ulang" untuk menerapkan ke jamaah yang ada.',
-      onSaved: s => { S.d.settings = Object.assign({}, prev, s, { spreadsheetUrl: prev.spreadsheetUrl, folderUrl: prev.folderUrl }); }
-    }).catch(() => {});
-  },
-  async recalc(btn) {
-    if (!(await UI.confirm('Hitung ulang jenjang semua jamaah (kecuali yang diatur manual) berdasarkan usia hari ini?', { ok: 'Hitung Ulang' }))) return;
-    UI.busy(btn, true, 'Menghitung…');
-    try { const r = await API.run('apiRecalcJenjang'); UI.toast(`${r.changed} jamaah berpindah jenjang.`, 'ok'); await App.refresh(true); }
-    catch (e) { UI.toast(e.message, 'bad'); } finally { UI.busy(btn, false); }
-  },
-  clearData() {
-    const cnt = { jamaah: S.d.jamaah.length, kegiatan: S.d.kegiatan.length, kurikulum: S.d.materi.length };
-    const m = UI.modal({
-      title: 'Hapus Data Contoh', size: 'md',
-      body: `<div class="note gold mb-3"><i class="bi bi-exclamation-triangle"></i><div>Penghapusan <b>permanen</b> dan tidak bisa dikembalikan. Sebaiknya salin spreadsheet dulu bila ragu.</div></div>
+      </div>`,Pages.pengaturan.bindLogo()},bindLogo(){const e=$("#logoFile");if(!e)return;const a=(t,s)=>{const l=Logo.get();App.mutate({apply:()=>{S.d.settings.logo=t,Logo.set(t)},rollback:()=>{S.d.settings.logo=l,Logo.set(l)},call:()=>API.run("apiSaveLogo",t),okMsg:s}).catch(()=>{})};e.onchange=async()=>{const t=e.files&&e.files[0];if(e.value="",!!t)try{const s=await Logo.compress(t);a(s,"Logo aplikasi diganti.")}catch(s){UI.toast(s.message,"bad")}};const i=$("#logoReset");i&&(i.onclick=()=>UI.confirm("Logo unggahan akan dihapus dan diganti ikon bawaan Ayo Ngaji.",{title:"Kembalikan logo bawaan?",ok:"Kembalikan"}).then(t=>{t&&a("","Logo dikembalikan ke bawaan.")}))},readUsia(){const e={};return JENJANG.forEach(a=>{e[a]=[0,0].map((i,t)=>{const s=$(`#usiaGrid input[data-j="${a}"][data-k="${t}"]`).value;return s===""?"":Number(s)})}),e},saveUsia(e){const a=Pages.pengaturan.readUsia(),i=$("#usiaErr");let t=-1,s="";if(JENJANG.forEach((n,o)=>{const[d,c]=a[n];s||(d===""||c===""&&o<JENJANG.length-1?s=`Lengkapi rentang ${n}.`:c!==""&&c<d?s=`Usia maksimum ${n} lebih kecil dari minimum.`:d<=t&&(s=`Rentang ${n} tumpang tindih dengan jenjang sebelumnya.`),t=c===""?999:c)}),s){i.textContent=s,i.hidden=!1;return}i.hidden=!0;const l=S.d.settings;App.mutate({apply:()=>{S.d.settings=Object.assign({},l,{usia:a})},rollback:()=>{S.d.settings=l},call:()=>API.run("apiSaveSettings",{usia:a}),okMsg:'Rentang usia disimpan. Klik "Hitung Ulang" untuk menerapkan ke jamaah yang ada.',onSaved:n=>{S.d.settings=Object.assign({},l,n,{spreadsheetUrl:l.spreadsheetUrl,folderUrl:l.folderUrl})}}).catch(()=>{})},async recalc(e){if(await UI.confirm("Hitung ulang jenjang semua jamaah (kecuali yang diatur manual) berdasarkan usia hari ini?",{ok:"Hitung Ulang"})){UI.busy(e,!0,"Menghitung…");try{const a=await API.run("apiRecalcJenjang");UI.toast(`${a.changed} jamaah berpindah jenjang.`,"ok"),await App.refresh(!0)}catch(a){UI.toast(a.message,"bad")}finally{UI.busy(e,!1)}}},clearData(){const e={jamaah:S.d.jamaah.length,kegiatan:S.d.kegiatan.length,kurikulum:S.d.materi.length},a=UI.modal({title:"Hapus Data Contoh",size:"md",body:`<div class="note gold mb-3"><i class="bi bi-exclamation-triangle"></i><div>Penghapusan <b>permanen</b> dan tidak bisa dikembalikan. Sebaiknya salin spreadsheet dulu bila ragu.</div></div>
         <form id="clrForm" class="form-grid" autocomplete="off">
-          ${[['jamaah', 'Data jamaah', `${cnt.jamaah} jamaah beserta seluruh absensi dan capaiannya`], ['kegiatan', 'Kegiatan & jadwal', `${cnt.kegiatan} sesi beserta absensi dan infaqnya`], ['kurikulum', 'Kurikulum & target', `${cnt.kurikulum} materi beserta target dan capaiannya`]].map(([k, t, d]) => `<label class="card" style="box-shadow:none;cursor:pointer;padding:12px 14px;display:flex;gap:12px;align-items:flex-start"><input type="checkbox" name="sc" value="${k}" style="margin-top:4px"><span><b>${t}</b><br><span class="muted small">${d}</span></span></label>`).join('')}
+          ${[["jamaah","Data jamaah",`${e.jamaah} jamaah beserta seluruh absensi dan capaiannya`],["kegiatan","Kegiatan & jadwal",`${e.kegiatan} sesi beserta absensi dan infaqnya`],["kurikulum","Kurikulum & target",`${e.kurikulum} materi beserta target dan capaiannya`]].map(([i,t,s])=>`<label class="card" style="box-shadow:none;cursor:pointer;padding:12px 14px;display:flex;gap:12px;align-items:flex-start"><input type="checkbox" name="sc" value="${i}" style="margin-top:4px"><span><b>${t}</b><br><span class="muted small">${s}</span></span></label>`).join("")}
           <label class="field"><span class="field-label">Ketik <b>HAPUS</b> untuk mengonfirmasi</span><input class="input" name="ok" placeholder="HAPUS" autocomplete="off"></label>
           <div id="clrErr" class="form-error" hidden></div>
-        </form>`,
-      foot: `<button class="btn btn-light" data-close>Batal</button><button class="btn btn-danger" id="clrGo"><i class="bi bi-eraser"></i> Hapus Sekarang</button>`
-    });
-    $('#clrGo', m.el).onclick = async () => {
-      const f = $('#clrForm', m.el), e = $('#clrErr', m.el);
-      const sc = $$('[name=sc]:checked', f).map(x => x.value);
-      if (!sc.length) { e.textContent = 'Pilih data yang akan dibersihkan.'; e.hidden = false; return; }
-      if (f.ok.value.trim().toUpperCase() !== 'HAPUS') { e.textContent = 'Ketik HAPUS untuk mengonfirmasi.'; e.hidden = false; return; }
-      const btn = $('#clrGo', m.el);
-      UI.busy(btn, true, 'Menghapus…');
-      try { await API.run('apiClearData', sc, f.ok.value); m.close(); await App.refresh(true); UI.toast('Data dibersihkan.', 'ok'); Router.render(); }
-      catch (ex) { e.textContent = ex.message; e.hidden = false; UI.busy(btn, false); }
-    };
-  },
-  async clearCache(btn) {
-    UI.busy(btn, true, 'Membersihkan…');
-    try { await API.run('apiClearCache'); UI.toast('Cache server dibersihkan.', 'ok'); await App.refresh(true); }
-    catch (e) { UI.toast(e.message, 'bad'); } finally { UI.busy(btn, false); }
-  },
-  /** Hapus kelompok (Master Admin). Kelompok yang masih punya jamaah/akun ditolak. */
-  kelDelete(id) {
-    const k = S.idx.kel.get(id); if (!k) return;
-    const has = r => String(r.ID_Kelompok) === id;
-    const nJam = S.d.jamaah.filter(has).length, nUsr = (S.d.pengguna || []).filter(has).length;
-    if (nJam || nUsr) { UI.toast(`Kelompok ${k.Nama_Kelompok} masih punya ${[nJam ? nJam + ' jamaah' : '', nUsr ? nUsr + ' akun admin/guru' : ''].filter(Boolean).join(' dan ')}. Pindahkan atau hapus dulu.`, 'warn'); return; }
-    UI.confirm(`Hapus kelompok <b>${esc(k.Nama_Kelompok)}</b>? Sesi, absensi, dan infaq kelompok ini ikut terhapus.`, { title: 'Hapus Kelompok', ok: 'Hapus' }).then(y => {
-      if (!y) return;
-      const prev = { kel: S.d.kelompok, keg: S.d.kegiatan, inf: S.d.infaq };
-      App.mutate({
-        apply: () => { S.d.kelompok = S.d.kelompok.filter(x => x.ID_Kelompok !== id); S.d.kegiatan = S.d.kegiatan.filter(x => !has(x)); S.d.infaq = S.d.infaq.filter(x => !has(x)); if (S.ui.kel === id) S.ui.kel = 'ALL'; },
-        rollback: () => { S.d.kelompok = prev.kel; S.d.kegiatan = prev.keg; S.d.infaq = prev.inf; },
-        call: () => API.run('apiDeleteKelompok', id), okMsg: 'Kelompok ' + k.Nama_Kelompok + ' dihapus.', after: () => Router.buildKelSwitch()
-      }).catch(() => {});
-    });
-  },
-  kelForm(id) {
-    const k0 = id ? S.idx.kel.get(id) : null;
-    const m = UI.modal({
-      title: k0 ? 'Ubah Kelompok' : 'Tambah Kelompok',
-      body: `<form id="kelForm" class="form-grid">
-        <label class="field"><span class="field-label">Nama kelompok <span class="req">*</span></span><input class="input" name="Nama_Kelompok" maxlength="80" value="${attr(k0 ? k0.Nama_Kelompok : '')}"></label>
-        <label class="field"><span class="field-label">Desa / Daerah / Wilayah</span><input class="input" name="Desa_Daerah" maxlength="80" value="${attr(k0 ? k0.Desa_Daerah : '')}"></label>
-        <label class="field"><span class="field-label">Nama pengurus</span><input class="input" name="Nama_Pengurus" maxlength="80" value="${attr(k0 ? k0.Nama_Pengurus : '')}"></label>
-        <label class="field"><span class="field-label">No. HP pengurus</span><input class="input mono" name="No_HP_Pengurus" type="tel" inputmode="tel" maxlength="18" placeholder="mis. 081234567890" value="${attr(k0 ? (k0.No_HP_Pengurus || '') : '')}"><span class="field-help">Opsional · bisa langsung dihubungi via WhatsApp dari daftar kelompok.</span></label>
-        <label class="field"><span class="field-label">Status</span><select class="select" name="Status_Aktif">${opt('Aktif', 'Aktif', k0 ? k0.Status_Aktif : 'Aktif')}${opt('Nonaktif', 'Nonaktif', k0 && k0.Status_Aktif)}</select></label>
-        <div id="kelErr" class="form-error" hidden></div></form>`,
-      foot: `<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="kelSave"><i class="bi bi-check2"></i> Simpan</button>`
-    });
-    $('#kelSave', m.el).onclick = () => {
-      const fd = Object.fromEntries(new FormData($('#kelForm', m.el)).entries());
-      const e = $('#kelErr', m.el);
-      if (!fd.Nama_Kelompok.trim()) { e.textContent = 'Nama kelompok wajib diisi.'; e.hidden = false; return; }
-      fd.No_HP_Pengurus = (fd.No_HP_Pengurus || '').replace(/[\s-]/g, '');
-      if (fd.No_HP_Pengurus && !/^\+?\d{8,15}$/.test(fd.No_HP_Pengurus)) { e.textContent = 'Nomor HP pengurus harus 8–15 digit.'; e.hidden = false; return; }
-      const rec = Object.assign({ ID_Kelompok: k0 ? k0.ID_Kelompok : uid('KLP') }, fd);
-      m.close();
-      const prev = S.d.kelompok;
-      App.mutate({ apply: () => Store.upsert('kelompok', rec, 'ID_Kelompok'), rollback: () => { S.d.kelompok = prev; }, call: () => API.run('apiSaveKelompok', rec), okMsg: 'Kelompok disimpan.', after: () => Router.buildKelSwitch() }).catch(() => {});
-    };
-  }
-};
-
-/* ───────────────────────── AKUN ───────────────────────── */
-Pages.akun = {
-  changePassword() {
-    $('#userDropdown').hidden = true;
-    const m = UI.modal({
-      title: 'Ganti Kata Sandi', size: 'sm',
-      body: `<form id="pwForm" class="form-grid" autocomplete="off">
+        </form>`,foot:'<button class="btn btn-light" data-close>Batal</button><button class="btn btn-danger" id="clrGo"><i class="bi bi-eraser"></i> Hapus Sekarang</button>'});$("#clrGo",a.el).onclick=async()=>{const i=$("#clrForm",a.el),t=$("#clrErr",a.el),s=$$("[name=sc]:checked",i).map(n=>n.value);if(!s.length){t.textContent="Pilih data yang akan dibersihkan.",t.hidden=!1;return}if(i.ok.value.trim().toUpperCase()!=="HAPUS"){t.textContent="Ketik HAPUS untuk mengonfirmasi.",t.hidden=!1;return}const l=$("#clrGo",a.el);UI.busy(l,!0,"Menghapus…");try{await API.run("apiClearData",s,i.ok.value),a.close(),await App.refresh(!0),UI.toast("Data dibersihkan.","ok"),Router.render()}catch(n){t.textContent=n.message,t.hidden=!1,UI.busy(l,!1)}}},async clearCache(e){UI.busy(e,!0,"Membersihkan…");try{await API.run("apiClearCache"),UI.toast("Cache server dibersihkan.","ok"),await App.refresh(!0)}catch(a){UI.toast(a.message,"bad")}finally{UI.busy(e,!1)}},kelDelete(e){const a=S.idx.kel.get(e);if(!a)return;const i=l=>String(l.ID_Kelompok)===e,t=S.d.jamaah.filter(i).length,s=(S.d.pengguna||[]).filter(i).length;if(t||s){UI.toast(`Kelompok ${a.Nama_Kelompok} masih punya ${[t?t+" jamaah":"",s?s+" akun admin/guru":""].filter(Boolean).join(" dan ")}. Pindahkan atau hapus dulu.`,"warn");return}UI.confirm(`Hapus kelompok <b>${esc(a.Nama_Kelompok)}</b>? Sesi, absensi, dan infaq kelompok ini ikut terhapus.`,{title:"Hapus Kelompok",ok:"Hapus"}).then(l=>{if(!l)return;const n={kel:S.d.kelompok,keg:S.d.kegiatan,inf:S.d.infaq};App.mutate({apply:()=>{S.d.kelompok=S.d.kelompok.filter(o=>o.ID_Kelompok!==e),S.d.kegiatan=S.d.kegiatan.filter(o=>!i(o)),S.d.infaq=S.d.infaq.filter(o=>!i(o)),S.ui.kel===e&&(S.ui.kel="ALL")},rollback:()=>{S.d.kelompok=n.kel,S.d.kegiatan=n.keg,S.d.infaq=n.inf},call:()=>API.run("apiDeleteKelompok",e),okMsg:"Kelompok "+a.Nama_Kelompok+" dihapus.",after:()=>Router.buildKelSwitch()}).catch(()=>{})})},kelForm(e){const a=e?S.idx.kel.get(e):null,i=UI.modal({title:a?"Ubah Kelompok":"Tambah Kelompok",body:`<form id="kelForm" class="form-grid">
+        <label class="field"><span class="field-label">Nama kelompok <span class="req">*</span></span><input class="input" name="Nama_Kelompok" maxlength="80" value="${attr(a?a.Nama_Kelompok:"")}"></label>
+        <label class="field"><span class="field-label">Desa / Daerah / Wilayah</span><input class="input" name="Desa_Daerah" maxlength="80" value="${attr(a?a.Desa_Daerah:"")}"></label>
+        <label class="field"><span class="field-label">Nama pengurus</span><input class="input" name="Nama_Pengurus" maxlength="80" value="${attr(a?a.Nama_Pengurus:"")}"></label>
+        <label class="field"><span class="field-label">No. HP pengurus</span><input class="input mono" name="No_HP_Pengurus" type="tel" inputmode="tel" maxlength="18" placeholder="mis. 081234567890" value="${attr(a&&a.No_HP_Pengurus||"")}"><span class="field-help">Opsional · bisa langsung dihubungi via WhatsApp dari daftar kelompok.</span></label>
+        <label class="field"><span class="field-label">Status</span><select class="select" name="Status_Aktif">${opt("Aktif","Aktif",a?a.Status_Aktif:"Aktif")}${opt("Nonaktif","Nonaktif",a&&a.Status_Aktif)}</select></label>
+        <div id="kelErr" class="form-error" hidden></div></form>`,foot:'<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="kelSave"><i class="bi bi-check2"></i> Simpan</button>'});$("#kelSave",i.el).onclick=()=>{const t=Object.fromEntries(new FormData($("#kelForm",i.el)).entries()),s=$("#kelErr",i.el);if(!t.Nama_Kelompok.trim()){s.textContent="Nama kelompok wajib diisi.",s.hidden=!1;return}if(t.No_HP_Pengurus=(t.No_HP_Pengurus||"").replace(/[\s-]/g,""),t.No_HP_Pengurus&&!/^\+?\d{8,15}$/.test(t.No_HP_Pengurus)){s.textContent="Nomor HP pengurus harus 8–15 digit.",s.hidden=!1;return}const l=Object.assign({ID_Kelompok:a?a.ID_Kelompok:uid("KLP")},t);i.close();const n=S.d.kelompok;App.mutate({apply:()=>Store.upsert("kelompok",l,"ID_Kelompok"),rollback:()=>{S.d.kelompok=n},call:()=>API.run("apiSaveKelompok",l),okMsg:"Kelompok disimpan.",after:()=>Router.buildKelSwitch()}).catch(()=>{})}}},Pages.akun={changePassword(){$("#userDropdown").hidden=!0;const e=UI.modal({title:"Ganti Kata Sandi",size:"sm",body:`<form id="pwForm" class="form-grid" autocomplete="off">
         <label class="field"><span class="field-label">Kata sandi lama</span><input class="input" type="password" name="old" autocomplete="current-password"></label>
         <label class="field"><span class="field-label">Kata sandi baru</span><input class="input" type="password" name="n1" minlength="8" autocomplete="new-password"><span class="field-help">Minimal 8 karakter.</span></label>
         <label class="field"><span class="field-label">Ulangi kata sandi baru</span><input class="input" type="password" name="n2" autocomplete="new-password"></label>
-        <div id="pwErr" class="form-error" hidden></div></form>`,
-      foot: `<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="pwSave">Simpan</button>`
-    });
-    $('#pwSave', m.el).onclick = async () => {
-      const f = $('#pwForm', m.el), e = $('#pwErr', m.el);
-      const bad = !f.old.value ? 'Isi kata sandi lama.' : f.n1.value.length < 8 ? 'Kata sandi baru minimal 8 karakter.' : f.n1.value !== f.n2.value ? 'Konfirmasi kata sandi tidak sama.' : '';
-      if (bad) { e.textContent = bad; e.hidden = false; return; }
-      const b = $('#pwSave', m.el);
-      UI.busy(b, true, 'Menyimpan…');
-      try { await API.run('apiChangePassword', f.old.value, f.n1.value); m.close(); UI.toast('Kata sandi berhasil diganti.', 'ok'); }
-      catch (ex) { e.textContent = ex.message; e.hidden = false; UI.busy(b, false); }
-    };
-  }
-};
-
-// Mulai aplikasi: skrip ini berada di akhir <body> sehingga elemen sudah tersedia —
-// langsung jalan tanpa menunggu CDN apa pun (grafik/ikon/font dimuat di latar).
-App.boot();
+        <div id="pwErr" class="form-error" hidden></div></form>`,foot:'<button class="btn btn-light" data-close>Batal</button><button class="btn btn-primary" id="pwSave">Simpan</button>'});$("#pwSave",e.el).onclick=async()=>{const a=$("#pwForm",e.el),i=$("#pwErr",e.el),t=a.old.value?a.n1.value.length<8?"Kata sandi baru minimal 8 karakter.":a.n1.value!==a.n2.value?"Konfirmasi kata sandi tidak sama.":"":"Isi kata sandi lama.";if(t){i.textContent=t,i.hidden=!1;return}const s=$("#pwSave",e.el);UI.busy(s,!0,"Menyimpan…");try{await API.run("apiChangePassword",a.old.value,a.n1.value),e.close(),UI.toast("Kata sandi berhasil diganti.","ok")}catch(l){i.textContent=l.message,i.hidden=!1,UI.busy(s,!1)}}}},App.boot();

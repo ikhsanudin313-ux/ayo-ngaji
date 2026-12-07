@@ -37,7 +37,7 @@
       setTimeout(function () { if (!window.__booted) show('Kode aplikasi tidak berjalan. Pastikan file css/style.css, js/config.js, dan js/app.js ada di repository GitHub, lalu muat ulang dengan Ctrl+Shift+R.'); }, 15000);
     })();
   </script>
-  <link rel="stylesheet" href="css/style.css?v=20261202165350">
+  <link rel="stylesheet" href="css/style.css?v=20261207235039">
 </head>
 <body>
   <!-- Splash: hanya tampil saat pertama kali tanpa snapshot lokal -->
@@ -212,13 +212,17 @@
   <div id="modalRoot"></div>
   <div id="toastRoot" class="toast-root" aria-live="polite"></div>
 
-  <script src="js/config.js?v=20261202165350"></script>
-  <script src="js/app.js?v=20261202165350"></script>
+  <script src="js/config.js?v=20261207235039"></script>
+  <script src="js/app.js?v=20261207235039"></script>
   <script>
     /* PWA: daftarkan service worker (hanya di HTTPS) agar aplikasi bisa dipasang & dibuka cepat */
     if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
       var hadCtl = !!navigator.serviceWorker.controller, reloaded = false;
-      navigator.serviceWorker.addEventListener('controllerchange', function () { if (hadCtl && !reloaded) { reloaded = true; location.reload(); } });
+      /* Versi baru siap: muat ulang sekali, tapi tunggu sampai tidak ada simpanan/isian yang sedang berjalan */
+      var aman = function () { try { var ae = document.activeElement, m = document.getElementById('modalRoot');
+        return !(typeof S !== 'undefined' && S.pending > 0) && !(m && m.children.length) && !(ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) && ae.id !== 'globalSearch' && ae.closest && ae.closest('#appView')); } catch (e) { return true; } };
+      var muat = function () { if (reloaded) return; if (aman() || document.visibilityState === 'hidden') { reloaded = true; location.reload(); } else setTimeout(muat, 3000); };
+      navigator.serviceWorker.addEventListener('controllerchange', function () { if (hadCtl) muat(); });
       window.addEventListener('load', function () {
         navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(function (reg) {
           reg.update();
