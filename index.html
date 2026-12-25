@@ -4,15 +4,15 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0F6B4F">
-  <meta name="description" content="Ayo Ngaji — database jamaah, jadwal pengajian, absensi & capaian.">
-  <title>Ayo Ngaji</title>
+  <meta name="description" content="PPG DAERAH KETAPANG — database jamaah, jadwal pengajian, absensi & capaian.">
+  <title>PPG DAERAH KETAPANG</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
-  <meta name="apple-mobile-web-app-title" content="Ayo Ngaji">
+  <meta name="apple-mobile-web-app-title" content="PPG DAERAH KETAPANG">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <!-- Font & ikon dimuat tanpa menahan tampilan: bila CDN lambat/terblokir, aplikasi tetap terbuka -->
@@ -37,7 +37,7 @@
       setTimeout(function () { if (!window.__booted) show('Kode aplikasi tidak berjalan. Pastikan file css/style.css, js/config.js, dan js/app.js ada di repository GitHub, lalu muat ulang dengan Ctrl+Shift+R.'); }, 15000);
     })();
   </script>
-  <link rel="stylesheet" href="css/style.css?v=20261207235039">
+  <link rel="stylesheet" href="css/style.css?v=20261225070328">
 </head>
 <body>
   <!-- Splash: hanya tampil saat pertama kali tanpa snapshot lokal -->
@@ -46,7 +46,7 @@
     <script>
       (function () { try { var u = localStorage.getItem('an_logo'); if (u && u.indexOf('data:image/') === 0) { var el = document.querySelector('#splash .app-logo'); if (el) { el.innerHTML = ''; var im = new Image(); im.alt = 'Logo'; im.src = u; el.appendChild(im); el.classList.add('has-img'); } } } catch (e) {} })();
     </script>
-    <div class="splash-title">Ayo Ngaji</div>
+    <div class="splash-title">PPG DAERAH KETAPANG</div>
     <div class="splash-sub" id="splashMsg">Menyiapkan aplikasi…</div>
     <div class="splash-bar"><span></span></div>
   </div>
@@ -56,7 +56,7 @@
     <div class="login-art" aria-hidden="true">
       <div class="login-art-inner">
         <div class="brand-mark lg app-logo"><i class="bi bi-book-half"></i></div>
-        <h1>Ayo Ngaji</h1>
+        <h1>PPG DAERAH KETAPANG</h1>
         <p>Database jamaah, kegiatan pengajian, absensi, capaian kurikulum, dan infaq kelompok dalam satu tempat.</p>
         <ul class="login-points">
           <li><i class="bi bi-people"></i> 7 jenjang: Balita hingga Dewasa</li>
@@ -76,7 +76,7 @@
       <form id="loginForm" class="login-card" novalidate>
         <div class="brand-row">
           <div class="brand-mark app-logo"><i class="bi bi-book-half"></i></div>
-          <div><div class="brand-name">Ayo Ngaji</div></div>
+          <div><div class="brand-name">PPG DAERAH KETAPANG</div></div>
         </div>
         <h2>Assalamu'alaikum</h2>
         <p class="muted">Masuk dengan email yang terdaftar di sistem.</p>
@@ -146,7 +146,7 @@
     <aside id="sidebar" class="sidebar" aria-label="Navigasi utama">
       <div class="sidebar-head">
         <div class="brand-mark app-logo"><i class="bi bi-book-half"></i></div>
-        <div><div class="brand-name">Ayo Ngaji</div></div>
+        <div><div class="brand-name">PPG DAERAH KETAPANG</div></div>
         <button class="icon-btn sidebar-close" onclick="UI.closeSidebar()" aria-label="Tutup menu"><i class="bi bi-x-lg"></i></button>
       </div>
       <div class="kel-switch" id="kelSwitch"></div>
@@ -194,6 +194,9 @@
         <section id="page-kegiatan" class="page" aria-label="Kegiatan & Jadwal"></section>
         <section id="page-absensi" class="page" aria-label="Absensi Cepat"></section>
         <section id="page-jumat" class="page" aria-label="Jadwal Jum'at"></section>
+        <section id="page-proker" class="page" aria-label="Jadwal Jum'at"></section>
+        <section id="page-fgd" class="page" aria-label="Jadwal Jum'at"></section>
+        <section id="page-sarpras" class="page" aria-label="Jadwal Jum'at"></section>
         <section id="page-jurnal" class="page" aria-label="Jurnal KBM"></section>
         <section id="page-capaian" class="page" aria-label="Capaian Jamaah"></section>
         <section id="page-buku" class="page" aria-label="Buku Penghubung"></section>
@@ -212,8 +215,8 @@
   <div id="modalRoot"></div>
   <div id="toastRoot" class="toast-root" aria-live="polite"></div>
 
-  <script src="js/config.js?v=20261207235039"></script>
-  <script src="js/app.js?v=20261207235039"></script>
+  <script src="js/config.js?v=20261225070328"></script>
+  <script src="js/app.js?v=20261225070328"></script>
   <script>
     /* PWA: daftarkan service worker (hanya di HTTPS) agar aplikasi bisa dipasang & dibuka cepat */
     if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {

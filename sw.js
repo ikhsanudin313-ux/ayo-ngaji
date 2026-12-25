@@ -1,9 +1,9 @@
-/* Ayo Ngaji — service worker (PWA).
+/* PPG DAERAH KETAPANG — service worker (PWA).
  * Kerangka aplikasi disimpan di perangkat → dibuka instan tanpa menunggu internet.
  * Setiap build punya VERSI baru: HP mengunduh versi baru di latar belakang lalu memuat ulang sekali. */
-const VERSI = 'an-20261207235039';
+const VERSI = 'an-20261225070328';
 const CDN = 'an-cdn-1';
-const SHELL = ["index.html", "css/style.css?v=20261207235039", "js/app.js?v=20261207235039", "js/config.js?v=20261207235039", "manifest.webmanifest", "icons/icon-192.png", "icons/favicon-32.png"];
+const SHELL = ["index.html", "css/style.css?v=20261225070328", "js/app.js?v=20261225070328", "manifest.webmanifest", "icons/icon-192.png", "icons/favicon-32.png"];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(VERSI).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
